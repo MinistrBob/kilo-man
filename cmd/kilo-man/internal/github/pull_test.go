@@ -25,6 +25,8 @@ const (
 )
 
 func TestPullRequest(t *testing.T) {
+	readAll := []string{readPull, readComments, readReviews}
+
 	tests := []struct {
 		name           string
 		pullBody       string
@@ -78,28 +80,35 @@ func TestPullRequest(t *testing.T) {
 					},
 				},
 			},
-			wantPaths: []string{readPull, readComments, readReviews},
+			wantPaths: readAll,
 		},
 		{
-			name: "no discussion yet", pullBody: pullRequestJSON, commentsBody: `[]`, reviewsBody: `[]`,
+			name: "no discussion yet", pullBody: pullRequestJSON, commentsBody: `[]`, reviewsBody: `[]`, wantPaths: readAll,
 			want: PullRequest{Number: 7, State: "open", HeadBranch: "feature/8-pr-ci-state", HeadSHA: "bbbb0000", BaseBranch: "develop", URL: "https://github.com/example/tp/pull/7"},
 		},
 		{
-			name: "merged pull request", pullBody: `{"number":7,"state":"closed","merged":true,"html_url":"u","head":{"ref":"feature/8-pr-ci-state","sha":"bbbb0000"},"base":{"ref":"develop"}}`, commentsBody: `[]`, reviewsBody: `[]`,
+			name: "merged pull request", pullBody: `{"number":7,"state":"closed","merged":true,"html_url":"u","head":{"ref":"feature/8-pr-ci-state","sha":"bbbb0000"},"base":{"ref":"develop"}}`, commentsBody: `[]`, reviewsBody: `[]`, wantPaths: readAll,
 			want: PullRequest{Number: 7, State: "closed", Merged: true, HeadBranch: "feature/8-pr-ci-state", HeadSHA: "bbbb0000", BaseBranch: "develop", URL: "u"},
 		},
 		{name: "pull request missing", pullStatus: http.StatusNotFound, wantErr: ErrNotFound, wantPaths: []string{readPull}},
-		{name: "answer for other number", pullBody: `{"number":8,"html_url":"u","head":{"ref":"f","sha":"s"},"base":{"ref":"develop"}}`, commentsBody: `[]`, reviewsBody: `[]`, wantErr: ErrUnavailable},
-		{name: "head without commit", pullBody: `{"number":7,"html_url":"u","head":{"ref":"f","sha":""},"base":{"ref":"develop"}}`, commentsBody: `[]`, reviewsBody: `[]`, wantErr: ErrUnavailable},
-		{name: "base without branch", pullBody: `{"number":7,"html_url":"u","head":{"ref":"f","sha":"s"},"base":{"ref":""}}`, commentsBody: `[]`, reviewsBody: `[]`, wantErr: ErrUnavailable},
+		{name: "answer for other number", pullBody: `{"number":8,"html_url":"u","head":{"ref":"f","sha":"s"},"base":{"ref":"develop"}}`, commentsBody: `[]`, reviewsBody: `[]`, wantErr: ErrUnavailable,
+			wantPaths: []string{readPull}},
+		{name: "head without commit", pullBody: `{"number":7,"html_url":"u","head":{"ref":"f","sha":""},"base":{"ref":"develop"}}`, commentsBody: `[]`, reviewsBody: `[]`, wantErr: ErrUnavailable,
+			wantPaths: []string{readPull}},
+		{name: "base without branch", pullBody: `{"number":7,"html_url":"u","head":{"ref":"f","sha":"s"},"base":{"ref":""}}`, commentsBody: `[]`, reviewsBody: `[]`, wantErr: ErrUnavailable,
+			wantPaths: []string{readPull}},
 		{name: "comments forbidden", pullBody: pullRequestJSON, commentsStatus: http.StatusForbidden, reviewsBody: reviewsJSON, wantErr: ErrUnauthorized,
 			wantPaths: []string{readPull, readComments}},
-		{name: "comments rate limited", pullBody: pullRequestJSON, commentsStatus: http.StatusTooManyRequests, reviewsBody: reviewsJSON, wantErr: ErrUnavailable},
-		{name: "comments truncated", pullBody: pullRequestJSON, commentsBody: `[{"node_id":`, reviewsBody: reviewsJSON, wantErr: ErrUnavailable},
+		{name: "comments rate limited", pullBody: pullRequestJSON, commentsStatus: http.StatusTooManyRequests, reviewsBody: reviewsJSON, wantErr: ErrUnavailable,
+			wantPaths: []string{readPull, readComments}},
+		{name: "comments truncated", pullBody: pullRequestJSON, commentsBody: `[{"node_id":`, reviewsBody: reviewsJSON, wantErr: ErrUnavailable,
+			wantPaths: []string{readPull, readComments}},
 		{name: "reviews forbidden", pullBody: pullRequestJSON, commentsBody: commentsJSON, reviewsStatus: http.StatusForbidden, wantErr: ErrUnauthorized,
-			wantPaths: []string{readPull, readComments, readReviews}},
-		{name: "reviews unavailable", pullBody: pullRequestJSON, commentsBody: commentsJSON, reviewsStatus: http.StatusBadGateway, wantErr: ErrUnavailable},
-		{name: "reviews truncated", pullBody: pullRequestJSON, commentsBody: commentsJSON, reviewsBody: `[{"node_id":`, wantErr: ErrUnavailable},
+			wantPaths: readAll},
+		{name: "reviews unavailable", pullBody: pullRequestJSON, commentsBody: commentsJSON, reviewsStatus: http.StatusBadGateway, wantErr: ErrUnavailable,
+			wantPaths: readAll},
+		{name: "reviews truncated", pullBody: pullRequestJSON, commentsBody: commentsJSON, reviewsBody: `[{"node_id":`, wantErr: ErrUnavailable,
+			wantPaths: readAll},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -137,7 +146,7 @@ func TestPullRequest(t *testing.T) {
 					t.Errorf("PullRequest() = %+v; want %+v", got, tc.want)
 				}
 			}
-			if tc.wantPaths != nil && !reflect.DeepEqual(paths, tc.wantPaths) {
+			if !reflect.DeepEqual(paths, tc.wantPaths) {
 				t.Errorf("requests = %q; want %q", paths, tc.wantPaths)
 			}
 		})

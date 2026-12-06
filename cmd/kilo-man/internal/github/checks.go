@@ -81,7 +81,7 @@ func (c *Client) RequiredChecks(ctx context.Context, key CIKey, required []strin
 	}
 	var runs []run
 	query := url.Values{"event": {key.Event}, "branch": {key.Branch}, "head_sha": {key.SHA}}
-	if err := c.forEachPage(ctx, prefix+"/actions/runs", query, func(item json.RawMessage) error {
+	if err := c.forEachPage(ctx, prefix+"/actions/runs", query, "workflow_runs", func(item json.RawMessage) error {
 		var raw run
 		if err := json.Unmarshal(item, &raw); err != nil {
 			return fmt.Errorf("%w: не удалось разобрать запуск: %v", ErrUnavailable, err)
@@ -107,7 +107,7 @@ func (c *Client) RequiredChecks(ctx context.Context, key CIKey, required []strin
 		if len(jobs) == len(required) {
 			break // every required check is found, the older runs change nothing
 		}
-		if err := c.forEachPage(ctx, prefix+"/actions/runs/"+strconv.FormatInt(r.ID, 10)+"/jobs", nil, func(item json.RawMessage) error {
+		if err := c.forEachPage(ctx, prefix+"/actions/runs/"+strconv.FormatInt(r.ID, 10)+"/jobs", nil, "jobs", func(item json.RawMessage) error {
 			var raw job
 			if err := json.Unmarshal(item, &raw); err != nil {
 				return fmt.Errorf("%w: не удалось разобрать задание: %v", ErrUnavailable, err)

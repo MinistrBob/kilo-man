@@ -78,7 +78,7 @@ func (c *Client) PullRequest(ctx context.Context, repo string, number int) (Pull
 		HeadBranch: raw.Head.Ref, HeadSHA: raw.Head.SHA, BaseBranch: raw.Base.Ref, URL: raw.HTMLURL,
 	}
 
-	if err := c.forEachPage(ctx, prefix+"/issues/"+numberPath+"/comments", nil, func(item json.RawMessage) error {
+	if err := c.forEachPage(ctx, prefix+"/issues/"+numberPath+"/comments", nil, "", func(item json.RawMessage) error {
 		var raw struct {
 			NodeID string `json:"node_id"`
 			User   struct {
@@ -97,7 +97,7 @@ func (c *Client) PullRequest(ctx context.Context, repo string, number int) (Pull
 		return PullRequest{}, fmt.Errorf("PR %s#%d: обсуждение: %w", repo, number, err)
 	}
 
-	if err := c.forEachPage(ctx, prefix+"/pulls/"+numberPath+"/reviews", nil, func(item json.RawMessage) error {
+	if err := c.forEachPage(ctx, prefix+"/pulls/"+numberPath+"/reviews", nil, "", func(item json.RawMessage) error {
 		var raw struct {
 			NodeID string `json:"node_id"`
 			User   struct {

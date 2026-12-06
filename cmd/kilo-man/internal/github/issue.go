@@ -127,8 +127,10 @@ func repoPath(repo string) (string, error) {
 }
 
 // forEachPage reads the list at path, query being its fixed parameters, page by page
-// of pageSize items and hands every item to fn in order. It stops at the first short page.
-func (c *Client) forEachPage(ctx context.Context, path string, query url.Values, fn func(json.RawMessage) error) error {
+// of pageSize items and hands every item to fn in order. wrapper names the field that keeps
+// the list in the answer, or is empty when the answer is the list itself. It stops at the
+// first short page.
+func (c *Client) forEachPage(ctx context.Context, path string, query url.Values, wrapper string, fn func(json.RawMessage) error) error {
 	const pageSize = 100
 	parameters := url.Values{}
 	for name, values := range query {
@@ -137,19 +139,40 @@ func (c *Client) forEachPage(ctx context.Context, path string, query url.Values,
 	parameters.Set("per_page", strconv.Itoa(pageSize))
 	for page := 1; ; page++ {
 		parameters.Set("page", strconv.Itoa(page))
-		var batch []json.RawMessage
-		if err := c.get(ctx, path+"?"+parameters.Encode(), &batch); err != nil {
+		var answer json.RawMessage
+		if err := c.get(ctx, path+"?"+parameters.Encode(), &answer); err != nil {
 			return err
 		}
-		for _, item := range batch {
+		items, err := listItems(answer, wrapper)
+		if err != nil {
+			return fmt.Errorf("%w: не удалось разобрать ответ: %v", ErrUnavailable, err)
+		}
+		for _, item := range items {
 			if err := fn(item); err != nil {
 				return err
 			}
 		}
-		if len(batch) < pageSize {
+		if len(items) < pageSize {
 			return nil
 		}
 	}
+}
+
+// listItems returns the list of one page of a list answer. The comments and reviews of a
+// pull request are answered by the array itself. The Actions lists wrap the array into an
+// object with its count, where the array sits under wrapper, workflow_runs or jobs.
+func listItems(answer json.RawMessage, wrapper string) ([]json.RawMessage, error) {
+	if wrapper != "" {
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal(answer, &object); err != nil {
+			return nil, err
+		}
+		if answer = object[wrapper]; answer == nil {
+			return nil, fmt.Errorf("в ответе нет поля %q", wrapper)
+		}
+	}
+	var items []json.RawMessage
+	return items, json.Unmarshal(answer, &items)
 }
 
 // rateLimited reports an exhausted GitHub limit, which GitHub signals with 403.

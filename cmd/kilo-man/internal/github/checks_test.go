@@ -28,13 +28,13 @@ var prKey = CIKey{"example/tp", feature, EventPullRequest, shaB}
 
 var pushKey = CIKey{"example/tp", "develop", EventPush, shaM}
 
-// workflowRun is one GitHub Actions run, jobs is the JSON of its jobs.
+// workflowRun is one GitHub Actions run, jobs are the JSON jobs of its answer.
 type workflowRun struct {
 	id     int64
 	event  string
 	branch string
 	sha    string
-	jobs   string
+	jobs   []string
 }
 
 func (r workflowRun) json() string {
@@ -42,25 +42,27 @@ func (r workflowRun) json() string {
 		r.id, r.event, r.branch, r.sha)
 }
 
+// job is one job of a run. A job that has not completed has conclusion null, as GitHub answers.
 func job(name, status, conclusion string) string {
-	return fmt.Sprintf(`{"id":1,"run_id":1,"name":%q,"status":%q,"conclusion":%q,"html_url":%q}`, name, status, conclusion, jobURL)
-}
-
-func jobsList(jobs ...string) string {
-	return `[` + strings.Join(jobs, ",") + `]`
+	if conclusion == "" {
+		conclusion = "null"
+	} else {
+		conclusion = strconv.Quote(conclusion)
+	}
+	return fmt.Sprintf(`{"id":1,"run_id":1,"name":%q,"status":%q,"conclusion":%s,"html_url":%q}`, name, status, conclusion, jobURL)
 }
 
 // prRun is the CI of the PR on sha, pushRun is the CI of the push to develop on sha.
-func prRun(id int64, sha, jobs string) workflowRun {
+func prRun(id int64, sha string, jobs ...string) workflowRun {
 	return workflowRun{id: id, event: EventPullRequest, branch: feature, sha: sha, jobs: jobs}
 }
 
-func pushRun(id int64, sha, jobs string) workflowRun {
+func pushRun(id int64, sha string, jobs ...string) workflowRun {
 	return workflowRun{id: id, event: EventPush, branch: "develop", sha: sha, jobs: jobs}
 }
 
 // passedJob is the single required job "check" that has passed.
-var passedJob = jobsList(job("check", "completed", "success"))
+var passedJob = []string{job("check", "completed", "success")}
 
 // check is the required job "check" observed with the given GitHub status and conclusion.
 func check(state, status, conclusion string) Check {
@@ -77,12 +79,15 @@ func jobsQuery(id int64) string {
 
 // runsServer answers the list of runs with every run whatever filter the request carries,
 // so the adapter has to match the key itself, and answers the jobs of the run in the path.
+// Both answers repeat the documented form of GitHub Actions: an object with the count
+// and the array under the field workflow_runs or jobs.
 type runsServer struct {
 	runs       []workflowRun
 	runsStatus int
 	jobsStatus int
 	runsHeader http.Header
-	runsBody   string
+	runsBody   string // the answer of the runs list instead of the fixture
+	jobsBody   string // the answer of every jobs list instead of the fixture
 	paths      []string
 }
 
@@ -105,17 +110,19 @@ func (s *runsServer) start(t *testing.T) *httptest.Server {
 			for i, run := range s.runs {
 				items[i] = run.json()
 			}
-			io.WriteString(w, "["+strings.Join(items, ",")+"]")
+			io.WriteString(w, fmt.Sprintf(`{"total_count":%d,"workflow_runs":[%s]}`, len(items), strings.Join(items, ",")))
 		case strings.HasPrefix(r.URL.Path, runsPath+"/") && strings.HasSuffix(r.URL.Path, "/jobs"):
-			if s.jobsStatus != 0 {
-				w.WriteHeader(s.jobsStatus)
-				io.WriteString(w, `{"message":"Resource not accessible by integration"}`)
+			if s.jobsStatus != 0 || s.jobsBody != "" {
+				if s.jobsStatus != 0 {
+					w.WriteHeader(s.jobsStatus)
+				}
+				io.WriteString(w, s.jobsBody)
 				return
 			}
 			id, _ := strconv.ParseInt(strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, runsPath+"/"), "/jobs"), 10, 64)
 			for _, run := range s.runs {
 				if run.id == id {
-					io.WriteString(w, run.jobs)
+					io.WriteString(w, fmt.Sprintf(`{"total_count":%d,"jobs":[%s]}`, len(run.jobs), strings.Join(run.jobs, ",")))
 					return
 				}
 			}
@@ -131,6 +138,8 @@ func (s *runsServer) start(t *testing.T) *httptest.Server {
 func TestRequiredChecks(t *testing.T) {
 	passed := check(CISuccess, "completed", "success")
 	missing := Check{Name: "check", State: CIPending}
+	askPR := runsQuery(prKey)
+	askPush := runsQuery(pushKey)
 
 	tests := []struct {
 		name       string
@@ -142,94 +151,101 @@ func TestRequiredChecks(t *testing.T) {
 		wantPaths  []string
 	}{
 		{
-			name: "PR checks on B passed", runs: []workflowRun{prRun(1, shaB, passedJob)}, key: prKey, required: []string{"check"},
-			wantState: CISuccess, wantChecks: []Check{passed}, wantPaths: []string{runsQuery(prKey), jobsQuery(1)},
+			name: "PR checks on B passed", runs: []workflowRun{prRun(1, shaB, passedJob...)}, key: prKey, required: []string{"check"},
+			wantState: CISuccess, wantChecks: []Check{passed}, wantPaths: []string{askPR, jobsQuery(1)},
 		},
 		{
-			name: "head moved to B while only A is green", runs: []workflowRun{prRun(1, shaA, passedJob)}, key: prKey, required: []string{"check"},
-			wantState: CIPending, wantChecks: []Check{missing}, wantPaths: []string{runsQuery(prKey)},
+			name: "head moved to B while only A is green", runs: []workflowRun{prRun(1, shaA, passedJob...)}, key: prKey, required: []string{"check"},
+			wantState: CIPending, wantChecks: []Check{missing}, wantPaths: []string{askPR},
 		},
 		{
-			name: "PR on B passed, push to develop on M not started", runs: []workflowRun{prRun(1, shaB, passedJob)}, key: pushKey, required: []string{"check"},
-			wantState: CIPending, wantChecks: []Check{missing}, wantPaths: []string{runsQuery(pushKey)},
+			name: "PR on B passed, push to develop on M not started", runs: []workflowRun{prRun(1, shaB, passedJob...)}, key: pushKey, required: []string{"check"},
+			wantState: CIPending, wantChecks: []Check{missing}, wantPaths: []string{askPush},
 		},
 		{
-			name: "push to develop on M queued", runs: []workflowRun{prRun(1, shaB, passedJob), pushRun(2, shaM, jobsList(job("check", "queued", "")))},
+			name: "push to develop on M queued", runs: []workflowRun{prRun(1, shaB, passedJob...), pushRun(2, shaM, job("check", "queued", ""))},
 			key: pushKey, required: []string{"check"},
-			wantState: CIPending, wantChecks: []Check{check(CIPending, "queued", "")}, wantPaths: []string{runsQuery(pushKey), jobsQuery(2)},
+			wantState: CIPending, wantChecks: []Check{check(CIPending, "queued", "")}, wantPaths: []string{askPush, jobsQuery(2)},
 		},
 		{
-			name: "push to develop on M running", runs: []workflowRun{pushRun(2, shaM, jobsList(job("check", "in_progress", "")))},
+			name: "push to develop on M running", runs: []workflowRun{pushRun(2, shaM, job("check", "in_progress", ""))},
 			key: pushKey, required: []string{"check"},
-			wantState: CIPending, wantChecks: []Check{check(CIPending, "in_progress", "")},
+			wantState: CIPending, wantChecks: []Check{check(CIPending, "in_progress", "")}, wantPaths: []string{askPush, jobsQuery(2)},
 		},
 		{
-			name: "cancelled push to develop on M keeps the wait", runs: []workflowRun{pushRun(2, shaM, jobsList(job("check", "completed", "cancelled")))},
+			name: "cancelled push to develop on M keeps the wait", runs: []workflowRun{pushRun(2, shaM, job("check", "completed", "cancelled"))},
 			key: pushKey, required: []string{"check"},
-			wantState: CIPending, wantChecks: []Check{check(CIPending, "completed", "cancelled")},
+			wantState: CIPending, wantChecks: []Check{check(CIPending, "completed", "cancelled")}, wantPaths: []string{askPush, jobsQuery(2)},
 		},
 		{
-			name: "push to develop on M passed", runs: []workflowRun{prRun(1, shaB, passedJob), pushRun(2, shaM, passedJob)},
+			name: "push to develop on M passed", runs: []workflowRun{prRun(1, shaB, passedJob...), pushRun(2, shaM, passedJob...)},
 			key: pushKey, required: []string{"check"},
-			wantState: CISuccess, wantChecks: []Check{passed}, wantPaths: []string{runsQuery(pushKey), jobsQuery(2)},
+			wantState: CISuccess, wantChecks: []Check{passed}, wantPaths: []string{askPush, jobsQuery(2)},
 		},
 		{
-			name: "push to develop on M failed", runs: []workflowRun{pushRun(2, shaM, jobsList(job("check", "completed", "failure")))},
+			name: "push to develop on M failed", runs: []workflowRun{pushRun(2, shaM, job("check", "completed", "failure"))},
 			key: pushKey, required: []string{"check"},
-			wantState: CIFailure, wantChecks: []Check{check(CIFailure, "completed", "failure")},
+			wantState: CIFailure, wantChecks: []Check{check(CIFailure, "completed", "failure")}, wantPaths: []string{askPush, jobsQuery(2)},
 		},
 		{
-			name: "timed out is a failure", runs: []workflowRun{pushRun(2, shaM, jobsList(job("check", "completed", "timed_out")))},
+			name: "timed out is a failure", runs: []workflowRun{pushRun(2, shaM, job("check", "completed", "timed_out"))},
 			key: pushKey, required: []string{"check"},
-			wantState: CIFailure, wantChecks: []Check{check(CIFailure, "completed", "timed_out")},
+			wantState: CIFailure, wantChecks: []Check{check(CIFailure, "completed", "timed_out")}, wantPaths: []string{askPush, jobsQuery(2)},
 		},
 		{
-			name: "skipped is not a success", runs: []workflowRun{pushRun(2, shaM, jobsList(job("check", "completed", "skipped")))},
+			name: "skipped is not a success", runs: []workflowRun{pushRun(2, shaM, job("check", "completed", "skipped"))},
 			key: pushKey, required: []string{"check"},
-			wantState: CIFailure, wantChecks: []Check{check(CIFailure, "completed", "skipped")},
+			wantState: CIFailure, wantChecks: []Check{check(CIFailure, "completed", "skipped")}, wantPaths: []string{askPush, jobsQuery(2)},
 		},
 		{
-			name: "a required check nobody runs is awaited", runs: []workflowRun{prRun(1, shaB, passedJob)}, key: prKey, required: []string{"check", "lint"},
-			wantState: CIPending, wantChecks: []Check{passed, {Name: "lint", State: CIPending}},
+			name: "a required check nobody runs is awaited", runs: []workflowRun{prRun(1, shaB, passedJob...)}, key: prKey, required: []string{"check", "lint"},
+			wantState: CIPending, wantChecks: []Check{passed, {Name: "lint", State: CIPending}}, wantPaths: []string{askPR, jobsQuery(1)},
 		},
 		{
-			name: "push to the PR branch is not the PR checks", runs: []workflowRun{pushRun(1, shaB, passedJob)},
+			name: "push to the PR branch is not the PR checks", runs: []workflowRun{pushRun(1, shaB, passedJob...)},
 			key: prKey, required: []string{"check"},
-			wantState: CIPending, wantChecks: []Check{missing}, wantPaths: []string{runsQuery(prKey)},
+			wantState: CIPending, wantChecks: []Check{missing}, wantPaths: []string{askPR},
 		},
 		{
-			name: "PR checks on the merge commit are not the push checks", runs: []workflowRun{prRun(1, shaM, passedJob)},
+			name: "PR checks on the merge commit are not the push checks", runs: []workflowRun{prRun(1, shaM, passedJob...)},
 			key: pushKey, required: []string{"check"},
-			wantState: CIPending, wantChecks: []Check{missing}, wantPaths: []string{runsQuery(pushKey)},
+			wantState: CIPending, wantChecks: []Check{missing}, wantPaths: []string{askPush},
 		},
 		{
 			name: "push to another branch is not the push to develop", runs: []workflowRun{{id: 1, event: EventPush, branch: "main", sha: shaM, jobs: passedJob}},
 			key: pushKey, required: []string{"check"},
-			wantState: CIPending, wantChecks: []Check{missing}, wantPaths: []string{runsQuery(pushKey)},
+			wantState: CIPending, wantChecks: []Check{missing}, wantPaths: []string{askPush},
 		},
 		{
-			name: "the newest run decides", runs: []workflowRun{prRun(1, shaB, jobsList(job("check", "completed", "failure"))), prRun(2, shaB, passedJob)},
+			name: "the newest run decides", runs: []workflowRun{prRun(1, shaB, job("check", "completed", "failure")), prRun(2, shaB, passedJob...)},
 			key: prKey, required: []string{"check"},
-			wantState: CISuccess, wantChecks: []Check{passed}, wantPaths: []string{runsQuery(prKey), jobsQuery(2)},
+			wantState: CISuccess, wantChecks: []Check{passed}, wantPaths: []string{askPR, jobsQuery(2)},
 		},
 		{
-			name: "the newest run keeps the wait", runs: []workflowRun{prRun(1, shaB, passedJob), prRun(2, shaB, jobsList(job("check", "in_progress", "")))},
+			name: "the newest run keeps the wait", runs: []workflowRun{prRun(1, shaB, passedJob...), prRun(2, shaB, job("check", "in_progress", ""))},
 			key: prKey, required: []string{"check"},
-			wantState: CIPending, wantChecks: []Check{check(CIPending, "in_progress", "")},
+			wantState: CIPending, wantChecks: []Check{check(CIPending, "in_progress", "")}, wantPaths: []string{askPR, jobsQuery(2)},
 		},
 		{
 			name: "checks spread over several runs", runs: []workflowRun{
-				prRun(1, shaB, jobsList(job("check", "completed", "success"))),
-				prRun(2, shaB, jobsList(job("lint", "completed", "success"))),
+				prRun(1, shaB, job("check", "completed", "success")),
+				prRun(2, shaB, job("lint", "completed", "success")),
 			},
 			key: prKey, required: []string{"check", "lint"},
 			wantState: CISuccess, wantChecks: []Check{passed, {Name: "lint", State: CISuccess, Status: "completed", Conclusion: "success", URL: jobURL}},
-			wantPaths: []string{runsQuery(prKey), jobsQuery(2), jobsQuery(1)},
+			wantPaths: []string{askPR, jobsQuery(2), jobsQuery(1)},
 		},
 		{
-			name: "one failed check fails the observation", runs: []workflowRun{prRun(1, shaB, jobsList(job("check", "completed", "success"), job("lint", "completed", "failure")))},
+			name: "one failed check fails the observation", runs: []workflowRun{prRun(1, shaB, job("check", "completed", "success"), job("lint", "completed", "failure"))},
 			key: prKey, required: []string{"check", "lint"},
 			wantState: CIFailure, wantChecks: []Check{passed, {Name: "lint", State: CIFailure, Status: "completed", Conclusion: "failure", URL: jobURL}},
+			wantPaths: []string{askPR, jobsQuery(1)},
+		},
+		{
+			name: "a failure after a pending check fails the observation", runs: []workflowRun{prRun(1, shaB, job("lint", "in_progress", ""), job("check", "completed", "failure"))},
+			key: prKey, required: []string{"lint", "check"},
+			wantState: CIFailure, wantChecks: []Check{{Name: "lint", State: CIPending, Status: "in_progress", URL: jobURL}, check(CIFailure, "completed", "failure")},
+			wantPaths: []string{askPR, jobsQuery(1)},
 		},
 	}
 	for _, tc := range tests {
@@ -251,7 +267,7 @@ func TestRequiredChecks(t *testing.T) {
 			if !reflect.DeepEqual(got.Checks, tc.wantChecks) {
 				t.Errorf("RequiredChecks().Checks = %+v; want %+v", got.Checks, tc.wantChecks)
 			}
-			if tc.wantPaths != nil && !reflect.DeepEqual(fixture.paths, tc.wantPaths) {
+			if !reflect.DeepEqual(fixture.paths, tc.wantPaths) {
 				t.Errorf("requests = %q; want %q", fixture.paths, tc.wantPaths)
 			}
 		})
@@ -259,6 +275,8 @@ func TestRequiredChecks(t *testing.T) {
 }
 
 func TestRequiredChecksAccessError(t *testing.T) {
+	askPR := runsQuery(prKey)
+
 	tests := []struct {
 		name       string
 		runs       []workflowRun
@@ -266,25 +284,32 @@ func TestRequiredChecksAccessError(t *testing.T) {
 		jobsStatus int
 		runsHeader http.Header
 		runsBody   string
+		jobsBody   string
 		wantErr    error
 		wantPaths  []string
 	}{
 		{name: "runs forbidden", runsStatus: http.StatusForbidden, runsBody: `{"message":"Resource not accessible by integration"}`,
-			wantErr: ErrUnauthorized, wantPaths: []string{runsQuery(prKey)}},
-		{name: "runs unauthorized", runsStatus: http.StatusUnauthorized, wantErr: ErrUnauthorized},
-		{name: "runs missing", runsStatus: http.StatusNotFound, wantErr: ErrNotFound},
-		{name: "runs unavailable", runsStatus: http.StatusBadGateway, wantErr: ErrUnavailable},
+			wantErr: ErrUnauthorized, wantPaths: []string{askPR}},
+		{name: "runs unauthorized", runsStatus: http.StatusUnauthorized, wantErr: ErrUnauthorized, wantPaths: []string{askPR}},
+		{name: "runs missing", runsStatus: http.StatusNotFound, wantErr: ErrNotFound, wantPaths: []string{askPR}},
+		{name: "runs unavailable", runsStatus: http.StatusBadGateway, wantErr: ErrUnavailable, wantPaths: []string{askPR}},
 		{name: "runs rate limited", runsStatus: http.StatusForbidden, runsHeader: http.Header{"X-RateLimit-Remaining": {"0"}},
-			runsBody: `{"message":"API rate limit exceeded"}`, wantErr: ErrUnavailable},
-		{name: "runs truncated", runsBody: `[{"id":`, wantErr: ErrUnavailable},
-		{name: "jobs forbidden", runs: []workflowRun{prRun(1, shaB, passedJob)}, jobsStatus: http.StatusForbidden,
-			wantErr: ErrUnauthorized, wantPaths: []string{runsQuery(prKey), jobsQuery(1)}},
-		{name: "jobs unavailable", runs: []workflowRun{prRun(1, shaB, passedJob)}, jobsStatus: http.StatusBadGateway, wantErr: ErrUnavailable},
-		{name: "jobs truncated", runs: []workflowRun{prRun(1, shaB, `[{"id":`)}, wantErr: ErrUnavailable},
+			runsBody: `{"message":"API rate limit exceeded"}`, wantErr: ErrUnavailable, wantPaths: []string{askPR}},
+		{name: "runs truncated", runsBody: `{"total_count":1,"workflow_runs":[{"id":`, wantErr: ErrUnavailable, wantPaths: []string{askPR}},
+		{name: "runs answer is a bare array", runsBody: "[" + prRun(1, shaB, passedJob...).json() + "]",
+			wantErr: ErrUnavailable, wantPaths: []string{askPR}},
+		{name: "jobs forbidden", runs: []workflowRun{prRun(1, shaB, passedJob...)}, jobsStatus: http.StatusForbidden,
+			wantErr: ErrUnauthorized, wantPaths: []string{askPR, jobsQuery(1)}},
+		{name: "jobs unavailable", runs: []workflowRun{prRun(1, shaB, passedJob...)}, jobsStatus: http.StatusBadGateway,
+			wantErr: ErrUnavailable, wantPaths: []string{askPR, jobsQuery(1)}},
+		{name: "jobs truncated", runs: []workflowRun{prRun(1, shaB, passedJob...)}, jobsBody: `{"total_count":1,"jobs":[{"id":`,
+			wantErr: ErrUnavailable, wantPaths: []string{askPR, jobsQuery(1)}},
+		{name: "jobs answer without jobs", runs: []workflowRun{prRun(1, shaB, passedJob...)}, jobsBody: `{"total_count":0}`,
+			wantErr: ErrUnavailable, wantPaths: []string{askPR, jobsQuery(1)}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			fixture := runsServer{runs: tc.runs, runsStatus: tc.runsStatus, jobsStatus: tc.jobsStatus, runsHeader: tc.runsHeader, runsBody: tc.runsBody}
+			fixture := runsServer{runs: tc.runs, runsStatus: tc.runsStatus, jobsStatus: tc.jobsStatus, runsHeader: tc.runsHeader, runsBody: tc.runsBody, jobsBody: tc.jobsBody}
 			server := fixture.start(t)
 			defer server.Close()
 
@@ -295,7 +320,7 @@ func TestRequiredChecksAccessError(t *testing.T) {
 			if !reflect.DeepEqual(got, CI{}) {
 				t.Errorf("RequiredChecks() = %+v; want no check state next to the access error", got)
 			}
-			if tc.wantPaths != nil && !reflect.DeepEqual(fixture.paths, tc.wantPaths) {
+			if !reflect.DeepEqual(fixture.paths, tc.wantPaths) {
 				t.Errorf("requests = %q; want %q", fixture.paths, tc.wantPaths)
 			}
 		})
