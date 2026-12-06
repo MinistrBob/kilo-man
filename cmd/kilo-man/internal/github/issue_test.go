@@ -17,6 +17,7 @@ func TestIssue(t *testing.T) {
 	tests := []struct {
 		name, repo, repositoryBody, issueBody string
 		issue, repositoryStatus, issueStatus  int
+		issueHeader                           http.Header
 		want                                  Issue
 		wantErr                               error
 	}{
@@ -30,8 +31,17 @@ func TestIssue(t *testing.T) {
 		{name: "number is pull request", repo: "example/tp", issue: 7, repositoryBody: repositoryJSON, issueBody: pullJSON, wantErr: ErrNotFound},
 		{name: "repository unavailable", repo: "example/tp", issue: 7, repositoryStatus: http.StatusBadGateway, wantErr: ErrUnavailable},
 		{name: "issue rate limited", repo: "example/tp", issue: 7, repositoryBody: repositoryJSON, issueStatus: http.StatusTooManyRequests, wantErr: ErrUnavailable},
+		{name: "issue primary limit exhausted", repo: "example/tp", issue: 7, repositoryBody: repositoryJSON, issueStatus: http.StatusForbidden,
+			issueHeader: http.Header{"X-RateLimit-Remaining": {"0"}}, issueBody: `{"message":"API rate limit exceeded"}`, wantErr: ErrUnavailable},
+		{name: "issue secondary limit by retry-after", repo: "example/tp", issue: 7, repositoryBody: repositoryJSON, issueStatus: http.StatusForbidden,
+			issueHeader: http.Header{"Retry-After": {"60"}}, issueBody: `{"message":"You have exceeded a secondary rate limit."}`, wantErr: ErrUnavailable},
+		{name: "issue limit exhausted by message only", repo: "example/tp", issue: 7, repositoryBody: repositoryJSON, issueStatus: http.StatusForbidden,
+			issueBody: `{"message":"API rate limit exceeded for 1.2.3.4."}`, wantErr: ErrUnavailable},
+		{name: "repository empty node id", repo: "example/tp", issue: 7, repositoryBody: `{"id":123,"full_name":"example/tp"}`, issueBody: issueJSON, wantErr: ErrUnavailable},
 		{name: "unauthorized", repo: "example/tp", issue: 7, repositoryStatus: http.StatusUnauthorized, wantErr: ErrUnauthorized},
-		{name: "forbidden", repo: "example/tp", issue: 7, repositoryBody: repositoryJSON, issueStatus: http.StatusForbidden, wantErr: ErrUnauthorized},
+		{name: "forbidden", repo: "example/tp", issue: 7, repositoryBody: repositoryJSON, issueStatus: http.StatusForbidden, issueBody: `{"message":"Must have admin rights to Repository."}`, wantErr: ErrUnauthorized},
+		{name: "repository forbidden", repo: "example/tp", issue: 7, repositoryStatus: http.StatusForbidden, repositoryBody: `{"message":"Resource not accessible by integration"}`, wantErr: ErrUnauthorized},
+		{name: "repository limit exhausted", repo: "example/tp", issue: 7, repositoryStatus: http.StatusForbidden, repositoryBody: `{"message":"API rate limit exceeded"}`, wantErr: ErrUnavailable},
 		{name: "truncated answer", repo: "example/tp", issue: 7, repositoryBody: repositoryJSON, issueBody: `{"node_id":`, wantErr: ErrUnavailable},
 		{name: "answer for other number", repo: "example/tp", issue: 7, repositoryBody: repositoryJSON, issueBody: `{"node_id":"I","number":8,"html_url":"u"}`, wantErr: ErrUnavailable},
 	}
@@ -50,6 +60,9 @@ func TestIssue(t *testing.T) {
 						status = tc.issueStatus
 					}
 					body = tc.issueBody
+					for key, values := range tc.issueHeader {
+						w.Header()[key] = values
+					}
 				} else if tc.repositoryStatus != 0 {
 					status = tc.repositoryStatus
 				}
@@ -70,6 +83,9 @@ func TestIssue(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Errorf("Issue() = %+v; want %+v", got, tc.want)
+			}
+			if got.RepoID == "" {
+				t.Errorf("Issue().RepoID is empty")
 			}
 			if want := []string{"GET /repos/example/tp", "GET /repos/example/tp/issues/7"}; len(paths) != 2 || paths[0] != want[0] || paths[1] != want[1] {
 				t.Errorf("requests = %q; want %q", paths, want)

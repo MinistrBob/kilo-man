@@ -60,6 +60,9 @@ func (c *Client) Issue(ctx context.Context, repo string, number int) (Issue, err
 	if err := c.get(ctx, prefix, &repository); err != nil {
 		return Issue{}, fmt.Errorf("репозиторий %s: %w", repo, err)
 	}
+	if repository.ID == "" {
+		return Issue{}, fmt.Errorf("репозиторий %s: %w: неполный ответ", repo, ErrUnavailable)
+	}
 	var raw struct {
 		ID       string          `json:"node_id"`
 		Number   int             `json:"number"`
@@ -92,21 +95,31 @@ func (c *Client) get(ctx context.Context, path string, target any) error {
 		return fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
 	switch {
 	case resp.StatusCode == http.StatusOK:
 	case resp.StatusCode == http.StatusNotFound:
 		return ErrNotFound
-	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+	case resp.StatusCode == http.StatusUnauthorized:
 		return fmt.Errorf("%w: статус %d", ErrUnauthorized, resp.StatusCode)
+	case resp.StatusCode == http.StatusForbidden && !rateLimited(resp.Header, body):
+		return fmt.Errorf("%w: статус %d", ErrUnauthorized, resp.StatusCode)
+	case resp.StatusCode == http.StatusForbidden:
+		return fmt.Errorf("%w: статус %d, исчерпан лимит запросов", ErrUnavailable, resp.StatusCode)
 	default:
 		return fmt.Errorf("%w: статус %d", ErrUnavailable, resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 	if err := json.Unmarshal(body, target); err != nil {
 		return fmt.Errorf("%w: не удалось разобрать ответ: %v", ErrUnavailable, err)
 	}
 	return nil
+}
+
+// rateLimited reports an exhausted GitHub limit, which GitHub signals with 403.
+func rateLimited(header http.Header, body []byte) bool {
+	return header.Get("X-RateLimit-Remaining") == "0" || header.Get("Retry-After") != "" ||
+		strings.Contains(strings.ToLower(string(body)), "rate limit")
 }

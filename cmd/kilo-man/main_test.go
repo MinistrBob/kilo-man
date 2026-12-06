@@ -215,6 +215,9 @@ func TestConnect(t *testing.T) {
 				t.Errorf("spec[%q] = %q; want %q", key, result.Spec[key], value)
 			}
 		}
+		if result.Issue.RepoID == "" {
+			t.Errorf("issue.repo_id is empty; want non-empty repository identity")
+		}
 		if got := result.Issue; got.RepoID != "R_kgDOB" || got.IssueID != "I_kwD" || got.Number != 7 || got.Title != "M1-11" || got.Body != "Подключить issue" || got.URL != "https://github.com/example/tp/issues/7" {
 			t.Errorf("issue = %+v; want identity, number, title, body and URL", got)
 		}
@@ -240,6 +243,8 @@ func TestConnect(t *testing.T) {
 	}{
 		{"issue missing", `{"message":"Not Found"}`, "объект отсутствует в GitHub", http.StatusNotFound},
 		{"github unavailable", `{"message":"Server Error"}`, "GitHub недоступен", http.StatusInternalServerError},
+		{"issue rate limit exhausted", `{"message":"API rate limit exceeded"}`, "GitHub недоступен", http.StatusForbidden},
+		{"issue access denied", `{"message":"Must have admin rights to Repository."}`, "доступ к GitHub не разрешён", http.StatusForbidden},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			github.status, github.body, github.calls = tc.status, tc.body, 0
