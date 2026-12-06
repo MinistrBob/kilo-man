@@ -3,7 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -132,6 +135,148 @@ func TestCheckSpec(t *testing.T) {
 			want := map[string]string{"path": path, "checked_sha": tc.checked, "accepted_sha": tc.accepted, "content_id": tc.contentID}
 			if !maps.Equal(result, want) {
 				t.Errorf("result = %v; want %v", result, want)
+			}
+		})
+	}
+}
+
+func TestConnect(t *testing.T) {
+	const repository = `{"id":123,"node_id":"R_kgDOB","full_name":"example/tp"}`
+	const issue = `{"id":456,"node_id":"I_kwD","number":7,"title":"M1-11","body":"Подключить issue","html_url":"https://github.com/example/tp/issues/7"}`
+	var github struct {
+		status int
+		body   string
+		calls  int
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		github.calls++
+		if strings.HasSuffix(r.URL.Path, "/issues/7") {
+			w.WriteHeader(github.status)
+			io.WriteString(w, github.body)
+			return
+		}
+		io.WriteString(w, repository)
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	repo := t.TempDir()
+	const path = "docs/spec.md"
+	gitFixture(t, repo, "init", "--quiet", "--template=")
+	if err := os.Mkdir(filepath.Join(repo, "docs"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repo, path), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("# ТЗ\n\nПервая версия.\n")
+	gitFixture(t, repo, "add", "--all")
+	gitFixture(t, repo, "commit", "--quiet", "-m", "accepted spec")
+	accepted := gitFixture(t, repo, "rev-parse", "HEAD")
+	write("# ТЗ\n\nИзменённая редакция.\n")
+	gitFixture(t, repo, "add", "--all")
+	gitFixture(t, repo, "commit", "--quiet", "-m", "change spec")
+	changed := gitFixture(t, repo, "rev-parse", "HEAD")
+
+	connect := func(ref string) (int, string, string) {
+		t.Helper()
+		args := []string{"connect", "--repo", repo, "--path", path, "--ref", ref, "--accepted", accepted, "--github", "example/tp", "--issue", "7"}
+		var stdout, stderr bytes.Buffer
+		code := run(args, &stdout, &stderr)
+		return code, stdout.String(), stderr.String()
+	}
+
+	t.Run("issue read after accepted spec", func(t *testing.T) {
+		github.status, github.body, github.calls = http.StatusOK, issue, 0
+		code, stdout, stderr := connect(accepted)
+		if code != 0 || stderr != "" {
+			t.Fatalf("code = %d, stderr = %q; want success", code, stderr)
+		}
+		var result struct {
+			Spec  map[string]string `json:"spec"`
+			Issue struct {
+				RepoID  string `json:"repo_id"`
+				IssueID string `json:"issue_id"`
+				Number  int    `json:"number"`
+				Title   string `json:"title"`
+				Body    string `json:"body"`
+				URL     string `json:"url"`
+			} `json:"issue"`
+		}
+		if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+			t.Fatalf("invalid result %q: %v", stdout, err)
+		}
+		wantSpec := map[string]string{"path": path, "checked_sha": accepted, "accepted_sha": accepted}
+		for key, value := range wantSpec {
+			if result.Spec[key] != value {
+				t.Errorf("spec[%q] = %q; want %q", key, result.Spec[key], value)
+			}
+		}
+		if result.Issue.RepoID == "" {
+			t.Errorf("issue.repo_id is empty; want non-empty repository identity")
+		}
+		if got := result.Issue; got.RepoID != "R_kgDOB" || got.IssueID != "I_kwD" || got.Number != 7 || got.Title != "M1-11" || got.Body != "Подключить issue" || got.URL != "https://github.com/example/tp/issues/7" {
+			t.Errorf("issue = %+v; want identity, number, title, body and URL", got)
+		}
+		if github.calls != 2 {
+			t.Errorf("GitHub calls = %d; want 2 (repository and issue)", github.calls)
+		}
+	})
+
+	t.Run("spec not accepted means no GitHub call", func(t *testing.T) {
+		github.status, github.body, github.calls = http.StatusOK, issue, 0
+		code, stdout, stderr := connect(changed)
+		if code == 0 || stdout != "" || !strings.Contains(stderr, "редакции не совпадают") || !strings.Contains(stderr, path) {
+			t.Fatalf("code = %d, stdout = %q, stderr = %q; want failure with the spec reason and path", code, stdout, stderr)
+		}
+		if github.calls != 0 {
+			t.Errorf("GitHub calls = %d; want 0", github.calls)
+		}
+	})
+
+	for _, tc := range []struct {
+		name, body, reason string
+		status             int
+	}{
+		{"issue missing", `{"message":"Not Found"}`, "объект отсутствует в GitHub", http.StatusNotFound},
+		{"github unavailable", `{"message":"Server Error"}`, "GitHub недоступен", http.StatusInternalServerError},
+		{"issue rate limit exhausted", `{"message":"API rate limit exceeded"}`, "GitHub недоступен", http.StatusForbidden},
+		{"issue access denied", `{"message":"Must have admin rights to Repository."}`, "доступ к GitHub не разрешён", http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			github.status, github.body, github.calls = tc.status, tc.body, 0
+			code, stdout, stderr := connect(accepted)
+			if code == 0 || stdout != "" || !strings.Contains(stderr, tc.reason) || !strings.Contains(stderr, "example/tp#7") {
+				t.Fatalf("code = %d, stdout = %q, stderr = %q; want failure with %q", code, stdout, stderr, tc.reason)
+			}
+		})
+	}
+
+	t.Run("github unavailable by transport", func(t *testing.T) {
+		t.Setenv(githubAPIEnv, "http://127.0.0.1:1")
+		code, stdout, stderr := connect(accepted)
+		if code == 0 || stdout != "" || !strings.Contains(stderr, "GitHub недоступен") {
+			t.Fatalf("code = %d, stdout = %q, stderr = %q; want failure with unavailability reason", code, stdout, stderr)
+		}
+	})
+
+	for _, args := range [][]string{
+		{"connect", "--repo", repo, "--path", path, "--ref", accepted, "--accepted", accepted, "--github", "example/tp"},
+		{"connect", "--repo", repo, "--path", path, "--ref", accepted, "--accepted", accepted, "--github", "example/tp", "--issue", "0"},
+		{"connect", "--repo", repo, "--path", path, "--ref", accepted, "--accepted", accepted, "--github", "", "--issue", "7"},
+		{"connect", "--repo", repo, "--path", path, "--ref", accepted, "--accepted", accepted, "--github", "example/tp", "--issue", "7", "extra"},
+	} {
+		t.Run("usage "+strings.Join(args[1:], " "), func(t *testing.T) {
+			github.calls = 0
+			var stdout, stderr bytes.Buffer
+			if code := run(args, &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), "kilo-man connect") {
+				t.Errorf("run(%q) = %d, stderr = %q; want 2 and usage", args, code, stderr.String())
+			}
+			if github.calls != 0 || stdout.Len() != 0 {
+				t.Errorf("GitHub calls = %d, stdout = %q; want 0 and empty", github.calls, stdout.String())
 			}
 		})
 	}

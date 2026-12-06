@@ -1,0 +1,125 @@
+// Package github reads the issue and pull request data the coordinator relies on.
+package github
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+// ErrNotFound means GitHub answered that the repository or the issue does not exist.
+var ErrNotFound = errors.New("объект отсутствует в GitHub")
+
+// ErrUnauthorized means GitHub refused the credentials.
+var ErrUnauthorized = errors.New("доступ к GitHub не разрешён")
+
+// ErrUnavailable means no usable answer came from GitHub.
+var ErrUnavailable = errors.New("GitHub недоступен")
+
+// Issue is one prepared issue with the identity SQLite uses.
+type Issue struct {
+	RepoID  string `json:"repo_id"`
+	IssueID string `json:"issue_id"`
+	Number  int    `json:"number"`
+	Title   string `json:"title"`
+	Body    string `json:"body"`
+	URL     string `json:"url"`
+}
+
+// Client calls the GitHub REST API.
+type Client struct {
+	api  string
+	http *http.Client
+}
+
+// NewClient returns a client for apiURL, the base URL of the GitHub REST API.
+func NewClient(apiURL string, httpClient *http.Client) *Client {
+	return &Client{api: strings.TrimRight(apiURL, "/"), http: httpClient}
+}
+
+// Issue reads the issue number from the repository owner/name.
+func (c *Client) Issue(ctx context.Context, repo string, number int) (Issue, error) {
+	if number <= 0 {
+		return Issue{}, fmt.Errorf("%w: номер issue должен быть положительным, получен %d", ErrNotFound, number)
+	}
+	owner, name, ok := strings.Cut(repo, "/")
+	if !ok || owner == "" || name == "" {
+		return Issue{}, fmt.Errorf("%w: ожидался репозиторий в виде owner/name, получен %q", ErrNotFound, repo)
+	}
+	prefix := "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(name)
+
+	var repository struct {
+		ID string `json:"node_id"`
+	}
+	if err := c.get(ctx, prefix, &repository); err != nil {
+		return Issue{}, fmt.Errorf("репозиторий %s: %w", repo, err)
+	}
+	if repository.ID == "" {
+		return Issue{}, fmt.Errorf("репозиторий %s: %w: неполный ответ", repo, ErrUnavailable)
+	}
+	var raw struct {
+		ID       string          `json:"node_id"`
+		Number   int             `json:"number"`
+		Title    string          `json:"title"`
+		Body     string          `json:"body"`
+		HTMLURL  string          `json:"html_url"`
+		PullJSON json.RawMessage `json:"pull_request"`
+	}
+	if err := c.get(ctx, prefix+"/issues/"+strconv.Itoa(number), &raw); err != nil {
+		return Issue{}, fmt.Errorf("issue %s#%d: %w", repo, number, err)
+	}
+	if raw.PullJSON != nil {
+		return Issue{}, fmt.Errorf("issue %s#%d: %w: по этому номеру находится pull request", repo, number, ErrNotFound)
+	}
+	if raw.ID == "" || raw.Number != number || raw.HTMLURL == "" {
+		return Issue{}, fmt.Errorf("issue %s#%d: %w: неполный ответ", repo, number, ErrUnavailable)
+	}
+	return Issue{RepoID: repository.ID, IssueID: raw.ID, Number: raw.Number, Title: raw.Title, Body: raw.Body, URL: raw.HTMLURL}, nil
+}
+
+func (c *Client) get(ctx context.Context, path string, target any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.api+path, nil)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	switch {
+	case resp.StatusCode == http.StatusOK:
+	case resp.StatusCode == http.StatusNotFound:
+		return ErrNotFound
+	case resp.StatusCode == http.StatusUnauthorized:
+		return fmt.Errorf("%w: статус %d", ErrUnauthorized, resp.StatusCode)
+	case resp.StatusCode == http.StatusForbidden && !rateLimited(resp.Header, body):
+		return fmt.Errorf("%w: статус %d", ErrUnauthorized, resp.StatusCode)
+	case resp.StatusCode == http.StatusForbidden:
+		return fmt.Errorf("%w: статус %d, исчерпан лимит запросов", ErrUnavailable, resp.StatusCode)
+	default:
+		return fmt.Errorf("%w: статус %d", ErrUnavailable, resp.StatusCode)
+	}
+	if err := json.Unmarshal(body, target); err != nil {
+		return fmt.Errorf("%w: не удалось разобрать ответ: %v", ErrUnavailable, err)
+	}
+	return nil
+}
+
+// rateLimited reports an exhausted GitHub limit, which GitHub signals with 403.
+func rateLimited(header http.Header, body []byte) bool {
+	return header.Get("X-RateLimit-Remaining") == "0" || header.Get("Retry-After") != "" ||
+		strings.Contains(strings.ToLower(string(body)), "rate limit")
+}
