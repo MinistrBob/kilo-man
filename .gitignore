@@ -1,0 +1,6 @@
+# Служебные каталоги Agent Manager. Документация Kilo не обещает, что они
+# исключаются автоматически.
+.kilo/worktrees/
+.kilo/agent-manager.json
+
+.env
