@@ -4,3 +4,4 @@
 .kilo/agent-manager.json
 
 .env
+bin/kilo-man
