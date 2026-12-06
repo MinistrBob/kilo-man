@@ -1,0 +1,6 @@
+#!/bin/sh
+# Agent Manager запускает этот файл при создании каждого worktree.
+# WORKTREE_PATH и REPO_PATH задаёт Kilo. Лимит времени — 5 минут.
+set -e
+cd "$WORKTREE_PATH"
+make deps

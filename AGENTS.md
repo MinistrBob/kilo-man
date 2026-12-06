@@ -5,6 +5,7 @@ Kilo-man — координатор разработки на Go. ТП — по�
 - Требования к программе находятся в [ТЗ](docs/spec.md). Принятые доработки оформляются в [журнале изменений](docs/changes/README.md).
 - Перед работой над issue прочитай её критерии, [карту компонентов](docs/design/overview.md) и относящиеся к ней [решения](docs/decisions/0001-coordinator.md).
 - Рабочая ветка проекта — `develop`, релизная — `main`. План и задачи готовятся в отдельных ветках. В ручном цикле PR принимает владелец.
-- Стек задаёт этот проект: Go, SQLite, GitHub и Kilo CLI. Первая задача каркаса настраивает `make deps`, `make build`, `make test`, `make lint`, `make check` и CI.
+- Код CLI и его тесты находятся в `cmd/kilo-man/`. Версия Go задана в `go.mod`. Для проверки используй `make deps` и `make check`. По отдельности доступны `make build`, `make test` и `make lint`. CI запускает те же цели в чистой среде.
+- Перед мержем владелец сверяет ревью и CI с текущим SHA PR. Файлы с секретами и параметры доступа хранятся вне Git. `make secrets` выводит только имена файлов с совпадениями.
 - Проверка на историческом баге использует отдельную копию pipeline-runner. Условия воспроизведения указаны в [протоколе](docs/km-evaluation.md).
 - Общие роли architect, spec-reviewer, planner, developer и reviewer устанавливаются из dev-pipeline. [Роли исходной редакции](https://github.com/MinistrBob/dev-pipeline/tree/b3e213134eab12c597db842562a17a8fb66d2af3/agents) · [Установка и ручной цикл](https://github.com/MinistrBob/dev-pipeline/blob/b3e213134eab12c597db842562a17a8fb66d2af3/docs/process.md)
