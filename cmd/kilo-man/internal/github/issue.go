@@ -48,11 +48,10 @@ func (c *Client) Issue(ctx context.Context, repo string, number int) (Issue, err
 	if number <= 0 {
 		return Issue{}, fmt.Errorf("%w: номер issue должен быть положительным, получен %d", ErrNotFound, number)
 	}
-	owner, name, ok := strings.Cut(repo, "/")
-	if !ok || owner == "" || name == "" {
-		return Issue{}, fmt.Errorf("%w: ожидался репозиторий в виде owner/name, получен %q", ErrNotFound, repo)
+	prefix, err := repoPath(repo)
+	if err != nil {
+		return Issue{}, err
 	}
-	prefix := "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(name)
 
 	var repository struct {
 		ID string `json:"node_id"`
@@ -116,6 +115,41 @@ func (c *Client) get(ctx context.Context, path string, target any) error {
 		return fmt.Errorf("%w: не удалось разобрать ответ: %v", ErrUnavailable, err)
 	}
 	return nil
+}
+
+// repoPath returns the escaped API path of the repository owner/name.
+func repoPath(repo string) (string, error) {
+	owner, name, ok := strings.Cut(repo, "/")
+	if !ok || owner == "" || name == "" {
+		return "", fmt.Errorf("%w: ожидался репозиторий в виде owner/name, получен %q", ErrNotFound, repo)
+	}
+	return "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(name), nil
+}
+
+// forEachPage reads the list at path, query being its fixed parameters, page by page
+// of pageSize items and hands every item to fn in order. It stops at the first short page.
+func (c *Client) forEachPage(ctx context.Context, path string, query url.Values, fn func(json.RawMessage) error) error {
+	const pageSize = 100
+	parameters := url.Values{}
+	for name, values := range query {
+		parameters[name] = values
+	}
+	parameters.Set("per_page", strconv.Itoa(pageSize))
+	for page := 1; ; page++ {
+		parameters.Set("page", strconv.Itoa(page))
+		var batch []json.RawMessage
+		if err := c.get(ctx, path+"?"+parameters.Encode(), &batch); err != nil {
+			return err
+		}
+		for _, item := range batch {
+			if err := fn(item); err != nil {
+				return err
+			}
+		}
+		if len(batch) < pageSize {
+			return nil
+		}
+	}
 }
 
 // rateLimited reports an exhausted GitHub limit, which GitHub signals with 403.
