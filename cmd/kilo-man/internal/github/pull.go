@@ -1,0 +1,124 @@
+package github
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"time"
+)
+
+// PullRequest is the observed state of one pull request.
+type PullRequest struct {
+	Number     int       `json:"number"`
+	State      string    `json:"state"` // open or closed
+	Merged     bool      `json:"merged"`
+	HeadBranch string    `json:"head_branch"`
+	HeadSHA    string    `json:"head_sha"` // the HEAD the next checks and reviews belong to
+	BaseBranch string    `json:"base_branch"`
+	URL        string    `json:"url"`
+	Comments   []Comment `json:"comments"`
+	Reviews    []Review  `json:"reviews"`
+}
+
+// Comment is one message of the pull request discussion.
+type Comment struct {
+	ID        string    `json:"id"`
+	Author    string    `json:"author"`
+	Body      string    `json:"body"`
+	CreatedAt time.Time `json:"created_at"`
+	URL       string    `json:"url"`
+}
+
+// Review is one entry of the pull request review history.
+type Review struct {
+	ID          string    `json:"id"`
+	Author      string    `json:"author"`
+	State       string    `json:"state"` // APPROVED, CHANGES_REQUESTED, COMMENTED or DISMISSED
+	Body        string    `json:"body"`
+	Commit      string    `json:"commit"` // the HEAD the review was submitted on
+	SubmittedAt time.Time `json:"submitted_at"`
+	URL         string    `json:"url"`
+}
+
+// PullRequest reads the pull request number from the repository owner/name together with
+// its discussion and review history. HEAD is what GitHub reports now: a PR that moved from
+// A to B is observed on B, while every review keeps the commit it was given on.
+func (c *Client) PullRequest(ctx context.Context, repo string, number int) (PullRequest, error) {
+	if number <= 0 {
+		return PullRequest{}, fmt.Errorf("%w: номер pull request должен быть положительным, получен %d", ErrNotFound, number)
+	}
+	prefix, err := repoPath(repo)
+	if err != nil {
+		return PullRequest{}, err
+	}
+	numberPath := strconv.Itoa(number)
+
+	var raw struct {
+		Number  int    `json:"number"`
+		State   string `json:"state"`
+		Merged  bool   `json:"merged"`
+		HTMLURL string `json:"html_url"`
+		Head    struct {
+			Ref string `json:"ref"`
+			SHA string `json:"sha"`
+		} `json:"head"`
+		Base struct {
+			Ref string `json:"ref"`
+		} `json:"base"`
+	}
+	if err := c.get(ctx, prefix+"/pulls/"+numberPath, &raw); err != nil {
+		return PullRequest{}, fmt.Errorf("PR %s#%d: %w", repo, number, err)
+	}
+	if raw.Number != number || raw.HTMLURL == "" || raw.Head.Ref == "" || raw.Head.SHA == "" || raw.Base.Ref == "" {
+		return PullRequest{}, fmt.Errorf("PR %s#%d: %w: неполный ответ", repo, number, ErrUnavailable)
+	}
+	pr := PullRequest{
+		Number: raw.Number, State: raw.State, Merged: raw.Merged,
+		HeadBranch: raw.Head.Ref, HeadSHA: raw.Head.SHA, BaseBranch: raw.Base.Ref, URL: raw.HTMLURL,
+	}
+
+	if err := c.forEachPage(ctx, prefix+"/issues/"+numberPath+"/comments", nil, "", func(item json.RawMessage) error {
+		var raw struct {
+			NodeID string `json:"node_id"`
+			User   struct {
+				Login string `json:"login"`
+			} `json:"user"`
+			Body      string    `json:"body"`
+			CreatedAt time.Time `json:"created_at"`
+			HTMLURL   string    `json:"html_url"`
+		}
+		if err := json.Unmarshal(item, &raw); err != nil {
+			return fmt.Errorf("%w: не удалось разобрать комментарий: %v", ErrUnavailable, err)
+		}
+		pr.Comments = append(pr.Comments, Comment{ID: raw.NodeID, Author: raw.User.Login, Body: raw.Body, CreatedAt: raw.CreatedAt, URL: raw.HTMLURL})
+		return nil
+	}); err != nil {
+		return PullRequest{}, fmt.Errorf("PR %s#%d: обсуждение: %w", repo, number, err)
+	}
+
+	if err := c.forEachPage(ctx, prefix+"/pulls/"+numberPath+"/reviews", nil, "", func(item json.RawMessage) error {
+		var raw struct {
+			NodeID string `json:"node_id"`
+			User   struct {
+				Login string `json:"login"`
+			} `json:"user"`
+			State       string    `json:"state"`
+			Body        string    `json:"body"`
+			CommitID    string    `json:"commit_id"`
+			SubmittedAt time.Time `json:"submitted_at"`
+			HTMLURL     string    `json:"html_url"`
+		}
+		if err := json.Unmarshal(item, &raw); err != nil {
+			return fmt.Errorf("%w: не удалось разобрать ревью: %v", ErrUnavailable, err)
+		}
+		pr.Reviews = append(pr.Reviews, Review{
+			ID: raw.NodeID, Author: raw.User.Login, State: raw.State, Body: raw.Body,
+			Commit: raw.CommitID, SubmittedAt: raw.SubmittedAt, URL: raw.HTMLURL,
+		})
+		return nil
+	}); err != nil {
+		return PullRequest{}, fmt.Errorf("PR %s#%d: история ревью: %w", repo, number, err)
+	}
+	return pr, nil
+}
