@@ -8,23 +8,38 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/projectspec"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/runner"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
 
 const checkSpecUsage = "kilo-man check-spec --repo <репозиторий> --path <путь в Git> --ref <ссылка> --accepted <SHA>\n"
 const connectUsage = "kilo-man connect --repo <репозиторий> --path <путь в Git> --ref <ссылка> --accepted <SHA> --github <owner/name> --issue <номер>\n"
-const usage = "kilo-man — координатор разработки\n\nkilo-man [--help]\n" + checkSpecUsage + connectUsage
+const runUsage = "kilo-man run --db <база SQLite> --task <id> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --role <роль> --model <модель> --timeout <длительность> --message <текст>\n"
+const usage = "kilo-man — координатор разработки\n\nkilo-man [--help]\n" + checkSpecUsage + connectUsage + runUsage
 
 // githubAPIEnv overrides the GitHub REST API base URL.
 const githubAPIEnv = "KILO_MAN_GITHUB_API_URL"
 
+// roleTimeout is the time limit of one call when the role does not set its own.
+const roleTimeout = 30 * time.Minute
+
 type connectResult struct {
 	Spec  projectspec.Result `json:"spec"`
 	Issue github.Issue       `json:"issue"`
+}
+
+type callResult struct {
+	ID      int64  `json:"id"`
+	State   string `json:"state"`
+	Session string `json:"session"`
+	Output  string `json:"output"`
+	Error   string `json:"error"`
 }
 
 func main() {
@@ -41,6 +56,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runCheckSpec(args[1:], stdout, stderr)
 	case "connect":
 		return runConnect(args[1:], stdout, stderr)
+	case "run":
+		return runCall(args[1:], stdout, stderr)
 	}
 
 	fmt.Fprintf(stderr, "Неизвестный аргумент %q.\n", args[0])
@@ -127,6 +144,75 @@ func runConnect(args []string, stdout, stderr io.Writer) int {
 	}
 	if err := json.NewEncoder(stdout).Encode(connectResult{Spec: checked, Issue: prepared}); err != nil {
 		fmt.Fprintf(stderr, "ТЗ %q: не удалось вывести результат: %v\n", spec.path, err)
+		return 1
+	}
+	return 0
+}
+
+// runCall prepares the worktree of the task when it has none and runs one call of the role
+// through the slot of the task. The result of the call goes to stdout, a refusal to start
+// and the failure of the role go to stderr.
+func runCall(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("run", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.Usage = func() { fmt.Fprint(stderr, runUsage) }
+	db := flags.String("db", "", "база SQLite КМ")
+	task := flags.Int64("task", 0, "идентификатор задачи в базе")
+	repo := flags.String("repo", "", "локальный репозиторий ТП")
+	base := flags.String("base", "origin/develop", "ветка ТП, от которой задача начинает свою")
+	worktree := flags.String("worktree", "", "абсолютный путь worktree задачи")
+	branch := flags.String("branch", "", "ветка задачи")
+	role := flags.String("role", "", "роль, например developer или reviewer")
+	model := flags.String("model", "", "модель в виде provider/model")
+	variant := flags.String("variant", "", "поддерживаемый моделью уровень рассуждения")
+	timeout := flags.Duration("timeout", roleTimeout, "предел времени вызова")
+	message := flags.String("message", "", "сообщение по issue")
+	fresh := flags.Bool("fresh", false, "новая сессия даже у developer")
+	kilo := flags.String("kilo", "kilo", "путь к Kilo CLI")
+	slots := flags.Int("slots", 1, "общий предел одновременно работающих агентов")
+	if err := flags.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	if flags.NArg() != 0 || *db == "" || *task <= 0 || *repo == "" || *worktree == "" || *branch == "" ||
+		*role == "" || *model == "" || *message == "" {
+		fmt.Fprintln(stderr, "Укажите --db, положительный --task, --repo, --worktree, --branch, --role, --model и --message без позиционных аргументов.")
+		flags.Usage()
+		return 2
+	}
+
+	st, err := store.Open(*db)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer st.Close()
+	calls, err := runner.NewCalls(st, runner.NewKilo(*kilo), runner.Workspace{Repo: *repo, Base: *base},
+		*slots, filepath.Join(filepath.Dir(*db), "logs"))
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	ctx := context.Background()
+	if _, err := calls.Assign(ctx, *task, *worktree, *branch); err != nil {
+		fmt.Fprintf(stderr, "Запуск остановлен до правок: %v.\n", err)
+		return 1
+	}
+	call, err := calls.Call(ctx, *task, runner.Command{Role: *role, Model: *model, Reasoning: *variant,
+		Timeout: *timeout, Worktree: *worktree, Branch: *branch, Message: *message, Fresh: *fresh})
+	if err != nil {
+		fmt.Fprintf(stderr, "Запуск остановлен до правок: %v.\n", err)
+		return 1
+	}
+	if err := json.NewEncoder(stdout).Encode(callResult{ID: call.ID, State: call.State, Session: call.Session,
+		Output: call.Output, Error: call.Err}); err != nil {
+		fmt.Fprintf(stderr, "Вызов %d: не удалось вывести результат: %v\n", call.ID, err)
+		return 1
+	}
+	if call.State != store.CallStopped || call.Err != "" {
+		fmt.Fprintf(stderr, "Вызов %d: %s: %s\n", call.ID, call.State, call.Err)
 		return 1
 	}
 	return 0

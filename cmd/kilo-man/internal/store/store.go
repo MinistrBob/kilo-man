@@ -1,4 +1,5 @@
-// Package store keeps the task, its active attempt and the slot reservation in SQLite.
+// Package store keeps the task, its active attempt, the slot reservation, the worktree,
+// the sessions of the roles and the calls of the roles in SQLite.
 package store
 
 import (
@@ -7,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
@@ -26,8 +28,24 @@ var ErrNotFound = errors.New("запись отсутствует в храни�
 // ErrInvalid means the input cannot identify a task or a slot limit.
 var ErrInvalid = errors.New("недопустимые данные для резервирования")
 
+// ErrWorkspaceAssigned means the task already has its one worktree and branch.
+var ErrWorkspaceAssigned = errors.New("у задачи уже назначены worktree и ветка")
+
+// ErrCallActive means an attempt has a call that is not confirmed stopped, so its slot stays reserved.
+var ErrCallActive = errors.New("по попытке есть незавершённый вызов, состояние процесса неизвестно")
+
 // StateActive marks the one attempt that currently owns the task.
 const StateActive = "active"
+
+// States of one call of a role.
+const (
+	// CallActive means the process of the call is running and nobody has confirmed its end.
+	CallActive = "active"
+	// CallStopped means the process of the call and its descendants are confirmed stopped.
+	CallStopped = "stopped"
+	// CallUnknown means the executor could not confirm whether the process is stopped.
+	CallUnknown = "unknown"
+)
 
 const schema = `
 CREATE TABLE IF NOT EXISTS tasks (
@@ -53,6 +71,29 @@ CREATE TABLE IF NOT EXISTS slots (
 	number      INTEGER PRIMARY KEY,
 	attempt_id  INTEGER NOT NULL UNIQUE REFERENCES attempts(id),
 	reserved_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workspaces (
+	task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
+	path    TEXT NOT NULL,
+	branch  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+	task_id    INTEGER NOT NULL REFERENCES tasks(id),
+	role       TEXT NOT NULL,
+	session_id TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	PRIMARY KEY (task_id, role)
+);
+CREATE TABLE IF NOT EXISTS calls (
+	id          INTEGER PRIMARY KEY,
+	attempt_id  INTEGER NOT NULL REFERENCES attempts(id),
+	role        TEXT NOT NULL,
+	state       TEXT NOT NULL,
+	session_id  TEXT NOT NULL,
+	output      TEXT NOT NULL,
+	error       TEXT NOT NULL,
+	started_at  TEXT NOT NULL,
+	finished_at TEXT NOT NULL
 );
 `
 
@@ -89,6 +130,34 @@ type Reservation struct {
 	Task    Task
 	Attempt Attempt
 	Slot    Slot
+}
+
+// Workspace is the one worktree and branch a task keeps until the end of work on its pull request.
+type Workspace struct {
+	TaskID int64
+	Path   string
+	Branch string
+}
+
+// Session is the Kilo session learned from the calls of one role for one task.
+type Session struct {
+	TaskID    int64
+	Role      string
+	ID        string
+	UpdatedAt time.Time
+}
+
+// Call is one run of a role for an attempt. FinishedAt is zero until the call ends.
+type Call struct {
+	ID         int64
+	AttemptID  int64
+	Role       string
+	State      string
+	Session    string
+	Output     string
+	Err        string
+	StartedAt  time.Time
+	FinishedAt time.Time
 }
 
 // Store is an open SQLite database.
@@ -203,13 +272,6 @@ func (s *Store) Reserve(ctx context.Context, issue github.Issue, slotLimit int) 
 	if active > 0 {
 		return Reservation{}, fmt.Errorf("issue %s: %w", issue.IssueID, ErrAttemptActive)
 	}
-	number, err := freeSlot(ctx, tx, slotLimit)
-	if err != nil {
-		return Reservation{}, err
-	}
-	if number == 0 {
-		return Reservation{}, fmt.Errorf("issue %s: %w", issue.IssueID, ErrSlotBusy)
-	}
 	attempt, err := tx.ExecContext(ctx, `INSERT INTO attempts (task_id, state, created_at) VALUES (?, ?, ?)`,
 		task.ID, StateActive, formatTime(now))
 	if err != nil {
@@ -219,9 +281,9 @@ func (s *Store) Reserve(ctx context.Context, issue github.Issue, slotLimit int) 
 	if err != nil {
 		return Reservation{}, fmt.Errorf("резервирование задачи %d: %w", task.ID, err)
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO slots (number, attempt_id, reserved_at) VALUES (?, ?, ?)`,
-		number, attemptID, formatTime(now)); err != nil {
-		return Reservation{}, fmt.Errorf("резервирование слота %d: %w", number, err)
+	slot, err := insertSlot(ctx, tx, attemptID, slotLimit, now)
+	if err != nil {
+		return Reservation{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return Reservation{}, fmt.Errorf("резервирование задачи %d: %w", task.ID, err)
@@ -229,8 +291,242 @@ func (s *Store) Reserve(ctx context.Context, issue github.Issue, slotLimit int) 
 	return Reservation{
 		Task:    task,
 		Attempt: Attempt{ID: attemptID, TaskID: task.ID, State: StateActive, CreatedAt: now},
-		Slot:    Slot{Number: number, AttemptID: attemptID, ReservedAt: now},
+		Slot:    slot,
 	}, nil
+}
+
+// TakeSlot reserves the lowest free slot of the slotLimit for the active attempt in one
+// transaction, as the dispatcher does before the next call of the same attempt. An attempt
+// that already holds a slot keeps it. ErrSlotBusy leaves no slot.
+func (s *Store) TakeSlot(ctx context.Context, attemptID int64, slotLimit int) (Slot, error) {
+	if attemptID < 1 {
+		return Slot{}, fmt.Errorf("%w: идентификатор попытки должен быть положительным, получен %d", ErrInvalid, attemptID)
+	}
+	if slotLimit < 1 {
+		return Slot{}, fmt.Errorf("%w: предел слотов должен быть положительным, получен %d", ErrInvalid, slotLimit)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Slot{}, fmt.Errorf("резервирование слота: %w", err)
+	}
+	defer tx.Rollback()
+	var state string
+	if err := tx.QueryRowContext(ctx, `SELECT state FROM attempts WHERE id = ?`, attemptID).Scan(&state); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Slot{}, fmt.Errorf("попытка %d: %w", attemptID, ErrNotFound)
+		}
+		return Slot{}, fmt.Errorf("резервирование слота: %w", err)
+	}
+	if state != StateActive {
+		return Slot{}, fmt.Errorf("попытка %d: %w: попытка в состоянии %s", attemptID, ErrInvalid, state)
+	}
+	now := now()
+	if slot, err := scanSlot(tx.QueryRowContext(ctx, `SELECT number, attempt_id, reserved_at FROM slots WHERE attempt_id = ?`,
+		attemptID)); err == nil {
+		return slot, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return Slot{}, fmt.Errorf("резервирование слота: %w", err)
+	}
+	slot, err := insertSlot(ctx, tx, attemptID, slotLimit, now)
+	if err != nil {
+		return Slot{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Slot{}, fmt.Errorf("резервирование слота: %w", err)
+	}
+	return slot, nil
+}
+
+// ReleaseSlot frees the slot of the attempt in one transaction once every call of the attempt
+// is confirmed stopped. While a call is active or unknown the slot stays reserved and
+// ErrCallActive is returned. ErrNotFound means the attempt holds no slot.
+func (s *Store) ReleaseSlot(ctx context.Context, attemptID int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("освобождение слота: %w", err)
+	}
+	defer tx.Rollback()
+	var pending int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM calls WHERE attempt_id = ? AND state <> ?`,
+		attemptID, CallStopped).Scan(&pending); err != nil {
+		return fmt.Errorf("освобождение слота: %w", err)
+	}
+	if pending > 0 {
+		return fmt.Errorf("попытка %d: %w: вызовов без подтверждения %d", attemptID, ErrCallActive, pending)
+	}
+	freed, err := tx.ExecContext(ctx, `DELETE FROM slots WHERE attempt_id = ?`, attemptID)
+	if err != nil {
+		return fmt.Errorf("освобождение слота: %w", err)
+	}
+	if count, err := freed.RowsAffected(); err != nil {
+		return fmt.Errorf("освобождение слота: %w", err)
+	} else if count == 0 {
+		return fmt.Errorf("попытка %d: %w", attemptID, ErrNotFound)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("освобождение слота: %w", err)
+	}
+	return nil
+}
+
+// Workspace returns the worktree and branch of the task, or ErrNotFound when it has none.
+func (s *Store) Workspace(ctx context.Context, taskID int64) (Workspace, error) {
+	var workspace Workspace
+	if err := s.db.QueryRowContext(ctx, `SELECT task_id, path, branch FROM workspaces WHERE task_id = ?`, taskID).
+		Scan(&workspace.TaskID, &workspace.Path, &workspace.Branch); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Workspace{}, fmt.Errorf("задача %d: %w", taskID, ErrNotFound)
+		}
+		return Workspace{}, fmt.Errorf("чтение worktree задачи %d: %w", taskID, err)
+	}
+	return workspace, nil
+}
+
+// SetWorkspace assigns the one worktree and branch of the task in one transaction. The path
+// must be absolute and the branch filled. A task that already has them keeps the former
+// ones: ErrWorkspaceAssigned changes nothing.
+func (s *Store) SetWorkspace(ctx context.Context, taskID int64, path, branch string) (Workspace, error) {
+	path = filepath.Clean(path)
+	if !filepath.IsAbs(path) || branch == "" {
+		return Workspace{}, fmt.Errorf("%w: путь worktree должен быть абсолютным, а ветка заполнена, получены %q и %q",
+			ErrInvalid, path, branch)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Workspace{}, fmt.Errorf("назначение worktree: %w", err)
+	}
+	defer tx.Rollback()
+	var tasks, assigned int
+	if err := tx.QueryRowContext(ctx, `SELECT
+		(SELECT count(*) FROM tasks WHERE id = ?), (SELECT count(*) FROM workspaces WHERE task_id = ?)`,
+		taskID, taskID).Scan(&tasks, &assigned); err != nil {
+		return Workspace{}, fmt.Errorf("назначение worktree: %w", err)
+	}
+	if tasks == 0 {
+		return Workspace{}, fmt.Errorf("задача %d: %w", taskID, ErrNotFound)
+	}
+	if assigned > 0 {
+		return Workspace{}, fmt.Errorf("задача %d: %w", taskID, ErrWorkspaceAssigned)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO workspaces (task_id, path, branch) VALUES (?, ?, ?)`,
+		taskID, path, branch); err != nil {
+		return Workspace{}, fmt.Errorf("назначение worktree: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return Workspace{}, fmt.Errorf("назначение worktree: %w", err)
+	}
+	return Workspace{TaskID: taskID, Path: path, Branch: branch}, nil
+}
+
+// Session returns the saved session of the role for the task, or ErrNotFound when the role has none.
+func (s *Store) Session(ctx context.Context, taskID int64, role string) (Session, error) {
+	var session Session
+	var updated string
+	err := s.db.QueryRowContext(ctx, `SELECT task_id, role, session_id, updated_at FROM sessions WHERE task_id = ? AND role = ?`,
+		taskID, role).Scan(&session.TaskID, &session.Role, &session.ID, &updated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Session{}, fmt.Errorf("задача %d, роль %s: %w", taskID, role, ErrNotFound)
+	}
+	if err != nil {
+		return Session{}, fmt.Errorf("чтение сессии роли %s: %w", role, err)
+	}
+	session.UpdatedAt, err = parseTime(updated)
+	return session, err
+}
+
+// StartCall records the active call of the role for the attempt before its process starts.
+// While the attempt has a call that is not confirmed stopped, no second call starts: ErrCallActive.
+func (s *Store) StartCall(ctx context.Context, attemptID int64, role string) (Call, error) {
+	if role == "" {
+		return Call{}, fmt.Errorf("%w: роль должна быть заполнена", ErrInvalid)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Call{}, fmt.Errorf("начало вызова: %w", err)
+	}
+	defer tx.Rollback()
+	var attempts, pending int
+	if err := tx.QueryRowContext(ctx, `SELECT
+		(SELECT count(*) FROM attempts WHERE id = ?),
+		(SELECT count(*) FROM calls WHERE attempt_id = ? AND state <> ?)`, attemptID, attemptID, CallStopped).
+		Scan(&attempts, &pending); err != nil {
+		return Call{}, fmt.Errorf("начало вызова: %w", err)
+	}
+	if attempts == 0 {
+		return Call{}, fmt.Errorf("попытка %d: %w", attemptID, ErrNotFound)
+	}
+	if pending > 0 {
+		return Call{}, fmt.Errorf("попытка %d: %w: без подтверждения %d", attemptID, ErrCallActive, pending)
+	}
+	now := now()
+	started, err := tx.ExecContext(ctx, `INSERT INTO calls (attempt_id, role, state, session_id, output, error, started_at, finished_at)
+		VALUES (?, ?, ?, '', '', '', ?, '')`, attemptID, role, CallActive, formatTime(now))
+	if err != nil {
+		return Call{}, fmt.Errorf("начало вызова: %w", err)
+	}
+	id, err := started.LastInsertId()
+	if err != nil {
+		return Call{}, fmt.Errorf("начало вызова: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return Call{}, fmt.Errorf("начало вызова: %w", err)
+	}
+	return Call{ID: id, AttemptID: attemptID, Role: role, State: CallActive, StartedAt: now}, nil
+}
+
+// FinishCall stores what the executor observed at the end of the call: the state of its process,
+// the session ID, the link to the full output and the failure text. Observing the same call again
+// updates its record instead of adding one.
+func (s *Store) FinishCall(ctx context.Context, call Call) error {
+	if call.State != CallStopped && call.State != CallUnknown {
+		return fmt.Errorf("%w: состояние вызова должно быть %q или %q, получено %q",
+			ErrInvalid, CallStopped, CallUnknown, call.State)
+	}
+	updated, err := s.db.ExecContext(ctx, `UPDATE calls SET state = ?, session_id = ?, output = ?, error = ?, finished_at = ?
+		WHERE id = ?`, call.State, call.Session, call.Output, call.Err, formatTime(now()), call.ID)
+	if err != nil {
+		return fmt.Errorf("завершение вызова %d: %w", call.ID, err)
+	}
+	if count, err := updated.RowsAffected(); err != nil {
+		return fmt.Errorf("завершение вызова %d: %w", call.ID, err)
+	} else if count == 0 {
+		return fmt.Errorf("вызов %d: %w", call.ID, ErrNotFound)
+	}
+	return nil
+}
+
+// Call returns the stored call, or ErrNotFound when it does not exist.
+func (s *Store) Call(ctx context.Context, id int64) (Call, error) {
+	call, err := scanCall(s.db.QueryRowContext(ctx, `SELECT id, attempt_id, role, state, session_id, output, error, started_at, finished_at
+		FROM calls WHERE id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Call{}, fmt.Errorf("вызов %d: %w", id, ErrNotFound)
+	}
+	return call, err
+}
+
+// UnconfirmedCall returns the call of the attempt whose process is not confirmed stopped, or
+// ErrNotFound when the attempt has none.
+func (s *Store) UnconfirmedCall(ctx context.Context, attemptID int64) (Call, error) {
+	call, err := scanCall(s.db.QueryRowContext(ctx, `SELECT id, attempt_id, role, state, session_id, output, error, started_at, finished_at
+		FROM calls WHERE attempt_id = ? AND state <> ? ORDER BY id DESC LIMIT 1`, attemptID, CallStopped))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Call{}, fmt.Errorf("попытка %d: %w", attemptID, ErrNotFound)
+	}
+	return call, err
+}
+
+// SaveSession stores the session of the role for the task, replacing the former session of the same pair.
+func (s *Store) SaveSession(ctx context.Context, taskID int64, role, sessionID string) error {
+	if role == "" || sessionID == "" {
+		return fmt.Errorf("%w: роль и идентификатор сессии должны быть заполнены, получены %q и %q", ErrInvalid, role, sessionID)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO sessions (task_id, role, session_id, updated_at) VALUES (?, ?, ?, ?)
+		ON CONFLICT (task_id, role) DO UPDATE SET session_id = excluded.session_id, updated_at = excluded.updated_at`,
+		taskID, role, sessionID, formatTime(now())); err != nil {
+		return fmt.Errorf("сохранение сессии роли %s: %w", role, err)
+	}
+	return nil
 }
 
 func validate(issue github.Issue) error {
@@ -254,6 +550,23 @@ func upsertTask(ctx context.Context, tx *sql.Tx, issue github.Issue, now time.Ti
 		return Task{}, fmt.Errorf("сохранение issue %s: %w", issue.IssueID, err)
 	}
 	return task, nil
+}
+
+// insertSlot reserves the lowest free slot of the slotLimit for the attempt inside tx.
+// When every slot is busy it returns ErrSlotBusy and inserts nothing.
+func insertSlot(ctx context.Context, tx *sql.Tx, attemptID int64, slotLimit int, now time.Time) (Slot, error) {
+	number, err := freeSlot(ctx, tx, slotLimit)
+	if err != nil {
+		return Slot{}, err
+	}
+	if number == 0 {
+		return Slot{}, fmt.Errorf("попытка %d: %w", attemptID, ErrSlotBusy)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO slots (number, attempt_id, reserved_at) VALUES (?, ?, ?)`,
+		number, attemptID, formatTime(now)); err != nil {
+		return Slot{}, fmt.Errorf("резервирование слота %d: %w", number, err)
+	}
+	return Slot{Number: number, AttemptID: attemptID, ReservedAt: now}, nil
 }
 
 func freeSlot(ctx context.Context, tx *sql.Tx, slotLimit int) (int, error) {
@@ -315,6 +628,22 @@ func scanSlot(row *sql.Row) (Slot, error) {
 	}
 	slot.ReservedAt, err = parseTime(reserved)
 	return slot, err
+}
+
+func scanCall(row *sql.Row) (Call, error) {
+	var call Call
+	var started, finished string
+	err := row.Scan(&call.ID, &call.AttemptID, &call.Role, &call.State, &call.Session, &call.Output, &call.Err, &started, &finished)
+	if err != nil {
+		return Call{}, err
+	}
+	if call.StartedAt, err = parseTime(started); err != nil {
+		return Call{}, err
+	}
+	if finished != "" {
+		call.FinishedAt, err = parseTime(finished)
+	}
+	return call, err
 }
 
 // now returns the UTC time without the monotonic reading, so returned values equal stored ones.

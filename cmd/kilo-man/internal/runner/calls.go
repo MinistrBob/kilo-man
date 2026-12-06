@@ -1,0 +1,175 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
+)
+
+// Calls runs the roles of the tasks through their reserved slots and records what it observes.
+type Calls struct {
+	store     *store.Store
+	kilo      *Kilo
+	workspace Workspace
+	slots     int
+	logs      string
+}
+
+// NewCalls returns the calls for the store, the Kilo CLI, the workspace of the target project,
+// the common limit of simultaneously running agents and the directory of the full outputs.
+func NewCalls(st *store.Store, kilo *Kilo, workspace Workspace, slotLimit int, logDir string) (*Calls, error) {
+	if slotLimit < 1 {
+		return nil, fmt.Errorf("%w: предел слотов должен быть положительным, получен %d", ErrInvalid, slotLimit)
+	}
+	if err := os.MkdirAll(logDir, 0755); err != nil {
+		return nil, fmt.Errorf("каталог полного вывода %s: %w", logDir, err)
+	}
+	return &Calls{store: st, kilo: kilo, workspace: workspace, slots: slotLimit, logs: logDir}, nil
+}
+
+// Assign prepares the one worktree and branch of the task and saves them. A task that already
+// has them keeps them: the assigned pair must repeat the saved one.
+func (c *Calls) Assign(ctx context.Context, taskID int64, path, branch string) (store.Workspace, error) {
+	saved, err := c.store.Workspace(ctx, taskID)
+	if err == nil {
+		if saved.Path != filepath.Clean(path) || saved.Branch != branch {
+			return saved, fmt.Errorf("%w: у задачи %s на %q, назначено %s на %q",
+				ErrWorkspaceMismatch, saved.Path, saved.Branch, path, branch)
+		}
+		return saved, nil
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return store.Workspace{}, err
+	}
+	if err := c.workspace.Prepare(ctx, path, branch); err != nil {
+		return store.Workspace{}, err
+	}
+	return c.store.SetWorkspace(ctx, taskID, path, branch)
+}
+
+// Call runs one call of the role for the active attempt of the task through its slot. Before
+// the process starts, the installed CLI and its profile are checked, the worktree and the branch
+// of the task are verified and the slot is held. The developer continues the saved session of the
+// task; when that session is unavailable, a new call of the role starts in the same worktree with
+// the same message. The reviewer and any other role always start a fresh session. The slot is
+// released only when the stop of the process is confirmed.
+func (c *Calls) Call(ctx context.Context, taskID int64, cmd Command) (store.Call, error) {
+	if err := validate(cmd); err != nil {
+		return store.Call{}, err
+	}
+	attempt, err := c.store.ActiveAttempt(ctx, taskID)
+	if err != nil {
+		return store.Call{}, err
+	}
+	saved, err := c.store.Workspace(ctx, taskID)
+	if err != nil {
+		return store.Call{}, fmt.Errorf("задача %d: %w", taskID, err)
+	}
+	if saved.Path != filepath.Clean(cmd.Worktree) || saved.Branch != cmd.Branch {
+		return store.Call{}, fmt.Errorf("%w: вызов назначен в %s на %q, у задачи %s на %q",
+			ErrWorkspaceMismatch, cmd.Worktree, cmd.Branch, saved.Path, saved.Branch)
+	}
+	if _, err := c.store.UnconfirmedCall(ctx, attempt.ID); err == nil {
+		return store.Call{}, fmt.Errorf("попытка %d: %w, слот остаётся удержанным", attempt.ID, store.ErrCallActive)
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return store.Call{}, err
+	}
+	if err := c.kilo.Check(ctx, cmd.Worktree, cmd.Role); err != nil {
+		return store.Call{}, err
+	}
+	if err := Verify(ctx, cmd.Worktree, cmd.Branch); err != nil {
+		return store.Call{}, err
+	}
+	if _, err := c.store.Slot(ctx, attempt.ID); errors.Is(err, store.ErrNotFound) {
+		if _, err := c.store.TakeSlot(ctx, attempt.ID, c.slots); err != nil {
+			return store.Call{}, err
+		}
+	} else if err != nil {
+		return store.Call{}, err
+	}
+
+	session := ""
+	if cmd.Role == RoleDeveloper && !cmd.Fresh {
+		if saved, err := c.store.Session(ctx, taskID, cmd.Role); err == nil {
+			session = saved.ID
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return store.Call{}, err
+		}
+	}
+	for {
+		call, outcome, err := c.start(ctx, attempt.ID, cmd, session)
+		call.Session = outcome.Session
+		// Without a single event the run has not reached the model: the saved session is unavailable.
+		unavailable := session != "" && outcome.Session == "" && outcome.Stopped && !outcome.TimedOut && outcome.Err != ""
+		switch {
+		case err != nil:
+			call.State, call.Err = store.CallStopped, err.Error()
+		case unavailable:
+			call.State, call.Err = store.CallStopped, "сессия "+session+" недоступна: "+outcome.Err
+		default:
+			call.State, call.Err = state(outcome.Stopped), outcome.Err
+		}
+		if err := c.store.FinishCall(ctx, call); err != nil {
+			return call, err
+		}
+		if call.Session != "" {
+			if err := c.store.SaveSession(ctx, taskID, cmd.Role, call.Session); err != nil {
+				return call, err
+			}
+		}
+		if !unavailable {
+			if call.State == store.CallStopped {
+				if err := c.store.ReleaseSlot(ctx, attempt.ID); err != nil {
+					return call, err
+				}
+			}
+			return c.store.Call(ctx, call.ID)
+		}
+		session = "" // the new call of the same role gets the former worktree and the same message
+	}
+}
+
+// start records the call, runs the CLI in the worktree and writes the full output to the log
+// directory. The call stays unconfirmed until the caller finishes it.
+func (c *Calls) start(ctx context.Context, attemptID int64, cmd Command, session string) (store.Call, Outcome, error) {
+	call, err := c.store.StartCall(ctx, attemptID, cmd.Role)
+	if err != nil {
+		return store.Call{}, Outcome{}, err
+	}
+	log, err := os.Create(filepath.Join(c.logs, fmt.Sprintf("call-%d.log", call.ID)))
+	if err != nil {
+		return call, Outcome{}, fmt.Errorf("полный вывод вызова %d: %w", call.ID, err)
+	}
+	defer log.Close()
+	call.Output = log.Name()
+	ctx, cancel := context.WithTimeout(ctx, cmd.Timeout)
+	defer cancel()
+	outcome, err := c.kilo.Run(ctx, cmd.Worktree, runArgs(cmd, session), log)
+	return call, outcome, err
+}
+
+// state names the state of the call for the confirmation of the executor.
+func state(stopped bool) string {
+	if stopped {
+		return store.CallStopped
+	}
+	return store.CallUnknown
+}
+
+// validate reports the fields a call cannot run without.
+func validate(cmd Command) error {
+	switch {
+	case cmd.Role == "" || cmd.Model == "" || cmd.Message == "":
+		return fmt.Errorf("%w: роль, модель и сообщение должны быть заполнены", ErrInvalid)
+	case cmd.Timeout <= 0:
+		return fmt.Errorf("%w: таймаут должен быть положительным, получен %s", ErrInvalid, cmd.Timeout)
+	case !filepath.IsAbs(cmd.Worktree) || cmd.Branch == "":
+		return fmt.Errorf("%w: путь worktree должен быть абсолютным, а ветка заполнена, получены %q и %q",
+			ErrInvalid, cmd.Worktree, cmd.Branch)
+	}
+	return nil
+}
