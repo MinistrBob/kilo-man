@@ -74,9 +74,12 @@ func (k *Kilo) Check(ctx context.Context, dir, role string) error {
 	return nil
 }
 
-// output runs one CLI query in dir and returns its trimmed output.
+// output runs one CLI query in dir and returns its trimmed output. The query runs in dir:
+// `kilo agent list` has no --dir flag and reads the profile of its working directory.
 func (k *Kilo) output(ctx context.Context, dir string, args ...string) (string, error) {
-	out, err := exec.CommandContext(ctx, k.path, args...).CombinedOutput()
+	cmd := exec.CommandContext(ctx, k.path, args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("kilo %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}

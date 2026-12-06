@@ -73,6 +73,9 @@ func fakeKiloMain(dir string) int {
 	}
 	fmt.Fprintln(log, strings.Join(args, "\x1f"))
 	log.Close()
+	if cwd, err := os.Getwd(); err == nil {
+		os.WriteFile(filepath.Join(dir, "cwd"), []byte(cwd), 0644)
+	}
 	if setting(dir, "broken") != "" {
 		fmt.Fprintln(os.Stderr, "kilo: node: not found")
 		return 127
@@ -86,6 +89,14 @@ func fakeKiloMain(dir string) int {
 		}
 		return 0
 	case "agent":
+		// A project profile is found from the working directory: agents-dir names the one with roles.
+		if profile := setting(dir, "agents-dir"); profile != "" {
+			cwd, _ := os.Getwd()
+			if real, err := filepath.EvalSymlinks(cwd); err != nil || real != profile {
+				fmt.Println("code (primary)\n  {}")
+				return 0
+			}
+		}
 		if agents := setting(dir, "agents"); agents != "" {
 			fmt.Println(agents)
 		} else {
@@ -259,6 +270,31 @@ func TestCheckRunsBeforeTheCall(t *testing.T) {
 				t.Errorf("вызовы CLI = %q; want %q: проверка до первого запуска", got, want)
 			}
 		})
+	}
+}
+
+func TestCheckReadsProfileOfTheWorktree(t *testing.T) {
+	dir := fakeKilo(t)
+	worktree := t.TempDir()
+	scenario(t, dir, "agents", "developer (primary)\n  {}")
+	kilo := NewKilo(filepath.Join(dir, "kilo"))
+	ctx := context.Background()
+
+	// The role is defined by the project profile of the worktree only.
+	scenario(t, dir, "agents-dir", worktree)
+	if err := kilo.Check(ctx, worktree, "developer"); err != nil {
+		t.Errorf("Check() в worktree с ролью error = %v; want допуск", err)
+	}
+	scenario(t, dir, "agents-dir", dir)
+	if err := kilo.Check(ctx, worktree, "developer"); !errors.Is(err, ErrIncompatible) {
+		t.Errorf("Check() в worktree без роли error = %v; want %v", err, ErrIncompatible)
+	}
+	scenario(t, dir, "agents-dir", worktree)
+	if err := kilo.Check(ctx, worktree, "developer"); err != nil {
+		t.Errorf("Check() после возврата роли error = %v; want допуск", err)
+	}
+	if cwd, err := os.ReadFile(filepath.Join(dir, "cwd")); err != nil || string(cwd) != worktree {
+		t.Errorf("последний запрос шёл в каталоге %q, %v; want %s", cwd, err, worktree)
 	}
 }
 

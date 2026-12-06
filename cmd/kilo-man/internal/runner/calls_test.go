@@ -209,11 +209,53 @@ func TestCallStopsBeforeEditsWhenWorkspaceDiffers(t *testing.T) {
 	if got := f.runs(); len(got) != 0 {
 		t.Errorf("при расхождении запущены вызовы CLI: %q", got)
 	}
+
+	// Worktree отсутствует, профиль несовместим: каталог сверяют до проверки профиля.
+	scenario(t, f.dir, "agents", "code (primary)\n  {}")
+	if err := os.Rename(f.worktree, f.worktree+"-moved"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.calls.Call(ctx, task, f.command); !errors.Is(err, ErrWorkspaceMismatch) {
+		t.Errorf("Call() без worktree error = %v; want %v до проверки профиля", err, ErrWorkspaceMismatch)
+	}
 	if _, err := f.store.Slot(ctx, attempt); err != nil {
 		t.Errorf("слот не удержан после отказа: %v", err)
 	}
 	if _, err := f.store.UnconfirmedCall(ctx, attempt); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("после отказа остался вызов: %v", err)
+	}
+}
+
+func TestCallReturnsCauseAndGivesBackSlotWhenStartIsRefused(t *testing.T) {
+	f := newFixture(t, 1)
+	ctx := context.Background()
+	task, attempt := f.reserved.Task.ID, f.reserved.Attempt.ID
+	cause := errors.New("база недоступна")
+	f.calls.startCall = func(context.Context, int64, string) (store.Call, error) { return store.Call{}, cause }
+
+	// Слот, удержанный диспетчером, остаётся удержанным.
+	if _, err := f.calls.Call(ctx, task, f.command); !errors.Is(err, cause) {
+		t.Errorf("Call() error = %v; want исходная причина %v", err, cause)
+	}
+	if slot, err := f.store.Slot(ctx, attempt); err != nil || slot.Number != f.reserved.Slot.Number {
+		t.Errorf("слот = %+v, %v; want удержанный диспетчером", slot, err)
+	}
+
+	// Слот, взятый самим вызовом, возвращается.
+	if err := f.store.ReleaseSlot(ctx, attempt); err != nil {
+		t.Fatalf("ReleaseSlot() error = %v", err)
+	}
+	if _, err := f.calls.Call(ctx, task, f.command); !errors.Is(err, cause) {
+		t.Errorf("Call() без слота error = %v; want исходная причина %v", err, cause)
+	}
+	if _, err := f.store.Slot(ctx, attempt); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("слот, взятый вызовом, не возвращён: %v", err)
+	}
+	if _, err := f.store.UnconfirmedCall(ctx, attempt); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("после отказа остался вызов: %v", err)
+	}
+	if got := f.runs(); len(got) != 0 {
+		t.Errorf("при отказе запущены вызовы CLI: %q", got)
 	}
 }
 
