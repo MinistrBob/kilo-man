@@ -114,6 +114,30 @@ func TestReviewerVerdictIsRecordedOnlyWhenCommentMatchesTheCall(t *testing.T) {
 	})
 }
 
+func TestLastCommentLinkOfTheOutputNamesTheVerdictComment(t *testing.T) {
+	const quoted = "https://github.com/example/tp/pull/7#issuecomment-9"
+	fail := verdictBlock(Fail, headA, remarkScenario)
+	// Вывод называет две ссылки: вердикт публикуется по последней, более ранняя — цитата.
+	output := reviewerOutput(fail, commentA) + reviewerOutput("исходный пункт: "+quoted, "")
+	inCall := func(call store.Call) time.Time { return call.StartedAt }
+
+	f := newFixture(t, 0)
+	result := f.reviewing(output, func() {
+		f.publishComment(commentA, "IC_AAAA", reviewer, fail, inCall)
+	})
+	if result.Stage != store.StageReviewing || !strings.Contains(result.Reason, quoted+" отсутствует в PR #7") {
+		t.Errorf("Step() = %+v; want reviewing: последняя ссылка %s не найдена, прежняя не подставляется", result, quoted)
+	}
+
+	f = newFixture(t, 0)
+	result = f.reviewing(output, func() {
+		f.publishComment(quoted, "IC_9999", reviewer, fail, inCall)
+	})
+	if result.Stage != store.StageRework || !strings.Contains(result.Reason, quoted) {
+		t.Errorf("Step() = %+v; want rework по комментарию последней ссылки %s", result, quoted)
+	}
+}
+
 func TestConfirmedFailSavesVerdictWithRemarksAndGoesToRework(t *testing.T) {
 	f := newFixture(t, 0)
 	const earlier = "https://github.com/example/tp/pull/7#issuecomment-9"

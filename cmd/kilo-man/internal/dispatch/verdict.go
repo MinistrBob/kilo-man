@@ -63,11 +63,13 @@ type confirmation struct {
 	reason  string
 }
 
-// confirm checks the verdict of the call of the reviewer against GitHub. The call must output
-// the verdict format; a comment of the pull request must exist for the link the output names,
-// be written by the configured account of the reviewer during the call and carry the marker
-// with the same verdict and HEAD; and the HEAD must be the current one of the pull request.
-// Only then the verdict is confirmed, with the keys of its remarks.
+// confirm checks the verdict of the call of the reviewer against GitHub. The verdict and its
+// HEAD come from the last verdict block of the full output of the call, the comment from the
+// last link to a comment of the pull request in that output. The comment must exist in the
+// pull request, be written by the configured account of the reviewer during the call and carry
+// the marker with the same verdict and HEAD, and the HEAD must be the current one of the pull
+// request. Only then the verdict is confirmed, with the keys of its remarks. A call without
+// such a link or block leaves the attempt in the reviewing: it is not a failure of the dispatcher.
 func (d *Dispatcher) confirm(ctx context.Context, pull store.PullRequest, call store.Call) (confirmation, error) {
 	content, err := os.ReadFile(call.Output)
 	if err != nil {
@@ -90,30 +92,25 @@ func (d *Dispatcher) confirm(ctx context.Context, pull store.PullRequest, call s
 	if len(links) == 0 {
 		return confirmation{reason: "вывод вызова не называет комментарий вердикта"}, nil
 	}
-	var first string
-	for _, link := range links {
-		var found *github.Comment
-		for i := range current.Comments {
-			if current.Comments[i].URL == link {
-				found = &current.Comments[i]
-				break
-			}
-		}
-		reason := fmt.Sprintf("комментарий %s отсутствует в PR #%d", link, pull.Number)
-		if found != nil {
-			reason = checkComment(*found, verdict, call, d.config.Reviewer)
-		}
-		if reason == "" {
-			for i := range verdict.Remarks {
-				verdict.Remarks[i].Key = remarkKey(verdict.Remarks[i], found.URL)
-			}
-			return confirmation{verdict: verdict, comment: *found}, nil
-		}
-		if first == "" {
-			first = reason
+	// The reviewer prints the link to its comment last; an earlier link may quote another comment.
+	link := links[len(links)-1]
+	var found *github.Comment
+	for i := range current.Comments {
+		if current.Comments[i].URL == link {
+			found = &current.Comments[i]
+			break
 		}
 	}
-	return confirmation{reason: first}, nil
+	if found == nil {
+		return confirmation{reason: fmt.Sprintf("комментарий %s отсутствует в PR #%d", link, pull.Number)}, nil
+	}
+	if reason := checkComment(*found, verdict, call, d.config.Reviewer); reason != "" {
+		return confirmation{reason: reason}, nil
+	}
+	for i := range verdict.Remarks {
+		verdict.Remarks[i].Key = remarkKey(verdict.Remarks[i], found.URL)
+	}
+	return confirmation{verdict: verdict, comment: *found}, nil
 }
 
 // checkComment reports why the comment cannot carry the verdict of the call, or nothing.
