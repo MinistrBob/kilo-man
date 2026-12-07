@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -629,5 +630,180 @@ func TestDispatch(t *testing.T) {
 	if code := run([]string{"dispatch", "--help"}, &stdoutHelp, &stderrHelp); code != 0 || stdoutHelp.Len() != 0 ||
 		!strings.Contains(stderrHelp.String(), "kilo-man dispatch") {
 		t.Errorf("dispatch --help = %d, stdout = %q, stderr = %q; want 0 и справка", code, stdoutHelp.String(), stderrHelp.String())
+	}
+}
+
+func TestAdmit(t *testing.T) {
+	// GitHub: открытый PR на B с изменением в коде, issue как при подключении, без запусков CI.
+	var remote struct {
+		status int
+		paths  []string
+		files  string
+	}
+	remote.files = `[{"filename":"cmd/kilo-man/main.go","status":"modified"}]`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remote.paths = append(remote.paths, r.Method+" "+r.URL.RequestURI())
+		if remote.status != 0 {
+			w.WriteHeader(remote.status)
+			io.WriteString(w, `{"message":"Must have admin rights to Repository."}`)
+			return
+		}
+		switch r.URL.Path {
+		case "/repos/example/tp":
+			io.WriteString(w, `{"id":123,"node_id":"R_kgDOB","full_name":"example/tp"}`)
+		case "/repos/example/tp/pulls/7":
+			io.WriteString(w, `{"id":1,"node_id":"PR_kwD","number":7,"state":"open","merged":false,"html_url":"https://github.com/example/tp/pull/7","head":{"ref":"feature/11-rework-same-pr","sha":"bbbb0000"},"base":{"ref":"develop","sha":"cccc0000"}}`)
+		case "/repos/example/tp/issues/7/comments", "/repos/example/tp/pulls/7/reviews":
+			io.WriteString(w, `[]`)
+		case "/repos/example/tp/pulls/7/files":
+			io.WriteString(w, remote.files)
+		case "/repos/example/tp/issues/11":
+			io.WriteString(w, `{"id":456,"node_id":"I_11","number":11,"title":"Доработка в том же PR","body":"## Критерии приёмки\n\n- [ ] КМ сохраняет замечание","html_url":"https://github.com/example/tp/issues/11"}`)
+		case "/repos/example/tp/actions/runs":
+			io.WriteString(w, `{"total_count":0,"workflow_runs":[]}`)
+		case "/repos/example/tp/branches/develop":
+			io.WriteString(w, `{"name":"develop","commit":{"sha":"cccc0000"}}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"message":"Not Found"}`)
+		}
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	root := t.TempDir()
+	db := filepath.Join(root, "kilo-man.db")
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	reserved, err := st.Reserve(context.Background(), github.Issue{RepoID: "R_kgDOB", IssueID: "I_11", Number: 11,
+		Title: "Доработка в том же PR", Body: "## Критерии приёмки\n\n- [ ] КМ сохраняет замечание",
+		URL: "https://github.com/example/tp/issues/11"}, 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	task := strconv.Itoa(int(reserved.Task.ID))
+	st.Close()
+	full := []string{"--db", db, "--task", task, "--github", "example/tp", "--checks", "check", "--reviewer", "reviewer-bot",
+		"--allow", "cmd/kilo-man/"}
+	admit := func(args ...string) (int, dispatch.Decision, string, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		code := run(append([]string{"admit"}, args...), &stdout, &stderr)
+		var decision dispatch.Decision
+		if stdout.Len() > 0 {
+			if err := json.Unmarshal(stdout.Bytes(), &decision); err != nil {
+				t.Fatalf("invalid decision %q: %v", stdout.String(), err)
+			}
+		}
+		return code, decision, stdout.String(), stderr.String()
+	}
+
+	// Неполные параметры: код 2, справка, без обращений к GitHub.
+	without := func(flag string) []string {
+		var args []string
+		for i := 0; i < len(full); i += 2 {
+			if full[i] != flag {
+				args = append(args, full[i], full[i+1])
+			}
+		}
+		return args
+	}
+	for _, args := range [][]string{
+		nil,
+		without("--task"),
+		without("--github"),
+		without("--checks"),
+		without("--reviewer"),
+		append(append([]string{}, full...), "extra"),
+		append(append([]string{}, full...), "--task", "0"),
+		append(append([]string{}, full...), "--checks", " , "),
+	} {
+		code, _, out, errs := admit(args...)
+		if code != 2 || out != "" || !strings.Contains(errs, "kilo-man admit") {
+			t.Errorf("admit(%q) = %d, stdout = %q, stderr = %q; want 2 и справка", args, code, out, errs)
+		}
+	}
+	if len(remote.paths) != 0 {
+		t.Errorf("неполные параметры дали обращения к GitHub: %q", remote.paths)
+	}
+
+	// PR задачи ещё не найден: удержание без HEAD и без обращений к GitHub.
+	code, decision, _, errs := admit(full...)
+	if code != 0 || errs != "" || decision.Admitted || decision.Expected != "" ||
+		!strings.Contains(strings.Join(decision.Reasons, "\n"), "pull request задачи ещё не найден") {
+		t.Errorf("admit() без PR = %d, %+v, stderr = %q; want удержание без HEAD", code, decision, errs)
+	}
+	if len(remote.paths) != 0 {
+		t.Errorf("без PR в хранилище обращений к GitHub = %q; want 0", remote.paths)
+	}
+
+	// PR найден диспетчером: CI не запускался, вердикта reviewer нет — обе причины в решении.
+	st, err = store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	if err := st.SavePullRequest(context.Background(), store.PullRequest{AttemptID: reserved.Attempt.ID, Number: 7,
+		Repo: "example/tp", HeadBranch: "feature/11-rework-same-pr", BaseBranch: "develop", HeadSHA: "bbbb0000",
+		BaseSHA: "cccc0000", URL: "https://github.com/example/tp/pull/7"}); err != nil {
+		t.Fatalf("SavePullRequest() error = %v", err)
+	}
+	st.Close()
+	remote.paths = nil
+	code, decision, out, errs := admit(full...)
+	want := dispatch.Decision{Expected: "bbbb0000", Reasons: []string{
+		"обязательный CI на bbbb0000 не успешен: check: отсутствует",
+		"независимый PASS reviewer на bbbb0000 отсутствует: комментарий с текстом PASS не считается"}}
+	if code != 0 || errs != "" || !reflect.DeepEqual(decision, want) {
+		t.Errorf("admit() = %d, %s, stderr = %q; want удержание %+v", code, out, errs, want)
+	}
+	requests := strings.Join(remote.paths, "\n")
+	for _, path := range []string{"GET /repos/example/tp/pulls/7", "GET /repos/example/tp/pulls/7/files?page=1&per_page=100",
+		"GET /repos/example/tp/issues/11", "GET /repos/example/tp/branches/develop",
+		"GET /repos/example/tp/actions/runs?branch=feature%2F11-rework-same-pr&event=pull_request&head_sha=bbbb0000&page=1&per_page=100"} {
+		if !strings.Contains(requests, path) {
+			t.Errorf("GitHub = %q; want обращение %q", remote.paths, path)
+		}
+	}
+	if strings.Contains(requests, "POST") {
+		t.Errorf("допуск отправил в GitHub: %q; want только чтение", remote.paths)
+	}
+
+	// Изменён гейт и файл вне разрешённых путей: причины добавляются к прежним.
+	remote.files = `[{"filename":"cmd/kilo-man/main.go"},{"filename":"Makefile"},{"filename":"docs/dev/note.md"}]`
+	_, decision, _, errs = admit(full...)
+	joined := strings.Join(decision.Reasons, "\n")
+	if errs != "" || decision.Admitted || len(decision.Reasons) != 4 ||
+		!strings.Contains(joined, "изменение гейтов — решение владельца: Makefile") ||
+		!strings.Contains(joined, "файлы вне разрешённых путей: docs/dev/note.md") {
+		t.Errorf("admit() с гейтом = %+v, stderr = %q; want четыре причины, в том числе гейт и путь", decision, errs)
+	}
+	// Второй --allow разрешает каталог заметок: остаётся гейт и прежние причины.
+	_, decision, _, errs = admit(append(append([]string{}, full...), "--allow", "docs/dev/")...)
+	joined = strings.Join(decision.Reasons, "\n")
+	if errs != "" || len(decision.Reasons) != 3 || strings.Contains(joined, "вне разрешённых путей") ||
+		!strings.Contains(joined, "изменение гейтов — решение владельца: Makefile") {
+		t.Errorf("admit() со вторым --allow = %+v, stderr = %q; want три причины без замечания о пути", decision, errs)
+	}
+
+	// GitHub отказывает в доступе: решение не выдаётся, ошибка понятная, состояние то же.
+	remote.status = http.StatusForbidden
+	code, decision, out, errs = admit(full...)
+	if code != 1 || out != "" || decision.Admitted || !strings.Contains(errs, "доступ к GitHub не разрешён") ||
+		!strings.Contains(errs, "прежнее состояние сохранено") {
+		t.Errorf("admit() при отказе GitHub = %d, stdout = %q, stderr = %q; want 1 и понятная ошибка без решения", code, out, errs)
+	}
+	st, err = store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() после отказа error = %v", err)
+	}
+	defer st.Close()
+	attempt, err := st.ActiveAttempt(context.Background(), reserved.Task.ID)
+	if err != nil || attempt.Stage != store.StageDeveloping || attempt.Reason != "" || attempt.SHA != "" {
+		t.Errorf("ActiveAttempt() после допуска = %+v, %v; want попытка не тронута", attempt, err)
+	}
+	if events, err := st.Events(context.Background(), reserved.Attempt.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("после допуска в журнале есть записи: %+v, %v", events, err)
 	}
 }

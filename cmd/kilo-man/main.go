@@ -23,7 +23,8 @@ const checkSpecUsage = "kilo-man check-spec --repo <репозиторий> --pa
 const connectUsage = "kilo-man connect --repo <репозиторий> --path <путь в Git> --ref <ссылка> --accepted <SHA> --github <owner/name> --issue <номер>\n"
 const runUsage = "kilo-man run --db <база SQLite> --task <id> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --role <роль> --model <модель> --timeout <длительность> --message <текст>\n"
 const dispatchUsage = "kilo-man dispatch --db <база SQLite> --task <id> --github <owner/name> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --spec <ссылка> --checks <имена через запятую> --reviewer <учётная запись> --model <модель> [--base <ветка ТП>] [--timeout <длительность>] [--reworks <предел>] [--kilo <путь>] [--slots <предел>]\n"
-const usage = "kilo-man — координатор разработки\n\nkilo-man [--help]\n" + checkSpecUsage + connectUsage + runUsage + dispatchUsage
+const admitUsage = "kilo-man admit --db <база SQLite> --task <id> --github <owner/name> --checks <имена через запятую> --reviewer <учётная запись> --allow <путь> [--base <ветка ТП>]\n"
+const usage = "kilo-man — координатор разработки\n\nkilo-man [--help]\n" + checkSpecUsage + connectUsage + runUsage + dispatchUsage + admitUsage
 
 // githubAPIEnv overrides the GitHub REST API base URL.
 const githubAPIEnv = "KILO_MAN_GITHUB_API_URL"
@@ -62,6 +63,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runCall(args[1:], stdout, stderr)
 	case "dispatch":
 		return runDispatch(args[1:], stdout, stderr)
+	case "admit":
+		return runAdmit(args[1:], stdout, stderr)
 	}
 
 	fmt.Fprintf(stderr, "Неизвестный аргумент %q.\n", args[0])
@@ -291,6 +294,64 @@ func runDispatch(args []string, stdout, stderr io.Writer) int {
 	}
 	if err := json.NewEncoder(stdout).Encode(result); err != nil {
 		fmt.Fprintf(stderr, "Задача %d: не удалось вывести результат: %v\n", *task, err)
+		return 1
+	}
+	return 0
+}
+
+// runAdmit checks the merge admission of the task for the current HEAD of its pull request.
+// The decision goes to stdout as JSON with the expected HEAD and the reasons of the hold; a
+// pull request that is held is a successful check. A verdict of the reviewer published in the
+// discussion and confirmed by the rules of the dispatcher is stored, as the step would store
+// it. When GitHub is unavailable nothing is decided: the cause names itself on stderr and no
+// decision claims admission.
+func runAdmit(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("admit", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.Usage = func() { fmt.Fprint(stderr, admitUsage) }
+	db := flags.String("db", "", "база SQLite КМ")
+	task := flags.Int64("task", 0, "идентификатор задачи в базе")
+	githubRepo := flags.String("github", "", "репозиторий GitHub ТП в виде owner/name")
+	base := flags.String("base", "origin/develop", "рабочая ветка ТП в виде origin/develop или develop")
+	checks := flags.String("checks", "", "имена обязательных проверок через запятую")
+	reviewer := flags.String("reviewer", "", "учётная запись GitHub роли reviewer")
+	var allowed []string
+	flags.Func("allow", "разрешённый путь ТП, файл или каталог; повторяется для каждого пути", func(path string) error {
+		allowed = append(allowed, path)
+		return nil
+	})
+	if err := flags.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	names := checkNames(*checks)
+	if flags.NArg() != 0 || *db == "" || *task <= 0 || *githubRepo == "" || *reviewer == "" || len(names) == 0 {
+		fmt.Fprintln(stderr, "Укажите --db, положительный --task, --github, --checks и --reviewer без позиционных аргументов.")
+		flags.Usage()
+		return 2
+	}
+
+	st, err := store.Open(*db)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer st.Close()
+	admission, err := dispatch.NewAdmission(st, github.NewClient(githubAPIURL(), &http.Client{Timeout: 30 * time.Second}),
+		dispatch.AdmissionConfig{Repo: *githubRepo, Base: prBranch(*base), Checks: names, Allowed: allowed, Reviewer: *reviewer})
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	decision, err := admission.Admit(context.Background(), *task)
+	if err != nil {
+		fmt.Fprintf(stderr, "Допуск к мержу не проверен, прежнее состояние сохранено: %v.\n", err)
+		return 1
+	}
+	if err := json.NewEncoder(stdout).Encode(decision); err != nil {
+		fmt.Fprintf(stderr, "Задача %d: не удалось вывести решение: %v\n", *task, err)
 		return 1
 	}
 	return 0

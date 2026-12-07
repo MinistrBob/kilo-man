@@ -371,3 +371,63 @@ func outputText(content []byte) string {
 	}
 	return text.String()
 }
+
+// recorded is what a confirmed verdict leaves in the store: the review, the remarks as they
+// were stored and the items whose key could not be built.
+type recorded struct {
+	review    store.Review
+	remarks   []store.Remark
+	ambiguous []Remark
+}
+
+// recordVerdict stores a verdict confirmed against GitHub: the review with the call that
+// produced it and the comment that published it, and every item on the record of the item it
+// follows up on. An item FIXED without a checkable evidence on the commit, or DISMISSED
+// without a reason, stays open: its scenario says what the reviewer left unnamed. When an
+// item cannot be tied to a single record the review is stored and nothing is applied to the
+// remarks.
+func recordVerdict(ctx context.Context, st *store.Store, attemptID int64, number int, call store.Call,
+	verdict Verdict, comment github.Comment, stored []store.Remark) (recorded, error) {
+	review, err := st.SaveReview(ctx, store.Review{AttemptID: attemptID, CallID: call.ID, Number: number,
+		SHA: verdict.Head, Verdict: verdict.Kind, CommentID: comment.ID, CommentURL: comment.URL,
+		Author: comment.Author, CreatedAt: comment.CreatedAt})
+	if err != nil {
+		return recorded{}, err
+	}
+	keys, ambiguous := remarkKeys(verdict.Remarks, comment.URL, stored)
+	if len(ambiguous) > 0 {
+		return recorded{review: review, ambiguous: ambiguous}, nil
+	}
+	remarks := make([]store.Remark, 0, len(keys))
+	for i, remark := range verdict.Remarks {
+		status, scenario := outcome(remark, verdict.Head)
+		remarks = append(remarks, store.Remark{Key: keys[i], Scenario: scenario, Status: status,
+			SHA: verdict.Head, ReviewID: review.ID})
+	}
+	if len(remarks) > 0 {
+		if err := st.SaveRemarks(ctx, attemptID, remarks); err != nil {
+			return recorded{}, err
+		}
+	}
+	return recorded{review: review, remarks: remarks}, nil
+}
+
+// outcome is how an item of a confirmed verdict is stored. A decision the reviewer did not
+// back — FIXED without a checkable evidence on the commit, DISMISSED without a reason — leaves
+// the item open, and the scenario keeps what the reviewer wrote next to what is missing.
+func outcome(remark Remark, head string) (status, scenario string) {
+	status, scenario = remark.Status, remark.Scenario
+	switch status {
+	case Fixed:
+		if !fixedEvidence(scenario, head) {
+			status = Open
+			scenario += " (reviewer назвал FIXED без проверяемого свидетельства: нужен тест или воспроизведение на " + head + ")"
+		}
+	case Dismissed:
+		if !reasoned(scenario) {
+			status = Open
+			scenario += " (reviewer назвал DISMISSED без обоснования: нужна ссылка на требование или проверку)"
+		}
+	}
+	return status, scenario
+}
