@@ -42,6 +42,7 @@ docker build --target executor --build-arg REVISION="$(git rev-parse HEAD)" -t k
 ```sh
 sudo mkdir -p /opt/kilo-man/coordinator \
   /opt/kilo-man/executor/work /opt/kilo-man/executor/kilo-config /opt/kilo-man/executor/kilo-data \
+  /opt/kilo-man/executor/kilo-state \
   /opt/kilo-man/executor/logs /opt/kilo-man/executor/go /opt/kilo-man/executor/go-build \
   /opt/kilo-man/secrets
 sudo chown -R 1000:1000 /opt/kilo-man/coordinator /opt/kilo-man/executor
@@ -72,7 +73,7 @@ docker compose --profile manual run --rm executor git clone <адрес ТП> /w
 docker compose --profile manual run --rm executor git -C /work/tp branch --list
 ```
 
-Роли и настройки Kilo CLI кладутся в `KILO_MAN_EXECUTOR_DATA/kilo-config` (в контейнере — `/home/kilo/.config/kilo`), сессии сохраняются в `KILO_MAN_EXECUTOR_DATA/kilo-data`.
+Роли и настройки Kilo CLI кладутся в `KILO_MAN_EXECUTOR_DATA/kilo-config` (в контейнере — `/home/kilo/.config/kilo`), сессии сохраняются в `KILO_MAN_EXECUTOR_DATA/kilo-data`, служебное состояние Kilo — в `KILO_MAN_EXECUTOR_DATA/kilo-state`.
 
 ### 5. Запуск
 
@@ -128,6 +129,7 @@ E="--docker /var/run/docker.sock --executor-image $KILO_MAN_EXECUTOR_IMAGE --exe
   --executor-binds $KILO_MAN_EXECUTOR_DATA/work:/work \
   --executor-binds $KILO_MAN_EXECUTOR_DATA/kilo-config:/home/kilo/.config/kilo \
   --executor-binds $KILO_MAN_EXECUTOR_DATA/kilo-data:/home/kilo/.local/share/kilo \
+  --executor-binds $KILO_MAN_EXECUTOR_DATA/kilo-state:/home/kilo/.local/state/kilo \
   --executor-binds $KILO_MAN_EXECUTOR_DATA/logs:/var/log/kilo-man \
   --executor-binds $KILO_MAN_EXECUTOR_DATA/go:/home/kilo/go \
   --executor-binds $KILO_MAN_EXECUTOR_DATA/go-build:/home/kilo/.cache \

@@ -24,6 +24,7 @@ x-executor: &executor
     - ${KILO_MAN_EXECUTOR_DATA:?}/kilo-config:/home/kilo/.config/kilo
     # Сессии Kilo переживают пересоздание контейнера и перезагрузку ВМ.
     - ${KILO_MAN_EXECUTOR_DATA:?}/kilo-data:/home/kilo/.local/share/kilo
+    - ${KILO_MAN_EXECUTOR_DATA:?}/kilo-state:/home/kilo/.local/state/kilo
     # Полные логи вызовов.
     - ${KILO_MAN_EXECUTOR_DATA:?}/logs:/var/log/kilo-man
     # Кэши стека тестового ТП: модули и сборка Go.
@@ -55,6 +56,8 @@ services:
       - ${KILO_MAN_EXECUTOR_DATA:?}/kilo-config:/home/kilo/.config/kilo
       - --executor-binds
       - ${KILO_MAN_EXECUTOR_DATA:?}/kilo-data:/home/kilo/.local/share/kilo
+      - --executor-binds
+      - ${KILO_MAN_EXECUTOR_DATA:?}/kilo-state:/home/kilo/.local/state/kilo
       - --executor-binds
       - ${KILO_MAN_EXECUTOR_DATA:?}/logs:/var/log/kilo-man
       - --executor-binds
