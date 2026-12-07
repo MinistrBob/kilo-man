@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/dispatch"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/projectspec"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/runner"
@@ -25,11 +26,12 @@ const checkSpecUsage = "kilo-man check-spec --repo <репозиторий> --pa
 const connectUsage = "kilo-man connect --repo <репозиторий> --path <путь в Git> --ref <ссылка> --accepted <SHA> --github <owner/name> --issue <номер>\n"
 const executorFlagsUsage = "[--executor-image <образ> --executor-network <сеть> [--executor-user uid:gid] [--executor-binds host:container[:mode]]... [--executor-env-file <файл>]... [--docker <сокет>]]"
 const runUsage = "kilo-man run --db <база SQLite> --task <id> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --role <роль> --model <модель> --timeout <длительность> --message <текст> " + executorFlagsUsage + "\n"
+const dispatchUsage = "kilo-man dispatch --db <база SQLite> --task <id> --github <owner/name> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --spec <ссылка> --checks <имена через запятую> --reviewer <учётная запись> --model <модель> [--base <ветка ТП>] [--timeout <длительность>] [--reworks <предел>] [--kilo <путь>] [--slots <предел>]\n"
 const executorUsage = "kilo-man executor --listen <адрес> --logs <каталог> [--kilo <путь>]\n"
 const coordinatorUsage = "kilo-man coordinator --db <база SQLite> [--interval <длительность>] " + executorFlagsUsage + "\n"
 const confirmUsage = "kilo-man confirm --db <база SQLite> --task <id> " + executorFlagsUsage + "\n"
 const usage = "kilo-man — координатор разработки\n\nkilo-man [--help]\n" + checkSpecUsage + connectUsage + runUsage +
-	executorUsage + coordinatorUsage + confirmUsage
+	dispatchUsage + executorUsage + coordinatorUsage + confirmUsage
 
 // githubAPIEnv overrides the GitHub REST API base URL.
 const githubAPIEnv = "KILO_MAN_GITHUB_API_URL"
@@ -92,6 +94,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runConnect(args[1:], stdout, stderr)
 	case "run":
 		return runCall(args[1:], stdout, stderr)
+	case "dispatch":
+		return runDispatch(args[1:], stdout, stderr)
 	case "executor":
 		return runExecutor(args[1:], stdout, stderr)
 	case "coordinator":
@@ -530,4 +534,91 @@ func githubAPIURL() string {
 		return custom
 	}
 	return "https://api.github.com"
+}
+
+// runDispatch performs one step of the dispatcher for the task. The result goes to stdout as
+// JSON with the stage, the reason and the HEAD; a failed step leaves the attempt where it
+// stood and names the cause on stderr.
+func runDispatch(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("dispatch", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.Usage = func() { fmt.Fprint(stderr, dispatchUsage) }
+	db := flags.String("db", "", "база SQLite КМ")
+	task := flags.Int64("task", 0, "идентификатор задачи в базе")
+	githubRepo := flags.String("github", "", "репозиторий GitHub ТП в виде owner/name")
+	repo := flags.String("repo", "", "локальный репозиторий ТП")
+	base := flags.String("base", "origin/develop", "рабочая ветка ТП в виде origin/develop или develop")
+	worktree := flags.String("worktree", "", "абсолютный путь worktree первой выдачи")
+	branch := flags.String("branch", "", "ветка задачи")
+	spec := flags.String("spec", "", "ссылка на принятую редакцию ТЗ")
+	checks := flags.String("checks", "", "имена обязательных проверок через запятую")
+	reviewer := flags.String("reviewer", "", "учётная запись GitHub роли reviewer")
+	model := flags.String("model", "", "модель в виде provider/model")
+	timeout := flags.Duration("timeout", roleTimeout, "предел времени вызова")
+	reworks := flags.Int("reworks", 0, "предел доработок задачи, по умолчанию 3")
+	kilo := flags.String("kilo", "kilo", "путь к Kilo CLI")
+	slots := flags.Int("slots", 1, "общий предел одновременно работающих агентов")
+	if err := flags.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	names := checkNames(*checks)
+	if flags.NArg() != 0 || *db == "" || *task <= 0 || *githubRepo == "" || *repo == "" || *worktree == "" ||
+		*branch == "" || *spec == "" || *reviewer == "" || *model == "" || len(names) == 0 {
+		fmt.Fprintln(stderr, "Укажите --db, положительный --task, --github, --repo, --worktree, --branch, --spec, --checks, --reviewer и --model без позиционных аргументов.")
+		flags.Usage()
+		return 2
+	}
+
+	st, err := store.Open(*db)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer st.Close()
+	calls, err := runner.NewCalls(st, runner.NewKilo(*kilo), runner.Workspace{Repo: *repo, Base: *base},
+		*slots, filepath.Join(filepath.Dir(*db), "logs"))
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	dispatcher, err := dispatch.New(st, github.NewClient(githubAPIURL(), &http.Client{Timeout: 30 * time.Second}), calls,
+		dispatch.Config{Repo: *githubRepo, Base: prBranch(*base), Worktree: *worktree, Branch: *branch,
+			Spec: *spec, Checks: names, Reviewer: *reviewer, Model: *model, Timeout: *timeout, Reworks: *reworks})
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	result, err := dispatcher.Step(context.Background(), *task)
+	if err != nil {
+		fmt.Fprintf(stderr, "Шаг диспетчера не выполнен, прежнее состояние сохранено: %v.\n", err)
+		return 1
+	}
+	if err := json.NewEncoder(stdout).Encode(result); err != nil {
+		fmt.Fprintf(stderr, "Задача %d: не удалось вывести результат: %v\n", *task, err)
+		return 1
+	}
+	return 0
+}
+
+// checkNames splits the comma-separated names of the required checks and drops the empty ones.
+func checkNames(checks string) []string {
+	var names []string
+	for _, name := range strings.Split(checks, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// prBranch names the base branch of the pull request for the working branch of the target
+// project: origin/develop gives develop, a name without a remote stays as it is.
+func prBranch(base string) string {
+	if _, name, found := strings.Cut(base, "/"); found && !strings.Contains(name, "/") {
+		return name
+	}
+	return base
 }

@@ -2,6 +2,7 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -83,12 +84,24 @@ func (c *Client) Issue(ctx context.Context, repo string, number int) (Issue, err
 }
 
 func (c *Client) get(ctx context.Context, path string, target any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.api+path, nil)
+	return c.do(ctx, http.MethodGet, path, nil, target)
+}
+
+// post sends the JSON body to path and reads the answer into target.
+func (c *Client) post(ctx context.Context, path string, body []byte, target any) error {
+	return c.do(ctx, http.MethodPost, path, body, target)
+}
+
+func (c *Client) do(ctx context.Context, method, path string, sent []byte, target any) error {
+	req, err := http.NewRequestWithContext(ctx, method, c.api+path, bytes.NewReader(sent))
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if sent != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrUnavailable, err)

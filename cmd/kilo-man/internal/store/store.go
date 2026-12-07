@@ -64,7 +64,10 @@ CREATE TABLE IF NOT EXISTS attempts (
 	id         INTEGER PRIMARY KEY,
 	task_id    INTEGER NOT NULL REFERENCES tasks(id),
 	state      TEXT NOT NULL,
-	created_at TEXT NOT NULL
+	created_at TEXT NOT NULL,
+	stage      TEXT NOT NULL DEFAULT '',
+	reason     TEXT NOT NULL DEFAULT '',
+	sha        TEXT NOT NULL DEFAULT ''
 );
 CREATE UNIQUE INDEX IF NOT EXISTS attempts_active ON attempts(task_id) WHERE state = 'active';
 CREATE TABLE IF NOT EXISTS slots (
@@ -111,12 +114,16 @@ type Task struct {
 	UpdatedAt time.Time
 }
 
-// Attempt is one reservation of a task by the coordinator.
+// Attempt is one reservation of a task by the coordinator. Stage is where the attempt stands,
+// Reason why it reached the stage and SHA the commit the stage belongs to.
 type Attempt struct {
 	ID        int64
 	TaskID    int64
 	State     string
 	CreatedAt time.Time
+	Stage     string
+	Reason    string
+	SHA       string
 }
 
 // Slot is one place from the common limit of simultaneously running agents.
@@ -168,7 +175,8 @@ type Store struct {
 	db *sql.DB
 }
 
-// Open opens the database at path, creating it with the schema when missing.
+// Open opens the database at path, creating it with the schema when missing. A database created
+// by the former schema gets the tables and columns added since.
 func Open(path string) (*Store, error) {
 	if path == "" {
 		return nil, fmt.Errorf("%w: путь к базе пуст", ErrInvalid)
@@ -179,9 +187,15 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("база %s: %w", path, err)
 	}
-	if _, err := db.Exec(schema); err != nil {
+	for _, part := range []string{schema, historySchema} {
+		if _, err := db.Exec(part); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("база %s: схема: %w", path, err)
+		}
+	}
+	if err := migrate(db); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("база %s: схема: %w", path, err)
+		return nil, fmt.Errorf("база %s: %w", path, err)
 	}
 	return &Store{db: db}, nil
 }
@@ -225,9 +239,10 @@ func (s *Store) Task(ctx context.Context, repoID, issueID string) (Task, error) 
 	return task, err
 }
 
-// ActiveAttempt returns the active attempt of the task, or ErrNotFound when it has none.
+// ActiveAttempt returns the active attempt of the task with its stage, or ErrNotFound when it
+// has none.
 func (s *Store) ActiveAttempt(ctx context.Context, taskID int64) (Attempt, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT id, task_id, state, created_at FROM attempts
+	row := s.db.QueryRowContext(ctx, `SELECT id, task_id, state, created_at, stage, reason, sha FROM attempts
 		WHERE task_id = ? AND state = ?`, taskID, StateActive)
 	attempt, err := scanAttempt(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -275,8 +290,8 @@ func (s *Store) Reserve(ctx context.Context, issue github.Issue, slotLimit int) 
 	if active > 0 {
 		return Reservation{}, fmt.Errorf("issue %s: %w", issue.IssueID, ErrAttemptActive)
 	}
-	attempt, err := tx.ExecContext(ctx, `INSERT INTO attempts (task_id, state, created_at) VALUES (?, ?, ?)`,
-		task.ID, StateActive, formatTime(now))
+	attempt, err := tx.ExecContext(ctx, `INSERT INTO attempts (task_id, state, created_at, stage) VALUES (?, ?, ?, ?)`,
+		task.ID, StateActive, formatTime(now), StageDeveloping)
 	if err != nil {
 		return Reservation{}, fmt.Errorf("резервирование задачи %d: %w", task.ID, err)
 	}
@@ -293,7 +308,7 @@ func (s *Store) Reserve(ctx context.Context, issue github.Issue, slotLimit int) 
 	}
 	return Reservation{
 		Task:    task,
-		Attempt: Attempt{ID: attemptID, TaskID: task.ID, State: StateActive, CreatedAt: now},
+		Attempt: Attempt{ID: attemptID, TaskID: task.ID, State: StateActive, CreatedAt: now, Stage: StageDeveloping},
 		Slot:    slot,
 	}, nil
 }
@@ -546,7 +561,7 @@ func (s *Store) UnconfirmedCalls(ctx context.Context) ([]Call, error) {
 
 // Attempt returns the attempt by its ID, or ErrNotFound when there is none.
 func (s *Store) Attempt(ctx context.Context, id int64) (Attempt, error) {
-	attempt, err := scanAttempt(s.db.QueryRowContext(ctx, `SELECT id, task_id, state, created_at FROM attempts WHERE id = ?`, id))
+	attempt, err := scanAttempt(s.db.QueryRowContext(ctx, `SELECT id, task_id, state, created_at, stage, reason, sha FROM attempts WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Attempt{}, fmt.Errorf("попытка %d: %w", id, ErrNotFound)
 	}
@@ -631,11 +646,6 @@ func freeSlot(ctx context.Context, tx *sql.Tx, slotLimit int) (int, error) {
 	return free, nil
 }
 
-// scanner is what a single row and a row of a result read alike.
-type scanner interface {
-	Scan(dest ...any) error
-}
-
 func scanTask(row scanner) (Task, error) {
 	var task Task
 	var created, updated string
@@ -653,7 +663,7 @@ func scanTask(row scanner) (Task, error) {
 func scanAttempt(row scanner) (Attempt, error) {
 	var attempt Attempt
 	var created string
-	err := row.Scan(&attempt.ID, &attempt.TaskID, &attempt.State, &created)
+	err := row.Scan(&attempt.ID, &attempt.TaskID, &attempt.State, &created, &attempt.Stage, &attempt.Reason, &attempt.SHA)
 	if err != nil {
 		return Attempt{}, err
 	}

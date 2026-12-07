@@ -190,6 +190,69 @@ func TestPullRequestReadsEveryPage(t *testing.T) {
 	}
 }
 
+func TestPullRequestByHead(t *testing.T) {
+	// GitHub answers the list of the branch; a pull request of another head is ignored.
+	const list = `[{"number":7,"html_url":"https://github.com/example/tp/pull/7","head":{"ref":"feature/11-rework","sha":"aaaa0000"},"base":{"ref":"develop"}},
+		{"number":8,"html_url":"https://github.com/example/tp/pull/8","head":{"ref":"feature/11-other","sha":"cccc0000"},"base":{"ref":"develop"}}]`
+	tests := []struct {
+		name    string
+		body    string
+		status  int
+		want    PullRequest
+		wantErr error
+	}{
+		{name: "pull request of the branch", body: list, want: PullRequest{Number: 7, State: "open",
+			HeadBranch: "feature/11-rework", HeadSHA: "aaaa0000", BaseBranch: "develop", URL: "https://github.com/example/tp/pull/7"}},
+		{name: "no pull request yet", body: `[]`, wantErr: ErrNotFound},
+		{name: "pull request without commit", body: `[{"number":7,"html_url":"u","head":{"ref":"feature/11-rework","sha":""},"base":{"ref":"develop"}}]`,
+			wantErr: ErrUnavailable},
+		{name: "access denied", status: http.StatusUnauthorized, wantErr: ErrUnauthorized},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var paths []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				paths = append(paths, r.Method+" "+r.URL.RequestURI())
+				if tc.status != 0 {
+					w.WriteHeader(tc.status)
+				}
+				io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+
+			got, err := NewClient(server.URL, server.Client()).PullRequestByHead(context.Background(), "example/tp", "feature/11-rework", "develop")
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("PullRequestByHead() error = %v; want %v", err, tc.wantErr)
+			}
+			if err != nil {
+				if !reflect.DeepEqual(got, PullRequest{}) {
+					t.Errorf("PullRequestByHead() = %+v; want zero value next to the error", got)
+				}
+			} else if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("PullRequestByHead() = %+v; want %+v", got, tc.want)
+			}
+			want := []string{"GET /repos/example/tp/pulls?base=develop&head=example%3Afeature%2F11-rework&page=1&per_page=100&state=open"}
+			if !reflect.DeepEqual(paths, want) {
+				t.Errorf("requests = %q; want %q", paths, want)
+			}
+		})
+	}
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	for _, args := range [][3]string{{"example/tp", "", "develop"}, {"example/tp", "feature/11-rework", ""}, {"tp", "feature/11-rework", "develop"}} {
+		if _, err := NewClient(server.URL, server.Client()).PullRequestByHead(context.Background(), args[0], args[1], args[2]); !errors.Is(err, ErrNotFound) {
+			t.Errorf("PullRequestByHead(%q) error = %v; want %v", args, err, ErrNotFound)
+		}
+	}
+	if calls != 0 {
+		t.Errorf("made %d requests for invalid input; want 0", calls)
+	}
+}
+
 func TestPullRequestInvalidInputMakesNoRequest(t *testing.T) {
 	for _, tc := range []struct {
 		name, repo string
