@@ -52,13 +52,16 @@ func reviewMessage(task store.Task, pull store.PullRequest, sha string, c Config
 }
 
 // reworkMessage is what the developer gets after a failed check or a FAIL verdict: the pull
-// request, every remark with its key, status and scenario, the checked commit, the failed
-// checks and the demand to answer in the pull request for every item.
-func reworkMessage(pull store.PullRequest, sha string, remarks []store.Remark, failed []string, c Config) string {
+// request, the comment of the verdict, every remark with its key, status and scenario, the
+// checked commit, the failed checks and the demand to answer in the pull request for every item.
+func reworkMessage(pull store.PullRequest, sha, verdict string, remarks []store.Remark, failed []string, c Config) string {
 	number := strconv.Itoa(pull.Number)
 	var b strings.Builder
 	b.WriteString("Доработка по результатам проверок PR #" + number + ": " + pull.URL + "\n")
 	b.WriteString("Проверенный SHA: " + sha + "\n")
+	if verdict != "" {
+		b.WriteString("Комментарий вердикта reviewer: " + verdict + "\n")
+	}
 	b.WriteString("Упавшие проверки:\n")
 	if len(failed) == 0 {
 		b.WriteString("- нет\n")

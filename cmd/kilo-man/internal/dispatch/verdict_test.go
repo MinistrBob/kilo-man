@@ -57,7 +57,7 @@ func TestReviewerVerdictIsRecordedOnlyWhenCommentMatchesTheCall(t *testing.T) {
 		{name: "comment is missing", output: reviewerOutput(fail, commentA), wantError: "отсутствует в PR #7"},
 		{name: "output names other HEAD", output: reviewerOutput(verdictBlock(Fail, headB, remarkScenario), commentA),
 			comment: true, author: reviewer, body: verdictBlock(Fail, headB, remarkScenario), stamp: inCall,
-			wantError: "HEAD вердикта " + headB + " отличается от HEAD PR " + headA},
+			wantError: "HEAD вердикта " + headB + " отличается от SHA " + headA + ", на который выдан reviewer"},
 		{name: "output without block", output: reviewerOutput("готово", commentA), comment: true,
 			author: reviewer, body: fail, stamp: inCall, wantError: "не содержит блок вердикта"},
 		{name: "output without link", output: reviewerOutput(fail, ""), wantError: "не называет комментарий вердикта"},
@@ -141,7 +141,8 @@ func TestLastCommentLinkOfTheOutputNamesTheVerdictComment(t *testing.T) {
 func TestConfirmedFailSavesVerdictWithRemarksAndGoesToRework(t *testing.T) {
 	f := newFixture(t, 0)
 	const earlier = "https://github.com/example/tp/pull/7#issuecomment-9"
-	fail := verdictBlock(Fail, headA, remarkScenario, earlier+" | FIXED | тест TestSecond проходит на "+headA)
+	// Явный номер исходного пункта: ключ строится по нему, а не по номеру в новом вердикте.
+	fail := verdictBlock(Fail, headA, remarkScenario, earlier+"#2 | FIXED | тест TestSecond проходит на "+headA)
 	result := f.reviewing(reviewerOutput(fail, commentA), func() {
 		f.publishComment(commentA, "IC_kwDAAA", reviewer, fail, func(call store.Call) time.Time { return call.StartedAt })
 	})
@@ -269,32 +270,82 @@ func TestParseVerdictReadsTheLastBlock(t *testing.T) {
 	}
 }
 
-func TestRemarkKeyNamesTheItemInsideThePullRequest(t *testing.T) {
+func TestParseItemRefReadsTheSourceOfARemark(t *testing.T) {
 	const comment = "https://github.com/example/tp/pull/7#issuecomment-21"
 	for _, tc := range []struct {
-		source, want string
+		source string
+		want   itemRef
 	}{
-		{"новое", comment + "#1"},
-		{"«новое»", comment + "#1"},
-		{"", comment + "#1"},
-		{"замечание к тесту", comment + "#1"},
-		{"https://github.com/example/tp/pull/7#issuecomment-9", "https://github.com/example/tp/pull/7#issuecomment-9#1"},
-		{"https://github.com/example/tp/pull/7#issuecomment-9#3", "https://github.com/example/tp/pull/7#issuecomment-9#3"},
+		{"новое", itemRef{fresh: true}},
+		{"«новое»", itemRef{fresh: true}},
+		{"", itemRef{fresh: true}},
+		{"New", itemRef{fresh: true}},
+		{"замечание к тесту", itemRef{}},
+		{comment, itemRef{link: comment}},
+		{comment + "#2", itemRef{link: comment, number: 2}},
+		{comment + " п. 2", itemRef{link: comment, number: 2}},
+		{comment + " п.2", itemRef{link: comment, number: 2}},
+		{"«" + comment + " пункт 2»", itemRef{link: comment, number: 2}},
+		{comment + " и ещё", itemRef{}},
+		{comment + "#0", itemRef{}},
+		{"https://github.com/example/tp/issues/7#issuecomment-21", itemRef{}},
+		{"https://github.com/example/tp/pull/7#issuecomment-x", itemRef{}},
 	} {
-		if got := remarkKey(Remark{Number: 1, Source: tc.source}, comment); got != tc.want {
-			t.Errorf("remarkKey(%q) = %q; want %q", tc.source, got, tc.want)
+		if got := parseItemRef(tc.source); got != tc.want {
+			t.Errorf("parseItemRef(%q) = %+v; want %+v", tc.source, got, tc.want)
+		}
+	}
+}
+
+func TestRemarkKeysFollowTheOriginalItem(t *testing.T) {
+	const c21 = "https://github.com/example/tp/pull/7#issuecomment-21"
+	const c9 = "https://github.com/example/tp/pull/7#issuecomment-9"
+	const c30 = "https://github.com/example/tp/pull/7#issuecomment-30"
+	one := []store.Remark{{Key: c9 + "#1", Status: Open}}
+	two := []store.Remark{{Key: c21 + "#1", Status: Open}, {Key: c21 + "#2", Status: Open}}
+
+	// «новое» и явный номер пункта дают ключ исходного комментария; ссылка без номера при двух
+	// записях комментария неоднозначна.
+	remarks := []Remark{{Number: 1, Source: "новое"}, {Number: 2, Source: c21 + "#1"},
+		{Number: 3, Source: c9 + " п. 1"}, {Number: 4, Source: c21}}
+	keys, ambiguous := remarkKeys(remarks, c30, append(append([]store.Remark{}, one...), two...))
+	if len(ambiguous) != 1 || ambiguous[0].Number != 4 ||
+		strings.Join(keys, "|") != strings.Join([]string{c30 + "#1", c21 + "#1", c9 + "#1", ""}, "|") {
+		t.Errorf("remarkKeys() = %q, неоднозначные %+v; want ключи по исходным пунктам и один неоднозначный", keys, ambiguous)
+	}
+	// Ссылка без номера при двух записях комментария неоднозначна.
+	if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: c21}}, c9, two); len(ambiguous) != 1 || keys[0] != "" {
+		t.Errorf("remarkKeys(ссылка без номера, две записи) = %q, %+v; want неоднозначный пункт", keys, ambiguous)
+	}
+	// Ссылка без номера при единственной записи комментария ведёт к ней.
+	if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: c9}}, c9, one); len(ambiguous) != 0 || keys[0] != c9+"#1" {
+		t.Errorf("remarkKeys(ссылка без номера, одна запись) = %q, %+v; want %s#1", keys, ambiguous, c9)
+	}
+	// Ссылка без записи и источник без ссылки неоднозначны; два пункта одного вердикта на одну запись — тоже.
+	for _, remarks := range [][]Remark{
+		{{Number: 1, Source: c21}},
+		{{Number: 1, Source: "к тесту"}},
+		{{Number: 1, Source: c21 + "#1"}, {Number: 2, Source: c21 + "#1"}},
+	} {
+		if _, ambiguous := remarkKeys(remarks, c9, nil); len(ambiguous) == 0 {
+			t.Errorf("remarkKeys(%+v) без неоднозначных; want неоднозначный пункт", remarks)
 		}
 	}
 }
 
 func TestCommentURLsAndOutputText(t *testing.T) {
-	text := "см. https://github.com/example/tp/pull/7#issuecomment-21) и https://github.com/example/tp/actions/runs/1 " +
-		"снова https://github.com/example/tp/pull/7#issuecomment-21, потом https://github.com/example/tp/pull/7#issuecomment-5."
-	if got := commentURLs(text); strings.Join(got, "|") != "https://github.com/example/tp/pull/7#issuecomment-21|https://github.com/example/tp/pull/7#issuecomment-5" {
-		t.Errorf("commentURLs() = %q", got)
+	const c21 = "https://github.com/example/tp/pull/7#issuecomment-21"
+	const c5 = "https://github.com/example/tp/pull/7#issuecomment-5"
+	text := "см. " + c21 + ") и https://github.com/example/tp/actions/runs/1 снова " + c21 + ", потом " + c5 + "."
+	// Повтор не убирается: последняя ссылка — последняя в тексте, а не последняя уникальная.
+	if got := commentURLs(text); strings.Join(got, "|") != strings.Join([]string{c21, c21, c5}, "|") {
+		t.Errorf("commentURLs() = %q; want %s, %s, %s", got, c21, c21, c5)
 	}
-	if got := commentURLs("нет ссылок"); len(got) != 0 {
-		t.Errorf("commentURLs() без ссылок = %q", got)
+	for _, text := range []string{"нет ссылок", "https://github.com/example/tp/issues/7#issuecomment-21",
+		"https://github.com/example/tp/pull/7#issuecomment-"} {
+		if got := commentURLs(text); len(got) != 0 {
+			t.Errorf("commentURLs(%q) = %q; want пусто: подходит только …/pull/<N>#issuecomment-<цифры>", text, got)
+		}
 	}
 
 	event := func(text string) string {
@@ -317,17 +368,19 @@ func TestReviewerMessageAndReworkMessageFormats(t *testing.T) {
 	if !strings.Contains(VerdictFormat, verdictMarker+"\nVERDICT: PASS | FAIL\nHEAD:") {
 		t.Errorf("формат вердикта начинается иначе: %q", VerdictFormat)
 	}
-	message := reworkMessage(store.PullRequest{Number: 7, URL: prURL}, headA,
+	message := reworkMessage(store.PullRequest{Number: 7, URL: prURL}, headA, commentA,
 		[]store.Remark{{Key: commentA + "#1", Status: Open, Scenario: "создаётся вторая запись"}},
 		[]string{"lint: failure (timed_out) " + jobURL}, Config{Branch: branch, Worktree: "/w", Base: base})
-	for _, want := range []string{"PR #7", prURL, headA, "lint: failure (timed_out) " + jobURL, commentA + "#1",
-		"создаётся вторая запись", Open, branch, "/w", "ответь комментарием в PR"} {
+	for _, want := range []string{"PR #7", prURL, headA, "Комментарий вердикта reviewer: " + commentA,
+		"lint: failure (timed_out) " + jobURL, commentA + "#1", "создаётся вторая запись", Open, branch, "/w",
+		"ответь комментарием в PR"} {
 		if !strings.Contains(message, want) {
 			t.Errorf("сообщение доработки не содержит %q:\n%s", want, message)
 		}
 	}
-	empty := reworkMessage(store.PullRequest{Number: 7, URL: prURL}, headA, nil, nil, Config{})
-	if !strings.Contains(empty, "Упавшие проверки:\n- нет\n") || !strings.Contains(empty, "Замечания reviewer:\n- нет\n") {
-		t.Errorf("сообщение доработки без замечаний и сбоев = %q; want явные «нет»", empty)
+	empty := reworkMessage(store.PullRequest{Number: 7, URL: prURL}, headA, "", nil, nil, Config{})
+	if !strings.Contains(empty, "Упавшие проверки:\n- нет\n") || !strings.Contains(empty, "Замечания reviewer:\n- нет\n") ||
+		strings.Contains(empty, "Комментарий вердикта") {
+		t.Errorf("сообщение доработки без замечаний, сбоев и вердикта = %q; want явные «нет» без ссылки на вердикт", empty)
 	}
 }

@@ -191,6 +191,14 @@ func (d *Dispatcher) waitCI(ctx context.Context, attempt store.Attempt) (Result,
 	case github.CIPending:
 		return Result{Stage: store.StageWaitingPRCI, Reason: "обязательный CI идёт", SHA: attempt.SHA}, nil
 	case github.CISuccess:
+		// The developer may have pushed while the checks ran: a new HEAD starts its own cycle.
+		current, err := d.currentPull(ctx, pull)
+		if err != nil {
+			return Result{}, err
+		}
+		if current.HeadSHA != attempt.SHA {
+			return d.newCycle(ctx, attempt, current, store.Call{})
+		}
 		if _, err := d.setStage(ctx, attempt, store.StageReviewing, "обязательный CI успешен", store.Call{}); err != nil {
 			return Result{}, err
 		}
@@ -206,14 +214,25 @@ func (d *Dispatcher) waitCI(ctx context.Context, attempt store.Attempt) (Result,
 }
 
 // review calls the reviewer in a fresh session when the attempt has no call of the role
-// without a confirmed verdict, then checks the verdict of the call against GitHub. A confirmed
-// PASS ends the work on the commit, a confirmed FAIL saves its remarks and sends the attempt
-// to the rework, a remark with a question for the owner sends it to the human; a verdict that
-// is not confirmed changes nothing.
+// without a confirmed verdict, then checks the verdict of the call against GitHub. The HEAD
+// of the pull request is read before the call and with the verdict: a HEAD that moved from
+// the issued one starts the checks of the new cycle, and the verdict of the call is not used.
+// A confirmed PASS ends the work on the commit unless it carries an open item: such a PASS
+// counts as FAIL. A confirmed FAIL saves its remarks and sends the attempt to the rework. A
+// remark with a question for the owner, an item that cannot be tied to its record and a FAIL
+// without a single item send the attempt to the human; a verdict that is not confirmed
+// changes nothing.
 func (d *Dispatcher) review(ctx context.Context, attempt store.Attempt) (Result, error) {
 	pull, err := d.store.PullRequest(ctx, attempt.ID)
 	if err != nil {
 		return Result{}, err
+	}
+	current, err := d.currentPull(ctx, pull)
+	if err != nil {
+		return Result{}, err
+	}
+	if current.HeadSHA != attempt.SHA {
+		return d.newCycle(ctx, attempt, current, store.Call{})
 	}
 	call, err := d.unverifiedReview(ctx, attempt.ID)
 	if errors.Is(err, store.ErrNotFound) {
@@ -234,9 +253,13 @@ func (d *Dispatcher) review(ctx context.Context, attempt store.Attempt) (Result,
 	} else if err != nil {
 		return Result{}, err
 	}
-	check, err := d.confirm(ctx, pull, call)
+	check, err := d.confirm(ctx, pull, call, attempt.SHA)
 	if err != nil {
 		return Result{}, err
+	}
+	if check.pull.HeadSHA != "" && check.pull.HeadSHA != attempt.SHA {
+		// The HEAD moved while the reviewer ran: the verdict of this call is not used.
+		return d.newCycle(ctx, attempt, check.pull, store.Call{})
 	}
 	if check.reason != "" {
 		reason := "вердикт reviewer не подтверждён: " + check.reason
@@ -251,9 +274,23 @@ func (d *Dispatcher) review(ctx context.Context, attempt store.Attempt) (Result,
 	if err != nil {
 		return Result{}, err
 	}
-	remarks := make([]store.Remark, 0, len(check.verdict.Remarks))
-	for _, remark := range check.verdict.Remarks {
-		remarks = append(remarks, store.Remark{Key: remark.Key, Scenario: remark.Scenario, Status: remark.Status,
+	stored, err := d.store.Remarks(ctx, attempt.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return Result{}, err
+	}
+	keys, ambiguous := remarkKeys(check.verdict.Remarks, check.comment.URL, stored)
+	if len(ambiguous) > 0 {
+		// The verdict is confirmed, but its items cannot be placed: nothing is applied to remarks.
+		var items []string
+		for _, remark := range ambiguous {
+			items = append(items, fmt.Sprintf("пункт %d (%s)", remark.Number, remark.Source))
+		}
+		return d.needsHuman(ctx, attempt, call, "reviewer: неоднозначные пункты вердикта, ключ не построен: "+
+			strings.Join(items, "; ")+" ("+check.comment.URL+")")
+	}
+	remarks := make([]store.Remark, 0, len(keys))
+	for i, remark := range check.verdict.Remarks {
+		remarks = append(remarks, store.Remark{Key: keys[i], Scenario: remark.Scenario, Status: remark.Status,
 			SHA: check.verdict.Head, ReviewID: review.ID})
 	}
 	if len(remarks) > 0 {
@@ -269,22 +306,45 @@ func (d *Dispatcher) review(ctx context.Context, attempt store.Attempt) (Result,
 		}
 	}
 	if len(questions) > 0 {
-		attempt.SHA = check.verdict.Head
 		return d.needsHuman(ctx, attempt, call, "reviewer: вопрос к владельцу на "+check.verdict.Head+" ("+
 			check.comment.URL+"): "+strings.Join(questions, "; "))
 	}
+	if check.verdict.Kind == Fail && len(remarks) == 0 {
+		return d.needsHuman(ctx, attempt, call, "reviewer: FAIL на "+check.verdict.Head+
+			" без разобранного пункта ("+check.comment.URL+")")
+	}
 	if check.verdict.Kind == Pass {
-		reason := "reviewer: PASS на " + check.verdict.Head + " (" + check.comment.URL + ")"
-		if _, err := d.setStage(ctx, attempt, store.StageReviewed, reason, call); err != nil {
+		open := 0
+		for _, remark := range remarks {
+			if remark.Status == Open {
+				open++
+			}
+		}
+		if open == 0 {
+			reason := "reviewer: PASS на " + check.verdict.Head + " (" + check.comment.URL + ")"
+			if _, err := d.setStage(ctx, attempt, store.StageReviewed, reason, call); err != nil {
+				return Result{}, err
+			}
+			return Result{Stage: store.StageReviewed, Reason: reason, SHA: check.verdict.Head}, nil
+		}
+		// An open item goes to the rework whatever the verdict says.
+		reason := fmt.Sprintf("reviewer: PASS на %s с открытым пунктом трактован как FAIL, замечаний %d (%s)",
+			check.verdict.Head, open, check.comment.URL)
+		if _, err := d.setStage(ctx, attempt, store.StageRework, reason, call); err != nil {
 			return Result{}, err
 		}
-		return Result{Stage: store.StageReviewed, Reason: reason, SHA: check.verdict.Head}, nil
+		return Result{Stage: store.StageRework, Reason: reason, SHA: check.verdict.Head}, nil
 	}
 	reason := fmt.Sprintf("reviewer: FAIL на %s, замечаний %d (%s)", check.verdict.Head, len(remarks), check.comment.URL)
 	if _, err := d.setStage(ctx, attempt, store.StageRework, reason, call); err != nil {
 		return Result{}, err
 	}
 	return Result{Stage: store.StageRework, Reason: reason, SHA: check.verdict.Head}, nil
+}
+
+// currentPull reads the pull request of the task branch from GitHub as it is now.
+func (d *Dispatcher) currentPull(ctx context.Context, pull store.PullRequest) (github.PullRequest, error) {
+	return d.github.PullRequestByHead(ctx, pull.Repo, pull.HeadBranch, pull.BaseBranch)
 }
 
 // rework calls the developer with the open remarks and the failed checks in the same branch,
@@ -315,12 +375,12 @@ func (d *Dispatcher) rework(ctx context.Context, attempt store.Attempt) (Result,
 	if workspace, err = d.store.Workspace(ctx, attempt.TaskID); err != nil {
 		return Result{}, err
 	}
-	remarks, failed, err := d.reworkInputs(ctx, attempt)
+	remarks, failed, verdict, err := d.reworkInputs(ctx, attempt)
 	if err != nil {
 		return Result{}, err
 	}
 	call, done, err := d.issued(ctx, attempt, fmt.Sprintf("вызов доработки %d developer", reworks+1),
-		d.command(runner.RoleDeveloper, reworkMessage(pull, attempt.SHA, remarks, failed, d.config), workspace))
+		d.command(runner.RoleDeveloper, reworkMessage(pull, attempt.SHA, verdict, remarks, failed, d.config), workspace))
 	if err != nil || call.ID == 0 {
 		return done, err
 	}
@@ -341,12 +401,12 @@ func (d *Dispatcher) rework(ctx context.Context, attempt store.Attempt) (Result,
 	return d.newCycle(ctx, attempt, current, call)
 }
 
-// reworkInputs collects the remarks of the attempt and the checks that failed on its current
-// commit for the message of the rework.
-func (d *Dispatcher) reworkInputs(ctx context.Context, attempt store.Attempt) ([]store.Remark, []string, error) {
+// reworkInputs collects the remarks of the attempt, the checks that failed on its current
+// commit and the comment of the verdict on that commit for the message of the rework.
+func (d *Dispatcher) reworkInputs(ctx context.Context, attempt store.Attempt) ([]store.Remark, []string, string, error) {
 	remarks, err := d.store.Remarks(ctx, attempt.ID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	open := make([]store.Remark, 0, len(remarks))
 	for _, remark := range remarks {
@@ -359,7 +419,7 @@ func (d *Dispatcher) reworkInputs(ctx context.Context, attempt store.Attempt) ([
 	}
 	checks, err := d.store.Checks(ctx, attempt.ID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	var failed []string
 	for _, check := range checks {
@@ -368,11 +428,21 @@ func (d *Dispatcher) reworkInputs(ctx context.Context, attempt store.Attempt) ([
 		}
 		var observed []github.Check
 		if err := json.Unmarshal([]byte(check.Detail), &observed); err != nil {
-			return nil, nil, fmt.Errorf("CI %s: не удалось прочитать проверки: %w", attempt.SHA, err)
+			return nil, nil, "", fmt.Errorf("CI %s: не удалось прочитать проверки: %w", attempt.SHA, err)
 		}
 		failed = append(failed, failedChecks(github.CI{Checks: observed})...)
 	}
-	return open, failed, nil
+	reviews, err := d.store.Reviews(ctx, attempt.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, nil, "", err
+	}
+	verdict := ""
+	for _, review := range reviews {
+		if review.SHA == attempt.SHA {
+			verdict = review.CommentURL
+		}
+	}
+	return open, failed, verdict, nil
 }
 
 // newCycle saves the new HEAD of the pull request and starts the wait for its checks. The

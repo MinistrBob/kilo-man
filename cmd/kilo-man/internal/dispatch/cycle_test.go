@@ -509,3 +509,230 @@ func TestHistoryLinksBothCommitsRolesAndStagesOfOneAttempt(t *testing.T) {
 		t.Errorf("PullRequest() = %+v, %v; want PR 7 на %s", pull, err, headB)
 	}
 }
+
+func TestFollowUpRemarkLandsOnTheOriginalItem(t *testing.T) {
+	const itemX = "новое | OPEN | пункт X: при повторном запуске создаётся вторая запись"
+	const itemY = "новое | OPEN | пункт Y: тест не различает две причины"
+	const c21 = prURL + "#issuecomment-21"
+	const c22 = prURL + "#issuecomment-22"
+	inCall := func(call store.Call) time.Time { return call.StartedAt }
+
+	// Раунд 1: FAIL на A с двумя пунктами одного комментария, доработка и новый цикл на B.
+	start := func(t *testing.T) *fixture {
+		f := newFixture(t, 0)
+		f.openPull(headA)
+		f.step()
+		fail := verdictBlock(Fail, headA, itemX, itemY)
+		f.publishComment(c21, "IC_AAAA", reviewer, fail, inCall)
+		f.roles.nextOutput = reviewerOutput(fail, c21)
+		f.step()
+		f.pushDuringRework(headB)
+		f.step()
+		f.expectStage(store.StageWaitingPRCI, headB, "")
+		return f
+	}
+	// Раунд 2: вердикт на B, нумерация пунктов в нём начинается заново.
+	followUp := func(f *fixture, items ...string) {
+		fail := verdictBlock(Fail, headB, items...)
+		f.publishComment(c22, "IC_BBBB", reviewer, fail, inCall)
+		f.roles.nextOutput = reviewerOutput(fail, c22)
+		f.step()
+	}
+	records := func(t *testing.T, f *fixture) (map[string]store.Remark, []store.Review) {
+		t.Helper()
+		ctx := context.Background()
+		remarks, err := f.st.Remarks(ctx, f.attempt.ID)
+		if err != nil || len(remarks) != 2 {
+			t.Fatalf("Remarks() = %+v, %v; want 2 записи и без третьей", remarks, err)
+		}
+		byKey := map[string]store.Remark{}
+		for _, remark := range remarks {
+			byKey[remark.Key] = remark
+		}
+		reviews, err := f.st.Reviews(ctx, f.attempt.ID)
+		if err != nil || len(reviews) != 2 {
+			t.Fatalf("Reviews() = %+v, %v; want FAIL на A и FAIL на B", reviews, err)
+		}
+		return byKey, reviews
+	}
+
+	t.Run("in another order", func(t *testing.T) {
+		f := start(t)
+		followUp(f, c21+"#2 | FIXED | сценарий Y", c21+"#1 | OPEN | сценарий X")
+		f.expectStage(store.StageRework, headB, "FAIL")
+		byKey, reviews := records(t, f)
+		// Нумерация раунда 2 обратная исходной: статус каждого пункта пришёл в его запись.
+		if x, y := byKey[c21+"#1"], byKey[c21+"#2"]; x.Status != Open || x.Scenario != "сценарий X" ||
+			y.Status != Fixed || y.Scenario != "сценарий Y" || x.ReviewID != reviews[1].ID || y.ReviewID != reviews[1].ID ||
+			y.SHA != headB {
+			t.Errorf("X = %+v, Y = %+v; want FIXED у Y (запись #2), OPEN у X (запись #1), оба от раунда 2", x, y)
+		}
+	})
+
+	t.Run("with one item", func(t *testing.T) {
+		f := start(t)
+		followUp(f, c21+" п. 2 | FIXED | сценарий Y")
+		byKey, reviews := records(t, f)
+		if x, y := byKey[c21+"#1"], byKey[c21+"#2"]; x.Status != Open || x.Scenario != "пункт X: при повторном запуске создаётся вторая запись" ||
+			x.ReviewID != reviews[0].ID || y.Status != Fixed || y.ReviewID != reviews[1].ID {
+			t.Errorf("X = %+v, Y = %+v; want статус пришёл исходному пункту Y, X не тронут", x, y)
+		}
+	})
+
+	t.Run("ambiguous link", func(t *testing.T) {
+		f := start(t)
+		followUp(f, c21+" | FIXED | сценарий Y")
+		f.expectStage(store.StageNeedsHuman, headB, "неоднозначные пункты вердикта")
+		byKey, reviews := records(t, f)
+		if x, y := byKey[c21+"#1"], byKey[c21+"#2"]; x.Status != Open || y.Status != Open ||
+			x.ReviewID != reviews[0].ID || y.ReviewID != reviews[0].ID || y.Scenario != "пункт Y: тест не различает две причины" {
+			t.Errorf("X = %+v, Y = %+v; want обе записи прежними: вердикт по неоднозначному пункту не применён", x, y)
+		}
+		if roles := f.rolesOfCommands(); strings.Join(roles, " ") != "developer reviewer developer reviewer" || len(f.gh.labels) != 1 {
+			t.Errorf("роли = %q, метки = %v; want без доработки, с меткой needs-human", roles, f.gh.labels)
+		}
+	})
+}
+
+func TestPassWithAnOpenItemCountsAsFail(t *testing.T) {
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	pass := verdictBlock(Pass, headA, remarkScenario)
+	result := f.reviewing(reviewerOutput(pass, commentA), func() {
+		f.publishComment(commentA, "IC_pass", reviewer, pass, func(call store.Call) time.Time { return call.StartedAt })
+	})
+	if result.Stage != store.StageRework || result.SHA != headA ||
+		!strings.Contains(result.Reason, "с открытым пунктом трактован как FAIL") {
+		t.Errorf("Step() = %+v; want rework на %s: PASS с открытым пунктом трактован как FAIL", result, headA)
+	}
+	f.expectStage(store.StageRework, headA, "с открытым пунктом трактован как FAIL")
+	// Вердикт хранится как есть, замечание — открытым.
+	reviews, err := f.st.Reviews(ctx, f.attempt.ID)
+	if err != nil || len(reviews) != 1 || reviews[0].Verdict != Pass || reviews[0].SHA != headA {
+		t.Errorf("Reviews() = %+v, %v; want PASS вызова reviewer на %s", reviews, err, headA)
+	}
+	remarks, err := f.st.Remarks(ctx, f.attempt.ID)
+	if err != nil || len(remarks) != 1 || remarks[0].Status != Open || remarks[0].Key != commentA+"#1" || remarks[0].ReviewID != reviews[0].ID {
+		t.Errorf("Remarks() = %+v, %v; want открытый пункт %s#1", remarks, err, commentA)
+	}
+	if len(f.gh.labels) != 0 {
+		t.Errorf("метки = %v; want без метки: это не вопрос к человеку", f.gh.labels)
+	}
+	// Доработка получает открытый пункт и ссылку на комментарий вердикта.
+	f.pushDuringRework(headB)
+	f.step()
+	f.expectStage(store.StageWaitingPRCI, headB, "")
+	for _, want := range []string{"Проверенный SHA: " + headA, "Комментарий вердикта reviewer: " + commentA,
+		commentA + "#1", "статус: " + Open, "при повторном запуске создаётся вторая запись"} {
+		if !strings.Contains(f.roles.commands[2].Message, want) {
+			t.Errorf("сообщение доработки не содержит %q:\n%s", want, f.roles.commands[2].Message)
+		}
+	}
+}
+
+func TestFailWithoutAnItemEndsInTheHuman(t *testing.T) {
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	fail := verdictBlock(Fail, headA)
+	result := f.reviewing(reviewerOutput(fail, commentA), func() {
+		f.publishComment(commentA, "IC_AAAA", reviewer, fail, func(call store.Call) time.Time { return call.StartedAt })
+	})
+	if result.Stage != store.StageNeedsHuman || result.SHA != headA ||
+		!strings.Contains(result.Reason, "без разобранного пункта") || !strings.Contains(result.Reason, commentA) {
+		t.Errorf("Step() = %+v; want needs-human на %s: FAIL без разобранного пункта", result, headA)
+	}
+	if reviews, err := f.st.Reviews(ctx, f.attempt.ID); err != nil || len(reviews) != 1 || reviews[0].Verdict != Fail {
+		t.Errorf("Reviews() = %+v, %v; want подтверждённый FAIL", reviews, err)
+	}
+	if _, err := f.st.Remarks(ctx, f.attempt.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("Remarks() = %v; want %v", err, store.ErrNotFound)
+	}
+	if roles := f.rolesOfCommands(); strings.Join(roles, " ") != "developer reviewer" || len(f.gh.labels) != 1 {
+		t.Errorf("роли = %q, метки = %v; want без доработки, с меткой needs-human", roles, f.gh.labels)
+	}
+}
+
+func TestHeadMovedFromTheIssuedOneStartsANewCycle(t *testing.T) {
+	ctx := context.Background()
+	noVerdict := func(t *testing.T, f *fixture) {
+		t.Helper()
+		if reviews, err := f.st.Reviews(ctx, f.attempt.ID); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("Reviews() = %+v, %v; want %v: вердикт не выданному SHA не подтверждается", reviews, err, store.ErrNotFound)
+		}
+		if pull, err := f.st.PullRequest(ctx, f.attempt.ID); err != nil || pull.HeadSHA != headB {
+			t.Errorf("PullRequest() = %+v, %v; want PR на %s", pull, err, headB)
+		}
+		f.expectStage(store.StageWaitingPRCI, headB, "")
+	}
+
+	t.Run("before the reviewer is called", func(t *testing.T) {
+		f := newFixture(t, 0)
+		f.openPull(headA)
+		f.step()
+		if _, err := f.st.SetStage(ctx, f.attempt.ID, store.StageReviewing, "обязательный CI успешен", headA, 0, ""); err != nil {
+			t.Fatalf("SetStage() error = %v", err)
+		}
+		f.openPull(headB)
+		f.step()
+		noVerdict(t, f)
+		if roles := f.rolesOfCommands(); strings.Join(roles, " ") != "developer" {
+			t.Errorf("роли = %q; want reviewer не вызывается на устаревшем коммите", roles)
+		}
+	})
+
+	// publishAndMove публикует комментарий вердикта и смещает HEAD PR на B во время вызова
+	// reviewer: комментарий создаётся в интервале вызова.
+	publishAndMove := func(f *fixture, link, id, body string) {
+		f.gh.pull.Comments = append(f.gh.pull.Comments, github.Comment{ID: id, Author: reviewer, Body: body, URL: link})
+		index := len(f.gh.pull.Comments) - 1
+		f.roles.afterCall = func(call store.Call) {
+			f.roles.afterCall = nil
+			f.gh.pull.Comments[index].CreatedAt = call.StartedAt
+			f.gh.pull.HeadSHA = headB
+		}
+	}
+
+	t.Run("while the reviewer ran", func(t *testing.T) {
+		// Reviewer запущен на A, но разобрал фактический HEAD B и опубликовал PASS на B.
+		f := newFixture(t, 0)
+		pass := verdictBlock(Pass, headB)
+		f.reviewing(reviewerOutput(pass, commentB), func() {
+			publishAndMove(f, commentB, "IC_BBBB", pass)
+		})
+		noVerdict(t, f)
+		if events, err := f.st.Events(ctx, f.attempt.ID); err != nil || events[len(events)-1].CallID != 0 ||
+			events[len(events)-1].SHA != headB {
+			t.Errorf("Events() в конце = %+v, %v; want новый цикл на %s без вызова", events, err, headB)
+		}
+	})
+
+	t.Run("verdict of the issued commit after a push", func(t *testing.T) {
+		// Reviewer подтвердил A, но PR уже на B: у B нет зелёного CI, вердикт не используется.
+		f := newFixture(t, 0)
+		pass := verdictBlock(Pass, headA)
+		f.reviewing(reviewerOutput(pass, commentA), func() {
+			publishAndMove(f, commentA, "IC_AAAA", pass)
+		})
+		noVerdict(t, f)
+	})
+
+	t.Run("while the checks ran", func(t *testing.T) {
+		f := newFixture(t, 0)
+		f.openPull(headA)
+		f.step()
+		f.openPull(headB)
+		f.step()
+		noVerdict(t, f)
+		if roles := f.rolesOfCommands(); strings.Join(roles, " ") != "developer" {
+			t.Errorf("роли = %q; want reviewer не вызывается на устаревшем коммите", roles)
+		}
+		// Успех A остаётся в истории отдельно от проверок B.
+		checks, err := f.st.Checks(ctx, f.attempt.ID)
+		if err != nil || len(checks) != 1 || checks[0].SHA != headA || checks[0].State != github.CISuccess {
+			t.Errorf("Checks() = %+v, %v; want успех на %s", checks, err, headA)
+		}
+		if key := f.gh.keys[len(f.gh.keys)-1]; key.SHA != headA {
+			t.Errorf("ключ CI = %+v; want %s: B ещё не проверялся", key, headA)
+		}
+	})
+}
