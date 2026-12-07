@@ -244,8 +244,12 @@ func TestSetStageJournalsTransitionsWithTheirCall(t *testing.T) {
 	if _, err := store.SetStage(ctx, attempt, StageRework, "выдана доработка 1", "aaaa0000", call.ID, "developer"); err != nil {
 		t.Fatalf("SetStage(rework) error = %v", err)
 	}
+	// Результат той же доработки — вторая запись того же вызова: вызов считается один раз.
+	if _, err := store.SetStage(ctx, attempt, StageRework, "HEAD PR не изменился", "aaaa0000", call.ID, "developer"); err != nil {
+		t.Fatalf("SetStage(rework) повторно error = %v", err)
+	}
 	if issued, err := store.IssuedCalls(ctx, attempt, StageRework, "developer"); err != nil || issued != 1 {
-		t.Errorf("IssuedCalls(rework, developer) = %d, %v; want 1", issued, err)
+		t.Errorf("IssuedCalls(rework, developer) = %d, %v; want 1 по двум записям одного вызова", issued, err)
 	}
 	if issued, err := store.IssuedCalls(ctx, attempt, StageRework, "reviewer"); err != nil || issued != 0 {
 		t.Errorf("IssuedCalls(rework, reviewer) = %d, %v; want 0", issued, err)

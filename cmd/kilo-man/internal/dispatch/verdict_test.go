@@ -69,7 +69,7 @@ func TestReviewerVerdictIsRecordedOnlyWhenCommentMatchesTheCall(t *testing.T) {
 			f.step()
 			f.roles.nextOutput = tc.output
 			if tc.comment {
-				f.publishComment("IC_kwDAAA", tc.author, tc.body, tc.stamp)
+				f.publishComment(commentA, "IC_kwDAAA", tc.author, tc.body, tc.stamp)
 			}
 			result := f.step()
 			if result.Stage != store.StageReviewing || result.SHA != headA || !strings.Contains(result.Reason, tc.wantError) {
@@ -119,7 +119,7 @@ func TestConfirmedFailSavesVerdictWithRemarksAndGoesToRework(t *testing.T) {
 	const earlier = "https://github.com/example/tp/pull/7#issuecomment-9"
 	fail := verdictBlock(Fail, headA, remarkScenario, earlier+" | FIXED | тест TestSecond проходит на "+headA)
 	result := f.reviewing(reviewerOutput(fail, commentA), func() {
-		f.publishComment("IC_kwDAAA", reviewer, fail, func(call store.Call) time.Time { return call.StartedAt })
+		f.publishComment(commentA, "IC_kwDAAA", reviewer, fail, func(call store.Call) time.Time { return call.StartedAt })
 	})
 	f.expectStage(store.StageRework, headA, "reviewer: FAIL на "+headA)
 	if result.Stage != store.StageRework || result.SHA != headA || !strings.Contains(result.Reason, "замечаний 2") ||
@@ -169,7 +169,7 @@ func TestConfirmedPassEndsTheWorkOnTheCommit(t *testing.T) {
 	f := newFixture(t, 0)
 	pass := verdictBlock(Pass, headA)
 	result := f.reviewing(reviewerOutput(pass, commentA), func() {
-		f.publishComment("IC_pass", reviewer, pass, func(call store.Call) time.Time { return call.StartedAt })
+		f.publishComment(commentA, "IC_pass", reviewer, pass, func(call store.Call) time.Time { return call.StartedAt })
 	})
 	if result.Stage != store.StageReviewed || result.SHA != headA || !strings.Contains(result.Reason, "PASS") ||
 		!strings.Contains(result.Reason, commentA) {
@@ -196,7 +196,7 @@ func TestUnconfirmedVerdictIsRecheckedWithoutNewCall(t *testing.T) {
 	f := newFixture(t, 0)
 	fail := verdictBlock(Fail, headA, remarkScenario)
 	result := f.reviewing(reviewerOutput(fail, commentA), func() {
-		f.publishComment("IC_kwDAAA", "someone", fail, func(call store.Call) time.Time { return call.StartedAt })
+		f.publishComment(commentA, "IC_kwDAAA", "someone", fail, func(call store.Call) time.Time { return call.StartedAt })
 	})
 	if result.Stage != store.StageReviewing || !strings.Contains(result.Reason, "автор комментария someone") {
 		t.Fatalf("Step() = %+v; want reviewing с причиной об авторе", result)

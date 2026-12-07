@@ -208,7 +208,8 @@ func (d *Dispatcher) waitCI(ctx context.Context, attempt store.Attempt) (Result,
 // review calls the reviewer in a fresh session when the attempt has no call of the role
 // without a confirmed verdict, then checks the verdict of the call against GitHub. A confirmed
 // PASS ends the work on the commit, a confirmed FAIL saves its remarks and sends the attempt
-// to the rework; a verdict that is not confirmed changes nothing.
+// to the rework, a remark with a question for the owner sends it to the human; a verdict that
+// is not confirmed changes nothing.
 func (d *Dispatcher) review(ctx context.Context, attempt store.Attempt) (Result, error) {
 	pull, err := d.store.PullRequest(ctx, attempt.ID)
 	if err != nil {
@@ -259,6 +260,18 @@ func (d *Dispatcher) review(ctx context.Context, attempt store.Attempt) (Result,
 		if err := d.store.SaveRemarks(ctx, attempt.ID, remarks); err != nil {
 			return Result{}, err
 		}
+	}
+	// A remark that carries a question for the owner waits for the human, also next to open ones.
+	var questions []string
+	for _, remark := range remarks {
+		if remark.Status == NeedsHuman {
+			questions = append(questions, remark.Scenario)
+		}
+	}
+	if len(questions) > 0 {
+		attempt.SHA = check.verdict.Head
+		return d.needsHuman(ctx, attempt, call, "reviewer: вопрос к владельцу на "+check.verdict.Head+" ("+
+			check.comment.URL+"): "+strings.Join(questions, "; "))
 	}
 	if check.verdict.Kind == Pass {
 		reason := "reviewer: PASS на " + check.verdict.Head + " (" + check.comment.URL + ")"

@@ -258,11 +258,11 @@ func (s *Store) Events(ctx context.Context, attemptID int64) ([]Event, error) {
 	return events, nil
 }
 
-// IssuedCalls returns how many calls of the role the journal of the attempt names for the
-// stage: the entries that reached the stage with a call of the role.
+// IssuedCalls returns how many distinct calls of the role the journal of the attempt names for
+// the stage. Two entries of one call, such as the issue of a rework and its result, count once.
 func (s *Store) IssuedCalls(ctx context.Context, attemptID int64, stage, role string) (int, error) {
 	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM events
+	if err := s.db.QueryRowContext(ctx, `SELECT count(DISTINCT call_id) FROM events
 		WHERE attempt_id = ? AND stage = ? AND role = ? AND call_id IS NOT NULL`, attemptID, stage, role).Scan(&count); err != nil {
 		return 0, fmt.Errorf("подсчёт вызовов роли %s в стадии %s попытки %d: %w", role, stage, attemptID, err)
 	}

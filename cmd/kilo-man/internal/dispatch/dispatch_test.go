@@ -268,10 +268,10 @@ func reviewerOutput(block, link string) string {
 	return string(line) + "\n"
 }
 
-// publishComment adds the verdict comment to the discussion of the pull request; stamp decides
-// when it was created relative to the next call of the reviewer.
-func (f *fixture) publishComment(id, author, body string, stamp func(call store.Call) time.Time) {
-	f.gh.pull.Comments = append(f.gh.pull.Comments, github.Comment{ID: id, Author: author, Body: body, URL: commentA})
+// publishComment adds the verdict comment with the link to the discussion of the pull request;
+// stamp decides when it was created relative to the next call of the reviewer.
+func (f *fixture) publishComment(link, id, author, body string, stamp func(call store.Call) time.Time) {
+	f.gh.pull.Comments = append(f.gh.pull.Comments, github.Comment{ID: id, Author: author, Body: body, URL: link})
 	index := len(f.gh.pull.Comments) - 1
 	f.roles.afterCall = func(call store.Call) {
 		f.roles.afterCall = nil
