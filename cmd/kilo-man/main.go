@@ -396,17 +396,17 @@ func runCoordinator(args []string, stdout, stderr io.Writer) int {
 
 // serveCoordinator checks the storage first and then rechecks every call whose stop is not
 // confirmed, with a pause between the rounds, until ctx ends. Every result goes to stderr as
-// one line.
+// one line. A failure of one call is such a line and does not end the service; only a storage
+// that cannot be read does. A service stopped in the middle of a round ends with 0: the calls it
+// did not report are checked again by the next start.
 func serveCoordinator(ctx context.Context, db string, interval time.Duration, executor *executorFlags, stderr io.Writer) int {
 	st, err := store.Open(db)
 	if err != nil {
-		fmt.Fprintf(stderr, "Хранилище недоступно: %v\n", err)
-		return 1
+		return storageFailed(ctx, stderr, err)
 	}
 	defer st.Close()
 	if _, err := st.UnconfirmedCalls(ctx); err != nil {
-		fmt.Fprintf(stderr, "Хранилище недоступно: %v\n", err)
-		return 1
+		return storageFailed(ctx, stderr, err)
 	}
 	containers, spec, err := executor.boundary()
 	if err != nil {
@@ -421,11 +421,13 @@ func serveCoordinator(ctx context.Context, db string, interval time.Duration, ex
 	for {
 		pending, err := st.UnconfirmedCalls(ctx)
 		if err != nil {
-			fmt.Fprintf(stderr, "Хранилище недоступно: %v\n", err)
-			return 1
+			return storageFailed(ctx, stderr, err)
 		}
 		for _, call := range pending {
 			after, err := calls.Recheck(ctx, call)
+			if ctx.Err() != nil {
+				return 0 // stopped in the middle of the round: nothing more is decided here
+			}
 			if err != nil {
 				fmt.Fprintf(stderr, "вызов %d: %v\n", after.ID, err)
 			} else {
@@ -438,6 +440,16 @@ func serveCoordinator(ctx context.Context, db string, interval time.Duration, ex
 		case <-time.After(interval):
 		}
 	}
+}
+
+// storageFailed reports why the storage could not be read. A service that was stopped while
+// reading did not see the storage fail and ends with 0 like any stopped service.
+func storageFailed(ctx context.Context, stderr io.Writer, err error) int {
+	if ctx.Err() != nil {
+		return 0
+	}
+	fmt.Fprintf(stderr, "Хранилище недоступно: %v\n", err)
+	return 1
 }
 
 // runConfirm makes one recheck of the task: the call of its active attempt whose stop is not

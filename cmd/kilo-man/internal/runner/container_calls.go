@@ -239,13 +239,14 @@ func (c *Calls) haltContainer(ctx context.Context, callID int64) (confirmed bool
 	return true, "контейнер вызова " + name + " не работает"
 }
 
-// awaitStopped inspects the container until it does not run, Docker has no more of it or the
-// bound passes. It returns the last inspection and its error.
+// awaitStopped inspects the container until it does not run, Docker has no more of it, the
+// coordinator is stopped or the bound passes. It returns the last inspection and its error.
 func (c *Calls) awaitStopped(ctx context.Context, name string) (ContainerState, error) {
 	deadline := time.Now().Add(c.pace.stop)
 	for {
 		state, err := c.containers.Inspect(ctx, name)
-		if errors.Is(err, ErrContainerMissing) || (err == nil && !state.Running) || !time.Now().Before(deadline) {
+		if errors.Is(err, ErrContainerMissing) || (err == nil && !state.Running) || ctx.Err() != nil ||
+			!time.Now().Before(deadline) {
 			return state, err
 		}
 		time.Sleep(c.pace.poll)
@@ -286,11 +287,19 @@ func (c *Calls) Recheck(ctx context.Context, call store.Call) (store.Call, error
 			call.Session, call.Output, call.Err = reported.Session, reported.Output, reported.Error
 		case errors.Is(err, ErrNoCall):
 			notes = append(notes, "исполнитель не знает вызова")
+		case ctx.Err() != nil:
+			// The coordinator was stopped while asking: nothing is decided and the container stays.
+			return call, ctx.Err()
 		default:
 			notes = append(notes, "исполнитель недоступен: "+err.Error())
 		}
 	}
 	confirmed, verdict := c.haltContainer(ctx, call.ID)
+	if !confirmed && ctx.Err() != nil {
+		// The stop of the coordinator cut the inspection: the next one repeats it, and no
+		// verdict of a cut request is written into the call.
+		return call, ctx.Err()
+	}
 	wasUnknown := call.State == store.CallUnknown
 	noted := text(notes...)
 	if !confirmed {

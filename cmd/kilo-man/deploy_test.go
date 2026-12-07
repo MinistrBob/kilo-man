@@ -377,11 +377,16 @@ func TestCoordinatorChecksTheStorageAndReportsEveryRecheck(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			service := startService(func(stderr *syncBuffer) int {
-				return serveCoordinator(ctx, db, 10*time.Millisecond, flags, stderr)
+				// Without a pause between the rounds the stop lands inside a round.
+				return serveCoordinator(ctx, db, time.Nanosecond, flags, stderr)
 			})
 			got := awaitText(t, service.stderr, "вызов 1: ")
 			if code := service.stop(t, cancel); code != 0 {
 				t.Errorf("coordinator() завершился с кодом %d; want 0 после отмены", code)
+			}
+			if said := service.stderr.String(); strings.Contains(said, "Хранилище недоступно") ||
+				strings.Contains(said, "context canceled") {
+				t.Errorf("stderr = %q; want только строки сверки без отказа хранилища", said)
 			}
 			lines := strings.Split(strings.TrimSpace(got), "\n")
 			if len(lines) == 0 || !strings.HasPrefix(lines[0], "вызов 1: ") || !strings.Contains(lines[0], tc.want) {
@@ -396,6 +401,35 @@ func TestCoordinatorChecksTheStorageAndReportsEveryRecheck(t *testing.T) {
 				slotReleased(t, db, reserved.Attempt.ID)
 			}
 		})
+	}
+}
+
+func TestCoordinatorEndsQuietlyWhenStoppedInsideARound(t *testing.T) {
+	// The stop of the service lands inside a round again and again: the service ends with 0
+	// every time and reports neither a failed storage nor a cut check. In CI the stop used to
+	// land in the query that opens a round, and the cancelled query was taken for a dead storage.
+	db, reserved := reservedTask(t)
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	unconfirmed(t, st, reserved.Attempt.ID, "остановка не подтверждена")
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	for round := 1; round <= 30; round++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		service := startService(func(stderr *syncBuffer) int {
+			return serveCoordinator(ctx, db, time.Nanosecond, &executorFlags{}, stderr)
+		})
+		awaitText(t, service.stderr, "вызов 1: ")
+		if code := service.stop(t, cancel); code != 0 {
+			t.Fatalf("круг %d: coordinator() завершился с кодом %d; want 0 после отмены", round, code)
+		}
+		if said := service.stderr.String(); strings.Contains(said, "Хранилище недоступно") ||
+			strings.Contains(said, "context canceled") {
+			t.Fatalf("круг %d: stderr = %q; want только строки сверки", round, said)
+		}
 	}
 }
 

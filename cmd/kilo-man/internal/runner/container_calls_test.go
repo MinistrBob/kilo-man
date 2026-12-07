@@ -29,12 +29,13 @@ type fakeExecutor struct {
 	mu       sync.Mutex
 	requests []CallRequest // every POST /v1/calls
 	stops    int
-	refusal  int       // status of POST /v1/calls when set
-	known    int64     // the call it answers for, 0 when it knows none
-	ended    bool      // the call has ended and final is its state
-	holds    bool      // a posted call ends only when Stop comes
-	final    CallState // the state after the end
-	onStart  func()    // runs when the call is posted
+	refusal  int         // status of POST /v1/calls when set
+	known    int64       // the call it answers for, 0 when it knows none
+	ended    bool        // the call has ended and final is its state
+	holds    bool        // a posted call ends only when Stop comes
+	final    CallState   // the state after the end
+	onStart  func()      // runs when the call is posted
+	onGet    func() bool // runs when the state is asked; false leaves the request without an answer
 	server   *httptest.Server
 }
 
@@ -93,6 +94,9 @@ func (f *fakeExecutor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		answer(w, http.StatusAccepted, CallState{ID: request.ID, State: store.CallActive})
 	case action == "" && r.Method == http.MethodGet && number == f.known && f.known != 0:
+		if f.onGet != nil && !f.onGet() {
+			return // the coordinator was stopped before the executor answered
+		}
 		if !f.ended {
 			answer(w, http.StatusOK, CallState{ID: number, State: store.CallActive})
 			return
@@ -126,6 +130,7 @@ type fakeContainers struct {
 	blind      bool   // the daemon does not answer an inspection
 	vanish     bool   // the container disappears when killed
 	foreign    string // the label kilo-man.call the inspection reports instead of the number
+	onKill     func() // runs when a kill is asked, before it is done
 }
 
 func newFakeContainers() *fakeContainers {
@@ -165,7 +170,10 @@ func callNumber(name string) int64 {
 	return number
 }
 
-func (f *fakeContainers) Create(_ context.Context, spec ContainerSpec) (string, error) {
+func (f *fakeContainers) Create(ctx context.Context, spec ContainerSpec) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err // the real client does not send a request of a stopped coordinator
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	name := ContainerName(spec.Call)
@@ -181,7 +189,10 @@ func (f *fakeContainers) Create(_ context.Context, spec ContainerSpec) (string, 
 	return "id-" + name, nil
 }
 
-func (f *fakeContainers) Start(_ context.Context, name string) error {
+func (f *fakeContainers) Start(ctx context.Context, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("start " + name)
@@ -196,7 +207,10 @@ func (f *fakeContainers) Start(_ context.Context, name string) error {
 	return nil
 }
 
-func (f *fakeContainers) Inspect(_ context.Context, name string) (ContainerState, error) {
+func (f *fakeContainers) Inspect(ctx context.Context, name string) (ContainerState, error) {
+	if err := ctx.Err(); err != nil {
+		return ContainerState{}, err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("inspect " + name)
@@ -221,10 +235,19 @@ func (f *fakeContainers) Inspect(_ context.Context, name string) (ContainerState
 	return state, nil
 }
 
-func (f *fakeContainers) Kill(_ context.Context, name string) error {
+func (f *fakeContainers) Kill(ctx context.Context, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("kill " + name)
+	if f.onKill != nil {
+		f.onKill()
+		if err := ctx.Err(); err != nil {
+			return err // the coordinator was stopped while the request was on its way
+		}
+	}
 	if f.down {
 		return errDaemon
 	}
@@ -241,7 +264,10 @@ func (f *fakeContainers) Kill(_ context.Context, name string) error {
 	return nil
 }
 
-func (f *fakeContainers) Remove(_ context.Context, name string) error {
+func (f *fakeContainers) Remove(ctx context.Context, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("remove " + name)
@@ -813,4 +839,58 @@ func TestContainerCallRepeatsWithoutSessionWhenSavedSessionIsUnavailable(t *test
 	}
 	f.slotFree()
 	f.ranByNobody()
+}
+
+func TestRecheckDecidesNothingWhenTheCoordinatorIsStopped(t *testing.T) {
+	// The coordinator is stopped in the middle of the recheck: nothing is decided, the
+	// container stays as it was and no verdict of a cut request is written into the call.
+	for _, tc := range []struct {
+		name, state string
+	}{
+		{name: "active call", state: store.CallActive},
+		{name: "unknown call", state: store.CallUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newContainerFixture(t)
+			ctx := context.Background()
+			f.containers.set("kilo-man-call-1", true)
+			call, err := f.calls.startCall(ctx, f.reserved.Attempt.ID, RoleDeveloper, "mark-1")
+			if err != nil {
+				t.Fatalf("startCall() error = %v", err)
+			}
+			const reason = "остановка не подтверждена: контейнер вызова kilo-man-call-1 работает"
+			if tc.state == store.CallUnknown {
+				call.State, call.Err = store.CallUnknown, reason+waiting
+				if err := f.store.FinishCall(ctx, call); err != nil {
+					t.Fatalf("FinishCall() error = %v", err)
+				}
+			}
+			stopped, cancel := context.WithCancel(ctx)
+			defer cancel()
+			if tc.state == store.CallActive {
+				// The role works; the coordinator is stopped before the executor answers.
+				f.executor.know(1, CallState{}, false)
+				f.executor.onGet = func() bool {
+					cancel()
+					return false
+				}
+			} else {
+				// The coordinator is stopped while the kill is on its way to Docker.
+				f.containers.onKill = cancel
+			}
+
+			after, err := f.calls.Recheck(stopped, call)
+			if !errors.Is(err, context.Canceled) || after.State != tc.state || after.Err != call.Err {
+				t.Errorf("Recheck() прерванной сверкой = %+v, %v; want %+v без решения и %v",
+					after, err, call, context.Canceled)
+			}
+			if stored, err := f.store.Call(ctx, call.ID); err != nil || stored.State != tc.state || stored.Err != call.Err {
+				t.Errorf("Call() = %+v, %v; want %+v: прерванная сверка ничего не записывает", stored, err, call)
+			}
+			if !f.containers.running("kilo-man-call-1") {
+				t.Errorf("контейнер остановлен прерванной сверкой")
+			}
+			f.slotHeld()
+		})
+	}
 }
