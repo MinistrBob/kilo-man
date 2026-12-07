@@ -31,22 +31,33 @@ const (
 
 const issueBody = "## Критерии приёмки\n\n- [ ] КМ сохраняет замечание и выдаёт доработку в прежней ветке и PR."
 
+// baseHead is the commit the working branch stood on when the pull request was observed.
+const baseHead = "cccc000000000000000000000000000000000000"
+
 // fakeGitHub answers the dispatcher from memory. trace collects the order of the requests of
 // one check next to the checks of the executor.
 type fakeGitHub struct {
-	pull      github.PullRequest
-	ci        map[string]github.CI // by commit; a commit without an entry passed every check
-	keys      []github.CIKey
-	ciErr     error
-	pullErr   error
-	headErr   error
-	labeled   []int
-	labels    []string
-	labelErr  error
-	unlabeled []int
-	removed   []string
-	removeErr error
-	trace     *[]string
+	pull     github.PullRequest
+	ci       map[string]github.CI // by commit; a commit without an entry passed every check
+	keys     []github.CIKey
+	ciErr    error
+	pullErr  error
+	headErr  error
+	labeled  []int
+	labels   []string
+	labelErr error
+	files    []string
+	filesErr error
+	issue    github.Issue
+	issueErr error
+	// branch is the commit of the working branch as GitHub reports it now.
+	branch     string
+	branchErr  error
+	branchRead []string
+	unlabeled  []int
+	removed    []string
+	removeErr  error
+	trace      *[]string
 }
 
 func (f *fakeGitHub) PullRequest(ctx context.Context, repo string, number int) (github.PullRequest, error) {
@@ -67,6 +78,28 @@ func (f *fakeGitHub) PullRequestByHead(ctx context.Context, repo, head, base str
 		return github.PullRequest{}, fmt.Errorf("%w", github.ErrNotFound)
 	}
 	return f.pull, nil
+}
+
+func (f *fakeGitHub) PullRequestFiles(ctx context.Context, repo string, number int) ([]string, error) {
+	if f.filesErr != nil {
+		return nil, f.filesErr
+	}
+	return f.files, nil
+}
+
+func (f *fakeGitHub) BranchHead(ctx context.Context, repo, branch string) (string, error) {
+	f.branchRead = append(f.branchRead, repo+" "+branch)
+	if f.branchErr != nil {
+		return "", f.branchErr
+	}
+	return f.branch, nil
+}
+
+func (f *fakeGitHub) Issue(ctx context.Context, repo string, number int) (github.Issue, error) {
+	if f.issueErr != nil {
+		return github.Issue{}, f.issueErr
+	}
+	return f.issue, nil
 }
 
 func (f *fakeGitHub) RequiredChecks(ctx context.Context, key github.CIKey, required []string) (github.CI, error) {
@@ -203,6 +236,7 @@ func (f *fakeRoles) Recheck(ctx context.Context, call store.Call) (store.Call, e
 type fixture struct {
 	t       *testing.T
 	st      *store.Store
+	dbPath  string
 	gh      *fakeGitHub
 	roles   *fakeRoles
 	d       *Dispatcher
@@ -214,7 +248,8 @@ type fixture struct {
 
 func newFixture(t *testing.T, reworks int) *fixture {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "kilo-man.db"))
+	dbPath := filepath.Join(t.TempDir(), "kilo-man.db")
+	st, err := store.Open(dbPath)
 	if err != nil {
 		t.Fatalf("store.Open() error = %v", err)
 	}
@@ -229,12 +264,16 @@ func newFixture(t *testing.T, reworks int) *fixture {
 	if err := st.ReleaseSlot(ctx, reserved.Attempt.ID); err != nil {
 		t.Fatalf("ReleaseSlot() error = %v", err)
 	}
-	f := &fixture{t: t, st: st, gh: &fakeGitHub{ci: map[string]github.CI{}},
+	// GitHub shows the issue as it was when the task was connected and a change inside the code.
+	f := &fixture{t: t, st: st, dbPath: dbPath, gh: &fakeGitHub{ci: map[string]github.CI{},
+		files: []string{"cmd/kilo-man/internal/store/history.go"}, branch: baseHead,
+		issue: github.Issue{RepoID: "R_kgDOB", IssueID: "I_kwD", Number: 11, Title: reserved.Task.Title,
+			Body: issueBody, URL: "https://github.com/example/tp/issues/11"}},
 		roles: &fakeRoles{st: st, dir: t.TempDir()}, task: reserved.Task, attempt: reserved.Attempt}
 	f.gh.trace, f.roles.trace = &f.trace, &f.trace
 	f.config = Config{Repo: repo, Base: base, Worktree: filepath.Join(t.TempDir(), "issue-11"), Branch: branch,
-		Spec: spec, Checks: []string{"check"}, Reviewer: reviewer, Model: "provider/model", Timeout: time.Minute,
-		Reworks: reworks, Slots: 1}
+		Spec: spec, Checks: []string{"check"}, Allowed: []string{"cmd/kilo-man/"}, Reviewer: reviewer,
+		Model: "provider/model", Timeout: time.Minute, Reworks: reworks, Slots: 1}
 	if f.d, err = New(st, f.gh, f.roles, f.config); err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
@@ -269,7 +308,8 @@ func (f *fixture) expectStage(stage, sha, reasonPart string) {
 }
 
 func (f *fixture) openPull(head string) {
-	f.gh.pull = github.PullRequest{Number: 7, State: "open", HeadBranch: branch, BaseBranch: base, HeadSHA: head, URL: prURL}
+	f.gh.pull = github.PullRequest{Number: 7, State: "open", HeadBranch: branch, BaseBranch: base, HeadSHA: head,
+		BaseSHA: baseHead, URL: prURL}
 }
 
 func (f *fixture) setCI(sha string, checks ...github.Check) {

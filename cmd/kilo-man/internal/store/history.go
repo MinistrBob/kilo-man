@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS pull_requests (
 	head_branch TEXT NOT NULL,
 	base_branch TEXT NOT NULL,
 	head_sha    TEXT NOT NULL,
+	base_sha    TEXT NOT NULL DEFAULT '',
 	url         TEXT NOT NULL,
 	updated_at  TEXT NOT NULL
 );
@@ -123,7 +124,8 @@ type Event struct {
 	CreatedAt time.Time
 }
 
-// PullRequest is the one pull request of an attempt with the HEAD GitHub reported last.
+// PullRequest is the one pull request of an attempt with the HEAD GitHub reported last. BaseSHA
+// is the commit the working branch stood on when the pull request was last saved.
 type PullRequest struct {
 	AttemptID  int64
 	Number     int
@@ -131,6 +133,7 @@ type PullRequest struct {
 	HeadBranch string
 	BaseBranch string
 	HeadSHA    string
+	BaseSHA    string
 	URL        string
 	UpdatedAt  time.Time
 }
@@ -357,6 +360,32 @@ func (s *Store) IssuedCalls(ctx context.Context, attemptID int64, stage, role st
 	return count, nil
 }
 
+// Calls returns the calls of the role the attempt has, oldest first, or ErrNotFound when it
+// has none.
+func (s *Store) Calls(ctx context.Context, attemptID int64, role string) ([]Call, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at
+		FROM calls WHERE attempt_id = ? AND role = ? ORDER BY id`, attemptID, role)
+	if err != nil {
+		return nil, fmt.Errorf("чтение вызовов роли %s попытки %d: %w", role, attemptID, err)
+	}
+	defer rows.Close()
+	var calls []Call
+	for rows.Next() {
+		call, err := scanCall(rows)
+		if err != nil {
+			return nil, fmt.Errorf("чтение вызовов роли %s попытки %d: %w", role, attemptID, err)
+		}
+		calls = append(calls, call)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("чтение вызовов роли %s попытки %d: %w", role, attemptID, err)
+	}
+	if len(calls) == 0 {
+		return nil, fmt.Errorf("попытка %d, роль %s: %w", attemptID, role, ErrNotFound)
+	}
+	return calls, nil
+}
+
 // SavePullRequest stores the pull request of the attempt or updates it with the HEAD GitHub
 // reported last. Observing the same pull request again updates its record.
 func (s *Store) SavePullRequest(ctx context.Context, pull PullRequest) error {
@@ -366,10 +395,11 @@ func (s *Store) SavePullRequest(ctx context.Context, pull PullRequest) error {
 			ErrInvalid, pull)
 	}
 	at := now()
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO pull_requests (attempt_id, number, repo, head_branch, base_branch, head_sha, url, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (attempt_id) DO UPDATE SET head_sha = excluded.head_sha, updated_at = excluded.updated_at`,
-		pull.AttemptID, pull.Number, pull.Repo, pull.HeadBranch, pull.BaseBranch, pull.HeadSHA, pull.URL,
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO pull_requests (attempt_id, number, repo, head_branch, base_branch, head_sha, base_sha, url, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (attempt_id) DO UPDATE SET head_sha = excluded.head_sha, base_sha = excluded.base_sha,
+		updated_at = excluded.updated_at`,
+		pull.AttemptID, pull.Number, pull.Repo, pull.HeadBranch, pull.BaseBranch, pull.HeadSHA, pull.BaseSHA, pull.URL,
 		formatTime(at)); err != nil {
 		return fmt.Errorf("сохранение PR %s#%d: %w", pull.Repo, pull.Number, err)
 	}
@@ -380,9 +410,10 @@ func (s *Store) SavePullRequest(ctx context.Context, pull PullRequest) error {
 func (s *Store) PullRequest(ctx context.Context, attemptID int64) (PullRequest, error) {
 	var pull PullRequest
 	var updated string
-	err := s.db.QueryRowContext(ctx, `SELECT attempt_id, number, repo, head_branch, base_branch, head_sha, url, updated_at
+	err := s.db.QueryRowContext(ctx, `SELECT attempt_id, number, repo, head_branch, base_branch, head_sha, base_sha, url, updated_at
 		FROM pull_requests WHERE attempt_id = ?`, attemptID).
-		Scan(&pull.AttemptID, &pull.Number, &pull.Repo, &pull.HeadBranch, &pull.BaseBranch, &pull.HeadSHA, &pull.URL, &updated)
+		Scan(&pull.AttemptID, &pull.Number, &pull.Repo, &pull.HeadBranch, &pull.BaseBranch, &pull.HeadSHA, &pull.BaseSHA,
+			&pull.URL, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PullRequest{}, fmt.Errorf("попытка %d: %w", attemptID, ErrNotFound)
 	}
@@ -559,14 +590,23 @@ func (s *Store) Remarks(ctx context.Context, attemptID int64) ([]Remark, error) 
 }
 
 // migrate brings a database created by a former schema to the current one: the attempts get
-// their stage, an attempt that has none starts in the developing stage, and the journal gets
-// the kind of its entries.
+// their stage and the body of their issue, an attempt that has none starts in the developing
+// stage, the pull requests get the commit of the base branch, and the journal gets the kind of
+// its entries.
 func migrate(db *sql.DB) error {
 	for _, column := range []struct{ table, name string }{
-		{"attempts", "stage"}, {"attempts", "reason"}, {"attempts", "sha"}, {"events", "kind"},
+		{"attempts", "stage"}, {"attempts", "reason"}, {"attempts", "sha"}, {"attempts", "issue_body"},
+		{"pull_requests", "base_sha"}, {"events", "kind"},
 	} {
-		if _, err := addColumn(db, column.table, column.name, "TEXT NOT NULL DEFAULT ''"); err != nil {
+		present, err := hasColumn(db, column.table, column.name)
+		if err != nil {
 			return err
+		}
+		if present {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE ` + column.table + ` ADD COLUMN ` + column.name + ` TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("добавление столбца %s.%s: %w", column.table, column.name, err)
 		}
 	}
 	if _, err := db.Exec(`UPDATE attempts SET stage = ? WHERE stage = ''`, StageDeveloping); err != nil {
@@ -580,33 +620,28 @@ func migrate(db *sql.DB) error {
 	return nil
 }
 
-// addColumn adds the column to the table when the table lacks it and reports whether it did.
-func addColumn(db *sql.DB, table, column, definition string) (bool, error) {
+// hasColumn reports whether the table has the column.
+func hasColumn(db *sql.DB, table, column string) (bool, error) {
 	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
 	if err != nil {
 		return false, fmt.Errorf("состояние схемы: %w", err)
 	}
-	columns := map[string]bool{}
+	defer rows.Close()
 	for rows.Next() {
 		var cid, notNull, primaryKey int
 		var name string
 		var kind, value sql.NullString
 		if err := rows.Scan(&cid, &name, &kind, &notNull, &value, &primaryKey); err != nil {
-			rows.Close()
 			return false, fmt.Errorf("состояние схемы: %w", err)
 		}
-		columns[name] = true
+		if name == column {
+			return true, nil
+		}
 	}
-	if err := rows.Close(); err != nil {
+	if err := rows.Err(); err != nil {
 		return false, fmt.Errorf("состояние схемы: %w", err)
 	}
-	if columns[column] {
-		return false, nil
-	}
-	if _, err := db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + definition); err != nil {
-		return false, fmt.Errorf("добавление столбца %s.%s: %w", table, column, err)
-	}
-	return true, nil
+	return false, nil
 }
 
 // scanner is what a row and a row set have in common for Scan.
