@@ -88,6 +88,7 @@ CREATE TABLE IF NOT EXISTS calls (
 	id          INTEGER PRIMARY KEY,
 	attempt_id  INTEGER NOT NULL REFERENCES attempts(id),
 	role        TEXT NOT NULL,
+	mark        TEXT NOT NULL,
 	state       TEXT NOT NULL,
 	session_id  TEXT NOT NULL,
 	output      TEXT NOT NULL,
@@ -147,11 +148,13 @@ type Session struct {
 	UpdatedAt time.Time
 }
 
-// Call is one run of a role for an attempt. FinishedAt is zero until the call ends.
+// Call is one run of a role for an attempt. FinishedAt is zero until the call ends. Mark reaches
+// every process of the call in its environment and lets a later check find the ones still running.
 type Call struct {
 	ID         int64
 	AttemptID  int64
 	Role       string
+	Mark       string
 	State      string
 	Session    string
 	Output     string
@@ -434,11 +437,13 @@ func (s *Store) Session(ctx context.Context, taskID int64, role string) (Session
 	return session, err
 }
 
-// StartCall records the active call of the role for the attempt before its process starts.
-// While the attempt has a call that is not confirmed stopped, no second call starts: ErrCallActive.
-func (s *Store) StartCall(ctx context.Context, attemptID int64, role string) (Call, error) {
-	if role == "" {
-		return Call{}, fmt.Errorf("%w: роль должна быть заполнена", ErrInvalid)
+// StartCall records the active call of the role with its mark for the attempt before its process
+// starts. While the attempt has a call that is not confirmed stopped, no second call starts:
+// ErrCallActive.
+func (s *Store) StartCall(ctx context.Context, attemptID int64, role, mark string) (Call, error) {
+	if role == "" || mark == "" {
+		return Call{}, fmt.Errorf("%w: роль и метка вызова должны быть заполнены, получены %q и %q",
+			ErrInvalid, role, mark)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -459,8 +464,8 @@ func (s *Store) StartCall(ctx context.Context, attemptID int64, role string) (Ca
 		return Call{}, fmt.Errorf("попытка %d: %w: без подтверждения %d", attemptID, ErrCallActive, pending)
 	}
 	now := now()
-	started, err := tx.ExecContext(ctx, `INSERT INTO calls (attempt_id, role, state, session_id, output, error, started_at, finished_at)
-		VALUES (?, ?, ?, '', '', '', ?, '')`, attemptID, role, CallActive, formatTime(now))
+	started, err := tx.ExecContext(ctx, `INSERT INTO calls (attempt_id, role, mark, state, session_id, output, error, started_at, finished_at)
+		VALUES (?, ?, ?, ?, '', '', '', ?, '')`, attemptID, role, mark, CallActive, formatTime(now))
 	if err != nil {
 		return Call{}, fmt.Errorf("начало вызова: %w", err)
 	}
@@ -471,7 +476,7 @@ func (s *Store) StartCall(ctx context.Context, attemptID int64, role string) (Ca
 	if err := tx.Commit(); err != nil {
 		return Call{}, fmt.Errorf("начало вызова: %w", err)
 	}
-	return Call{ID: id, AttemptID: attemptID, Role: role, State: CallActive, StartedAt: now}, nil
+	return Call{ID: id, AttemptID: attemptID, Role: role, Mark: mark, State: CallActive, StartedAt: now}, nil
 }
 
 // FinishCall stores what the executor observed at the end of the call: the state of its process,
@@ -497,7 +502,7 @@ func (s *Store) FinishCall(ctx context.Context, call Call) error {
 
 // Call returns the stored call, or ErrNotFound when it does not exist.
 func (s *Store) Call(ctx context.Context, id int64) (Call, error) {
-	call, err := scanCall(s.db.QueryRowContext(ctx, `SELECT id, attempt_id, role, state, session_id, output, error, started_at, finished_at
+	call, err := scanCall(s.db.QueryRowContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at
 		FROM calls WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Call{}, fmt.Errorf("вызов %d: %w", id, ErrNotFound)
@@ -508,7 +513,7 @@ func (s *Store) Call(ctx context.Context, id int64) (Call, error) {
 // UnconfirmedCall returns the call of the attempt whose process is not confirmed stopped, or
 // ErrNotFound when the attempt has none.
 func (s *Store) UnconfirmedCall(ctx context.Context, attemptID int64) (Call, error) {
-	call, err := scanCall(s.db.QueryRowContext(ctx, `SELECT id, attempt_id, role, state, session_id, output, error, started_at, finished_at
+	call, err := scanCall(s.db.QueryRowContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at
 		FROM calls WHERE attempt_id = ? AND state <> ? ORDER BY id DESC LIMIT 1`, attemptID, CallStopped))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Call{}, fmt.Errorf("попытка %d: %w", attemptID, ErrNotFound)
@@ -633,7 +638,8 @@ func scanSlot(row *sql.Row) (Slot, error) {
 func scanCall(row *sql.Row) (Call, error) {
 	var call Call
 	var started, finished string
-	err := row.Scan(&call.ID, &call.AttemptID, &call.Role, &call.State, &call.Session, &call.Output, &call.Err, &started, &finished)
+	err := row.Scan(&call.ID, &call.AttemptID, &call.Role, &call.Mark, &call.State, &call.Session, &call.Output,
+		&call.Err, &started, &finished)
 	if err != nil {
 		return Call{}, err
 	}

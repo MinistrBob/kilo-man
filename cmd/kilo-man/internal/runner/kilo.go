@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"syscall"
@@ -106,16 +107,18 @@ func runArgs(cmd Command, session string) []string {
 }
 
 // Run starts the CLI with args in dir, writes its full output to output and waits for the end of
-// the process. The process leads its own process group: when ctx ends first or the process leaves
-// descendants behind, the whole group is killed. The call is confirmed stopped only when the
-// process has been waited for and the group kill has not failed.
-func (k *Kilo) Run(ctx context.Context, dir string, args []string, output io.Writer) (Outcome, error) {
+// the process. The mark of the call travels to every process the call starts in its environment.
+// The process leads its own process group: when ctx ends first or the process leaves descendants
+// behind, the whole group is killed. The stop is confirmed only when the process has been waited
+// for, the group kill has not failed and no process of the call remains in the system.
+func (k *Kilo) Run(ctx context.Context, mark, dir string, args []string, output io.Writer) (Outcome, error) {
 	if err := ctx.Err(); err != nil {
 		return Outcome{}, fmt.Errorf("kilo run не начат: %w", err)
 	}
 	track := &events{}
 	cmd := exec.Command(k.path, args...)
 	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), CallMark+"="+mark)
 	// One writer for both streams keeps the full output in order and lets one goroutine copy it.
 	sink := io.MultiWriter(output, track)
 	cmd.Stdout, cmd.Stderr = sink, sink
@@ -149,6 +152,22 @@ func (k *Kilo) Run(ctx context.Context, dir string, args []string, output io.Wri
 	track.flush()
 	outcome.Session = track.session
 	outcome.Err = failure(track.errs, waited, outcome)
+	if outcome.Stopped {
+		// A process that left the group survives its kill: the call stays unconfirmed while it lives.
+		found, err := remaining(mark, dir)
+		switch {
+		case err != nil:
+			outcome.Stopped = false
+			outcome.Err = "остановка процесса и его потомков не подтверждена: " + err.Error()
+		case len(found) > 0:
+			outcome.Stopped = false
+			outcome.Err = "остановка процесса и его потомков не подтверждена: остались процессы вызова " +
+				list(found) + ". Задача ждёт решения человека"
+			if outcome.TimedOut {
+				outcome.Err = "превышен таймаут вызова, " + outcome.Err
+			}
+		}
+	}
 	return outcome, nil
 }
 

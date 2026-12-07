@@ -3,9 +3,11 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -16,27 +18,34 @@ import (
 const branch = "feature/9-single-slot"
 
 type fixture struct {
-	t        *testing.T
-	store    *store.Store
-	calls    *Calls
-	dir      string // scenario directory of the Kilo CLI stand-in
-	worktree string
-	reserved store.Reservation
-	command  Command
+	t         *testing.T
+	path      string
+	store     *store.Store
+	calls     *Calls
+	kilo      *Kilo
+	workspace Workspace
+	logs      string
+	dir       string // scenario directory of the Kilo CLI stand-in
+	worktree  string
+	reserved  store.Reservation
+	command   Command
 }
 
 // newFixture prepares a store with the reserved task, the worktree of the task and the CLI stand-in.
 func newFixture(t *testing.T, slotLimit int) *fixture {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "kilo-man.db"))
+	path := filepath.Join(t.TempDir(), "kilo-man.db")
+	st, err := store.Open(path)
 	if err != nil {
 		t.Fatalf("store.Open() error = %v", err)
 	}
 	t.Cleanup(func() { st.Close() })
 	_, repo := project(t)
 	dir := fakeKilo(t)
-	calls, err := NewCalls(st, NewKilo(filepath.Join(dir, "kilo")), Workspace{Repo: repo, Base: "origin/develop"},
-		slotLimit, filepath.Join(t.TempDir(), "logs"))
+	kilo := NewKilo(filepath.Join(dir, "kilo"))
+	workspace := Workspace{Repo: repo, Base: "origin/develop"}
+	logs := filepath.Join(t.TempDir(), "logs")
+	calls, err := NewCalls(st, kilo, workspace, slotLimit, logs)
 	if err != nil {
 		t.Fatalf("NewCalls() error = %v", err)
 	}
@@ -49,9 +58,25 @@ func newFixture(t *testing.T, slotLimit int) *fixture {
 	if _, err := calls.Assign(context.Background(), reserved.Task.ID, worktree, branch); err != nil {
 		t.Fatalf("Assign() error = %v", err)
 	}
-	return &fixture{t: t, store: st, calls: calls, dir: dir, worktree: worktree, reserved: reserved,
+	return &fixture{t: t, path: path, store: st, calls: calls, kilo: kilo, workspace: workspace, logs: logs,
+		dir: dir, worktree: worktree, reserved: reserved,
 		command: Command{Role: RoleDeveloper, Model: "provider/model", Reasoning: "high", Timeout: time.Minute,
 			Worktree: worktree, Branch: branch, Message: "Выполни issue #9"}}
+}
+
+// reopen returns the calls of a restarted coordinator: a new connection to the same database.
+func (f *fixture) reopen() *Calls {
+	f.t.Helper()
+	st, err := store.Open(f.path)
+	if err != nil {
+		f.t.Fatalf("store.Open() после перезапуска error = %v", err)
+	}
+	f.t.Cleanup(func() { st.Close() })
+	calls, err := NewCalls(st, f.kilo, f.workspace, 1, f.logs)
+	if err != nil {
+		f.t.Fatalf("NewCalls() после перезапуска error = %v", err)
+	}
+	return calls
 }
 
 // runs returns the `kilo run` invocations of the stand-in.
@@ -231,7 +256,9 @@ func TestCallReturnsCauseAndGivesBackSlotWhenStartIsRefused(t *testing.T) {
 	ctx := context.Background()
 	task, attempt := f.reserved.Task.ID, f.reserved.Attempt.ID
 	cause := errors.New("база недоступна")
-	f.calls.startCall = func(context.Context, int64, string) (store.Call, error) { return store.Call{}, cause }
+	f.calls.startCall = func(context.Context, int64, string, string) (store.Call, error) {
+		return store.Call{}, cause
+	}
 
 	// Слот, удержанный диспетчером, остаётся удержанным.
 	if _, err := f.calls.Call(ctx, task, f.command); !errors.Is(err, cause) {
@@ -259,38 +286,10 @@ func TestCallReturnsCauseAndGivesBackSlotWhenStartIsRefused(t *testing.T) {
 	}
 }
 
-func TestCallKeepsSlotWhilePreviousProcessIsUnknown(t *testing.T) {
+func TestCallReleasesSlotAfterConfirmedTimeout(t *testing.T) {
 	f := newFixture(t, 1)
 	ctx := context.Background()
 	task, attempt := f.reserved.Task.ID, f.reserved.Attempt.ID
-	previous, err := f.store.StartCall(ctx, attempt, RoleDeveloper)
-	if err != nil {
-		t.Fatalf("StartCall() error = %v", err)
-	}
-	previous.State = store.CallUnknown
-	if err := f.store.FinishCall(ctx, previous); err != nil {
-		t.Fatalf("FinishCall() error = %v", err)
-	}
-
-	if _, err := f.calls.Call(ctx, task, f.command); !errors.Is(err, store.ErrCallActive) {
-		t.Errorf("Call() при неизвестном состоянии прежнего процесса error = %v; want %v", err, store.ErrCallActive)
-	}
-	if slot, err := f.store.Slot(ctx, attempt); err != nil || slot.Number != f.reserved.Slot.Number {
-		t.Errorf("слот = %+v, %v; want удержанный слот %d", slot, err, f.reserved.Slot.Number)
-	}
-	if got := f.runs(); len(got) != 0 {
-		t.Errorf("при неизвестном состоянии запущены вызовы CLI: %q", got)
-	}
-
-	// Сверка подтвердила остановку прежнего процесса: слот освобождается.
-	confirmed, err := f.store.UnconfirmedCall(ctx, attempt)
-	if err != nil {
-		t.Fatalf("UnconfirmedCall() error = %v", err)
-	}
-	confirmed.State = store.CallStopped
-	if err := f.store.FinishCall(ctx, confirmed); err != nil {
-		t.Fatalf("FinishCall() error = %v", err)
-	}
 	scenario(t, f.dir, "mode", "sleep")
 	slow := f.command
 	slow.Timeout = 2 * time.Second
@@ -301,6 +300,71 @@ func TestCallKeepsSlotWhilePreviousProcessIsUnknown(t *testing.T) {
 	assertStopped(t, f.dir)
 	if _, err := f.store.Slot(ctx, attempt); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("слот не освобождён после подтверждённой остановки: %v", err)
+	}
+}
+
+func TestCallKeepsSlotAndWorktreeWhileDescendantLeftTheGroupLives(t *testing.T) {
+	f := newFixture(t, 1)
+	ctx := context.Background()
+	task, attempt := f.reserved.Task.ID, f.reserved.Attempt.ID
+	scenario(t, f.dir, "mode", "setsid")
+	slow := f.command
+	slow.Timeout = 2 * time.Second
+
+	timed, err := f.calls.Call(ctx, task, slow)
+	if err != nil {
+		t.Fatalf("Call() по таймауту error = %v", err)
+	}
+	if timed.State != store.CallUnknown || !strings.Contains(timed.Err, "превышен таймаут") ||
+		!strings.Contains(timed.Err, "не подтверждена") || !strings.Contains(timed.Err, "ждёт решения человека") {
+		t.Errorf("Call() по таймауту = %+v; want неизвестное состояние, задача ждёт решения человека", timed)
+	}
+	pid := escaped(t, f.dir)
+	if !strings.Contains(timed.Err, fmt.Sprintf("pid %d", pid)) {
+		t.Errorf("причина %q не называет оставшийся процесс %d", timed.Err, pid)
+	}
+	if slot, err := f.store.Slot(ctx, attempt); err != nil || slot.Number != f.reserved.Slot.Number {
+		t.Errorf("слот = %+v, %v; want удержанный %d", slot, err, f.reserved.Slot.Number)
+	}
+	assertRunning(t, f.dir)
+
+	// Пока потомок жив, следующий вызов не получает ни слот, ни worktree.
+	scenario(t, f.dir, "mode", "")
+	runs := len(f.runs())
+	for round := 0; round < 2; round++ {
+		next, err := f.calls.Call(ctx, task, f.command)
+		if !errors.Is(err, store.ErrCallActive) || !strings.Contains(err.Error(), fmt.Sprintf("pid %d", pid)) {
+			t.Errorf("Call() при живом потомке = %+v, %v; want %v с pid потомка", next, err, store.ErrCallActive)
+		}
+	}
+	if got := len(f.runs()); got != runs {
+		t.Errorf("при живом потомке запущено %d новых вызовов CLI; want 0", got-runs)
+	}
+	if stored, err := f.store.Call(ctx, timed.ID); err != nil || stored.State != store.CallUnknown {
+		t.Errorf("Call() прежнего вызова = %+v, %v; want неизвестное состояние", stored, err)
+	}
+	if _, err := f.store.Slot(ctx, attempt); err != nil {
+		t.Errorf("слот не удержан при живом потомке: %v", err)
+	}
+
+	// Человек остановил потомка. КМ перезапущен: повторная сверка по сохранённой метке подтверждает
+	// остановку прежнего вызова, слот достаётся новому вызову.
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	gone(t, pid)
+	done, err := f.reopen().Call(ctx, task, f.command)
+	if err != nil || done.State != store.CallStopped || done.Err != "" {
+		t.Errorf("Call() после остановки потомка = %+v, %v; want новый остановленный вызов", done, err)
+	}
+	if stored, err := f.store.Call(ctx, timed.ID); err != nil || stored.State != store.CallStopped {
+		t.Errorf("Call() прежнего вызова = %+v, %v; want остановленное состояние после сверки", stored, err)
+	}
+	if _, err := f.store.UnconfirmedCall(ctx, attempt); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("после сверки остался незавершённый вызов: %v", err)
+	}
+	if _, err := f.store.Slot(ctx, attempt); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("слот не освобождён после нового вызова: %v", err)
 	}
 }
 

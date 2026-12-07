@@ -457,13 +457,13 @@ func TestSlotIsReleasedOnlyAfterConfirmedStop(t *testing.T) {
 	}
 	attempt := reserved.Attempt.ID
 
-	call, err := store.StartCall(ctx, attempt, "developer")
+	call, err := store.StartCall(ctx, attempt, "developer", "mark-1")
 	if err != nil {
 		t.Fatalf("StartCall() error = %v", err)
 	}
-	if call.ID == 0 || call.AttemptID != attempt || call.Role != "developer" || call.State != CallActive ||
-		call.StartedAt.IsZero() || !call.FinishedAt.IsZero() {
-		t.Errorf("StartCall() = %+v; want активный вызов developer для попытки %d", call, attempt)
+	if call.ID == 0 || call.AttemptID != attempt || call.Role != "developer" || call.Mark != "mark-1" ||
+		call.State != CallActive || call.StartedAt.IsZero() || !call.FinishedAt.IsZero() {
+		t.Errorf("StartCall() = %+v; want активный вызов developer с меткой для попытки %d", call, attempt)
 	}
 	if err := store.ReleaseSlot(ctx, attempt); !errors.Is(err, ErrCallActive) {
 		t.Errorf("ReleaseSlot() при активном вызове error = %v; want %v", err, ErrCallActive)
@@ -516,17 +516,20 @@ func TestOneUnconfirmedCallPerAttemptUntilReopen(t *testing.T) {
 	}
 	attempt, task := reserved.Attempt.ID, reserved.Task.ID
 
-	if _, err := store.StartCall(ctx, attempt, ""); !errors.Is(err, ErrInvalid) {
+	if _, err := store.StartCall(ctx, attempt, "", "mark-1"); !errors.Is(err, ErrInvalid) {
 		t.Errorf("StartCall() с пустой ролью error = %v; want %v", err, ErrInvalid)
 	}
-	if _, err := store.StartCall(ctx, attempt+1, "developer"); !errors.Is(err, ErrNotFound) {
+	if _, err := store.StartCall(ctx, attempt, "developer", ""); !errors.Is(err, ErrInvalid) {
+		t.Errorf("StartCall() с пустой меткой error = %v; want %v", err, ErrInvalid)
+	}
+	if _, err := store.StartCall(ctx, attempt+1, "developer", "mark-1"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("StartCall() неизвестной попытки error = %v; want %v", err, ErrNotFound)
 	}
-	developer, err := store.StartCall(ctx, attempt, "developer")
+	developer, err := store.StartCall(ctx, attempt, "developer", "mark-1")
 	if err != nil {
 		t.Fatalf("StartCall() error = %v", err)
 	}
-	if _, err := store.StartCall(ctx, attempt, "reviewer"); !errors.Is(err, ErrCallActive) {
+	if _, err := store.StartCall(ctx, attempt, "reviewer", "mark-2"); !errors.Is(err, ErrCallActive) {
 		t.Errorf("StartCall() при активном вызове error = %v; want %v", err, ErrCallActive)
 	}
 	if calls := callCount(t, store); calls != 1 {
@@ -561,7 +564,7 @@ func TestOneUnconfirmedCallPerAttemptUntilReopen(t *testing.T) {
 		t.Fatalf("повторный Open() error = %v", err)
 	}
 	defer store.Close()
-	if _, err := store.StartCall(ctx, attempt, "developer"); !errors.Is(err, ErrCallActive) {
+	if _, err := store.StartCall(ctx, attempt, "developer", "mark-2"); !errors.Is(err, ErrCallActive) {
 		t.Errorf("StartCall() после открытия error = %v; want %v", err, ErrCallActive)
 	}
 	if err := store.ReleaseSlot(ctx, attempt); !errors.Is(err, ErrCallActive) {
@@ -573,8 +576,8 @@ func TestOneUnconfirmedCallPerAttemptUntilReopen(t *testing.T) {
 
 	// Сверка подтвердила остановку: тот же вызов обновляется, слот освобождается.
 	confirmed, err := store.UnconfirmedCall(ctx, attempt)
-	if err != nil || confirmed.ID != developer.ID {
-		t.Fatalf("UnconfirmedCall() после открытия = %+v, %v; want вызов %d", confirmed, err, developer.ID)
+	if err != nil || confirmed.ID != developer.ID || confirmed.Mark != "mark-1" {
+		t.Fatalf("UnconfirmedCall() после открытия = %+v, %v; want вызов %d с меткой mark-1", confirmed, err, developer.ID)
 	}
 	confirmed.State = CallStopped
 	if err := store.FinishCall(ctx, confirmed); err != nil {
@@ -588,7 +591,7 @@ func TestOneUnconfirmedCallPerAttemptUntilReopen(t *testing.T) {
 	}
 
 	// Reviewer идёт через тот же слот той же попытки после developer.
-	reviewer, err := store.StartCall(ctx, attempt, "reviewer")
+	reviewer, err := store.StartCall(ctx, attempt, "reviewer", "mark-2")
 	if err != nil {
 		t.Fatalf("StartCall(reviewer) error = %v", err)
 	}

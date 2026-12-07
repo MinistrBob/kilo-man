@@ -10,9 +10,13 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
+
+// testMark names the call of every stand-in run of the package: no other process carries it.
+const testMark = "runner-test-call"
 
 // TestKiloCLI is the Kilo CLI stand-in: fakeKilo runs this test binary through a wrapper script,
 // the scenario is set by files in KILO_TEST_CLI.
@@ -61,11 +65,21 @@ func invocations(t *testing.T, dir string) []string {
 
 func fakeKiloMain(dir string) int {
 	args := fakeArgs()
-	if args[0] == "heartbeat" {
-		for {
+	if args[0] == "heartbeat" || args[0] == "escape" {
+		if args[0] == "escape" {
+			// Leave the process group and the worktree: the mark of the call stays in the environment.
+			if _, err := syscall.Setsid(); err != nil {
+				return 96
+			}
+			if err := os.Chdir("/"); err != nil {
+				return 96
+			}
+		}
+		for start := time.Now(); time.Since(start) < 2*time.Minute; {
 			os.WriteFile(filepath.Join(dir, "heartbeat"), []byte(strconv.FormatInt(time.Now().UnixNano(), 10)), 0644)
 			time.Sleep(20 * time.Millisecond)
 		}
+		return 0
 	}
 	log, err := os.OpenFile(filepath.Join(dir, "args"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
@@ -141,7 +155,17 @@ func fakeRun(dir string, args []string) int {
 	fmt.Println(`! agent "nobody" not found. Falling back to default agent`)
 	event("text", `,"part":{"type":"text","text":"готово"}`)
 	if mode := setting(dir, "mode"); mode != "" {
-		child := exec.Command(os.Args[0], "-test.run=^TestKiloCLI$", "--", "heartbeat")
+		name := "heartbeat"
+		var env []string
+		switch mode {
+		case "setsid":
+			name = "escape"
+		case "vanish":
+			// Escape and drop the environment: no mark of the call remains.
+			name, env = "escape", []string{"KILO_TEST_CLI=" + dir}
+		}
+		child := exec.Command(os.Args[0], "-test.run=^TestKiloCLI$", "--", name)
+		child.Env = env
 		if err := child.Start(); err != nil {
 			return 98
 		}
@@ -152,7 +176,7 @@ func fakeRun(dir string, args []string) int {
 				break
 			}
 		}
-		if mode == "sleep" {
+		if mode != "leave" {
 			time.Sleep(time.Minute)
 		}
 	}
@@ -212,7 +236,7 @@ func TestRunReadsSessionAndFailureFromEvents(t *testing.T) {
 				args = append(args, "--session", tc.session)
 			}
 			var output bytes.Buffer
-			outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(context.Background(), dir, args, &output)
+			outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(context.Background(), testMark, dir, args, &output)
 			if err != nil {
 				t.Fatalf("Run() error = %v", err)
 			}
@@ -262,7 +286,7 @@ func TestCheckRunsBeforeTheCall(t *testing.T) {
 				t.Fatalf("Check() error = %v", err)
 			}
 			var output bytes.Buffer
-			if _, err := kilo.Run(context.Background(), dir, []string{"run", "--format", "json"}, &output); err != nil {
+			if _, err := kilo.Run(context.Background(), testMark, dir, []string{"run", "--format", "json"}, &output); err != nil {
 				t.Fatalf("Run() error = %v", err)
 			}
 			want := []string{"--version", "agent list", "run --format json"}
@@ -305,7 +329,7 @@ func TestRunStopsProcessGroupOnTimeout(t *testing.T) {
 	defer cancel()
 
 	var output bytes.Buffer
-	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(ctx, dir, []string{"run", "--format", "json"}, &output)
+	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(ctx, testMark, dir, []string{"run", "--format", "json"}, &output)
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
@@ -323,7 +347,7 @@ func TestRunStopsDescendantsLeftBehind(t *testing.T) {
 	scenario(t, dir, "mode", "leave")
 
 	var output bytes.Buffer
-	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(context.Background(), dir, []string{"run", "--format", "json"}, &output)
+	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(context.Background(), testMark, dir, []string{"run", "--format", "json"}, &output)
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
@@ -333,17 +357,60 @@ func TestRunStopsDescendantsLeftBehind(t *testing.T) {
 	assertStopped(t, dir)
 }
 
-// assertStopped waits for the descendant the stand-in started and checks that it has stopped.
+func TestRunKeepsCallUnconfirmedWhileDescendantLeftTheGroup(t *testing.T) {
+	dir := fakeKilo(t)
+	scenario(t, dir, "mode", "setsid")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	var output bytes.Buffer
+	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(ctx, testMark, dir, []string{"run", "--format", "json"}, &output)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if !outcome.TimedOut || outcome.Stopped || !strings.Contains(outcome.Err, "не подтверждена") ||
+		!strings.Contains(outcome.Err, "метка вызова") || !strings.Contains(outcome.Err, "ждёт решения человека") {
+		t.Errorf("Run() = %+v; want таймаут без подтверждения остановки из-за процесса с меткой вызова", outcome)
+	}
+	pid := escaped(t, dir)
+	assertRunning(t, dir)
+	if found, err := leftovers(testMark, dir); err != nil || len(found) != 1 || found[0].pid != pid {
+		t.Errorf("leftovers() = %v, %v; want потомок %d", found, err, pid)
+	}
+
+	// Without the process of the call the stop is confirmed.
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	gone(t, pid)
+	if found, err := remaining(testMark, dir); err != nil || len(found) != 0 {
+		t.Errorf("remaining() = %v, %v; want ни одного процесса вызова", found, err)
+	}
+}
+
+func TestRunCannotSeeDescendantThatLeftGroupDirectoryAndEnvironment(t *testing.T) {
+	dir := fakeKilo(t)
+	scenario(t, dir, "mode", "vanish")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	var output bytes.Buffer
+	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(ctx, testMark, dir, []string{"run", "--format", "json"}, &output)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	// The limit of the check without a container: the descendant runs on and the call looks stopped.
+	escaped(t, dir)
+	assertRunning(t, dir)
+	if !outcome.Stopped || !outcome.TimedOut || outcome.Err != "превышен таймаут вызова: процесс и его потомки остановлены" {
+		t.Errorf("Run() = %+v; want подтверждённая остановка, потомок не виден", outcome)
+	}
+}
+
+// assertStopped checks that the descendant the stand-in started has stopped.
 func assertStopped(t *testing.T, dir string) {
 	t.Helper()
-	content, err := os.ReadFile(filepath.Join(dir, "pids"))
-	if err != nil {
-		t.Fatalf("потомок не успел начаться: %v", err)
-	}
-	pid, err := strconv.Atoi(string(content))
-	if err != nil {
-		t.Fatalf("pid потомка %q: %v", content, err)
-	}
+	pid := escaped(t, dir)
 	beat := func() string {
 		content, _ := os.ReadFile(filepath.Join(dir, "heartbeat"))
 		return string(content)
@@ -354,5 +421,45 @@ func assertStopped(t *testing.T, dir string) {
 	time.Sleep(400 * time.Millisecond)
 	if second := beat(); second == "" || second != first {
 		t.Fatalf("потомок %d не остановлен: пульс %q сменился на %q", pid, first, second)
+	}
+}
+
+// escaped returns the pid of the descendant the stand-in started and stops it after the test.
+func escaped(t *testing.T, dir string) int {
+	t.Helper()
+	content, err := os.ReadFile(filepath.Join(dir, "pids"))
+	if err != nil {
+		t.Fatalf("потомок не успел начаться: %v", err)
+	}
+	pid, err := strconv.Atoi(string(content))
+	if err != nil {
+		t.Fatalf("pid потомка %q: %v", content, err)
+	}
+	t.Cleanup(func() { syscall.Kill(pid, syscall.SIGKILL) })
+	return pid
+}
+
+// assertRunning checks that the heartbeat of the descendant keeps changing.
+func assertRunning(t *testing.T, dir string) {
+	t.Helper()
+	beat := func() string {
+		content, _ := os.ReadFile(filepath.Join(dir, "heartbeat"))
+		return string(content)
+	}
+	first := beat()
+	time.Sleep(400 * time.Millisecond)
+	if second := beat(); second == "" || second == first {
+		t.Fatalf("потомок не работает: пульс %q остался %q", first, second)
+	}
+}
+
+// gone waits until the process has left the system or has become a zombie.
+func gone(t *testing.T, pid int) {
+	t.Helper()
+	for start := time.Now(); !dead(pid); {
+		if time.Since(start) > 5*time.Second {
+			t.Fatalf("процесс %d остаётся в системе", pid)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

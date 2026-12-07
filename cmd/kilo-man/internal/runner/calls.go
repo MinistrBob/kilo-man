@@ -2,6 +2,8 @@ package runner
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -10,8 +12,9 @@ import (
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
 
-// callStarter records the active call of the role for the attempt before its process starts.
-type callStarter func(ctx context.Context, attemptID int64, role string) (store.Call, error)
+// callStarter records the active call of the role with its mark for the attempt before its
+// process starts.
+type callStarter func(ctx context.Context, attemptID int64, role, mark string) (store.Call, error)
 
 // Calls runs the roles of the tasks through their reserved slots and records what it observes.
 type Calls struct {
@@ -61,7 +64,8 @@ func (c *Calls) Assign(ctx context.Context, taskID int64, path, branch string) (
 // and the profile of the worktree are checked and the slot is held. The developer continues the
 // saved session of the task; when that session is unavailable, a new call of the role starts in
 // the same worktree with the same message. The reviewer and any other role always start a fresh
-// session. The slot is released only when the stop of the process is confirmed.
+// session. The slot is released only when the stop of the call is confirmed: a process of the
+// call that outlives it keeps the call unknown, the slot held and the task waiting for a human.
 func (c *Calls) Call(ctx context.Context, taskID int64, cmd Command) (store.Call, error) {
 	if err := validate(cmd); err != nil {
 		return store.Call{}, err
@@ -78,8 +82,12 @@ func (c *Calls) Call(ctx context.Context, taskID int64, cmd Command) (store.Call
 		return store.Call{}, fmt.Errorf("%w: вызов назначен в %s на %q, у задачи %s на %q",
 			ErrWorkspaceMismatch, cmd.Worktree, cmd.Branch, saved.Path, saved.Branch)
 	}
-	if _, err := c.store.UnconfirmedCall(ctx, attempt.ID); err == nil {
-		return store.Call{}, fmt.Errorf("попытка %d: %w, слот остаётся удержанным", attempt.ID, store.ErrCallActive)
+	if previous, err := c.store.UnconfirmedCall(ctx, attempt.ID); err == nil {
+		// The previous call is checked again; while its processes live, neither the slot nor the
+		// worktree goes to the next call.
+		if err := c.confirm(ctx, previous, saved.Path); err != nil {
+			return store.Call{}, fmt.Errorf("попытка %d: %w: %v", attempt.ID, store.ErrCallActive, err)
+		}
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return store.Call{}, err
 	}
@@ -139,10 +147,14 @@ func (c *Calls) Call(ctx context.Context, taskID int64, cmd Command) (store.Call
 	}
 }
 
-// start records the call, runs the CLI in the worktree and writes the full output to the log
-// directory. The call stays unconfirmed until the caller finishes it.
+// start records the call with a fresh mark, runs the CLI in the worktree and writes the full
+// output to the log directory. The call stays unconfirmed until the caller finishes it.
 func (c *Calls) start(ctx context.Context, attemptID int64, cmd Command, session string) (store.Call, Outcome, error) {
-	call, err := c.startCall(ctx, attemptID, cmd.Role)
+	mark, err := newMark()
+	if err != nil {
+		return store.Call{}, Outcome{}, err
+	}
+	call, err := c.startCall(ctx, attemptID, cmd.Role, mark)
 	if err != nil {
 		return store.Call{}, Outcome{}, err
 	}
@@ -154,8 +166,34 @@ func (c *Calls) start(ctx context.Context, attemptID int64, cmd Command, session
 	call.Output = log.Name()
 	ctx, cancel := context.WithTimeout(ctx, cmd.Timeout)
 	defer cancel()
-	outcome, err := c.kilo.Run(ctx, cmd.Worktree, runArgs(cmd, session), log)
+	outcome, err := c.kilo.Run(ctx, mark, cmd.Worktree, runArgs(cmd, session), log)
 	return call, outcome, err
+}
+
+// confirm re-checks the stop of the unconfirmed call in the worktree. Without its processes the
+// call becomes stopped and the slot of its attempt is released; otherwise the call stays as it is.
+func (c *Calls) confirm(ctx context.Context, call store.Call, worktree string) error {
+	found, err := remaining(call.Mark, worktree)
+	if err != nil {
+		return err
+	}
+	if len(found) > 0 {
+		return fmt.Errorf("вызов %d не остановлен, остались процессы вызова %s", call.ID, list(found))
+	}
+	call.State = store.CallStopped
+	if err := c.store.FinishCall(ctx, call); err != nil {
+		return err
+	}
+	return c.store.ReleaseSlot(ctx, call.AttemptID)
+}
+
+// newMark returns the mark of a call that no other call shares.
+func newMark() (string, error) {
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("метка вызова: %w", err)
+	}
+	return hex.EncodeToString(raw), nil
 }
 
 // hold reserves the slot of the attempt when it holds none. It reports whether this call took it.
