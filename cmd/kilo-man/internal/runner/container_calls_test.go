@@ -695,14 +695,64 @@ func TestRecheckLeavesActiveCallAloneWhileRoleRuns(t *testing.T) {
 	f.ranByNobody()
 }
 
+// clockOf sets the time of the calls a span after the recorded start of the call: the tests
+// move time by the stored start and never sleep.
+func clockOf(calls *Calls, call store.Call, after time.Duration) {
+	calls.now = func() time.Time { return call.StartedAt.Add(after) }
+}
+
+func TestRecheckLeavesStartingCallAloneUntilTheStartWindowPasses(t *testing.T) {
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	// The one-shot run recorded the call and started its container; the periodic check of the
+	// service comes before the run posted the call, so the executor does not know it yet.
+	f.containers.set("kilo-man-call-1", true)
+	call, err := f.calls.startCall(ctx, f.reserved.Attempt.ID, RoleDeveloper, "mark-1")
+	if err != nil {
+		t.Fatalf("startCall() error = %v", err)
+	}
+	window := f.calls.pace.ready + f.calls.pace.grace
+
+	clockOf(f.calls, call, window-time.Second)
+	after, err := f.calls.Recheck(ctx, call)
+	if !errors.Is(err, ErrExecutorNotReady) || after.State != store.CallActive || after.Err != "" ||
+		!strings.Contains(err.Error(), "исполнитель ещё не принял вызов") {
+		t.Errorf("Recheck() внутри срока запуска = %+v, %v; want активный вызов без решения и %v",
+			after, err, ErrExecutorNotReady)
+	}
+	if got := f.containers.asked(); len(got) != 0 {
+		t.Errorf("контейнер тронут внутри срока запуска: %q", got)
+	}
+	if stored, err := f.store.Call(ctx, call.ID); err != nil || stored.State != store.CallActive || stored.Err != "" {
+		t.Errorf("Call() = %+v, %v; want активный вызов без причины: сверка ничего не записывает", stored, err)
+	}
+	f.slotHeld()
+
+	// The window has run out and the executor still does not know the call: the run will not
+	// post it, the container goes and the inspection confirms the stop.
+	clockOf(f.calls, call, window)
+	after, err = f.calls.Recheck(ctx, call)
+	if err != nil || after.State != store.CallStopped {
+		t.Fatalf("Recheck() после срока запуска = %+v, %v; want остановленный вызов", after, err)
+	}
+	if !strings.Contains(after.Err, "исполнитель не знает вызова") || !strings.Contains(after.Err, "остановка подтверждена") {
+		t.Errorf("причина = %q; want незнание исполнителя и подтверждение осмотром", after.Err)
+	}
+	if f.containers.running("kilo-man-call-1") {
+		t.Errorf("контейнер работает после срока запуска")
+	}
+	f.slotFree()
+}
+
 func TestRecheckStopsContainerOfInterruptedCallWhenExecutorIsGone(t *testing.T) {
 	for _, tc := range []struct {
 		name, note string
+		aged       bool // the window of the start has run out
 		prepare    func(f *containerFixture)
 	}{
-		{name: "executor does not know the call", note: "исполнитель не знает вызова",
+		{name: "executor does not know the call past the window", note: "исполнитель не знает вызова", aged: true,
 			prepare: func(f *containerFixture) {}},
-		{name: "executor is unreachable and container exited", note: "исполнитель недоступен",
+		{name: "executor is unreachable inside the window", note: "исполнитель недоступен",
 			prepare: func(f *containerFixture) { f.executor.server.Close(); f.containers.set("kilo-man-call-1", false) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -712,6 +762,11 @@ func TestRecheckStopsContainerOfInterruptedCallWhenExecutorIsGone(t *testing.T) 
 			call, err := f.calls.startCall(ctx, f.reserved.Attempt.ID, RoleDeveloper, "mark-1")
 			if err != nil {
 				t.Fatalf("startCall() error = %v", err)
+			}
+			// An unreachable executor is not the start of the call: the window does not protect it.
+			clockOf(f.calls, call, time.Second)
+			if tc.aged {
+				clockOf(f.calls, call, f.calls.pace.ready+f.calls.pace.grace)
 			}
 			tc.prepare(f)
 
@@ -727,6 +782,31 @@ func TestRecheckStopsContainerOfInterruptedCallWhenExecutorIsGone(t *testing.T) 
 			f.ranByNobody()
 		})
 	}
+}
+
+func TestRecheckStopsUnknownCallTheExecutorDoesNotKnowAtOnce(t *testing.T) {
+	// An unknown call is not inside a start: nobody is going to post it, whatever its age.
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	f.containers.set("kilo-man-call-1", true)
+	call, err := f.calls.startCall(ctx, f.reserved.Attempt.ID, RoleDeveloper, "mark-1")
+	if err != nil {
+		t.Fatalf("startCall() error = %v", err)
+	}
+	call.State, call.Err = store.CallUnknown, "остановка не подтверждена: контейнер вызова kilo-man-call-1 работает"+waiting
+	if err := f.store.FinishCall(ctx, call); err != nil {
+		t.Fatalf("FinishCall() error = %v", err)
+	}
+	clockOf(f.calls, call, time.Second)
+
+	after, err := f.calls.Recheck(ctx, call)
+	if err != nil || after.State != store.CallStopped || !strings.Contains(after.Err, "остановка подтверждена") {
+		t.Errorf("Recheck() неизвестного вызова = %+v, %v; want остановленный вызов без ожидания срока запуска", after, err)
+	}
+	if f.containers.running("kilo-man-call-1") {
+		t.Errorf("контейнер неизвестного вызова работает после сверки")
+	}
+	f.slotFree()
 }
 
 func TestRecheckKeepsUnknownWhenInspectionCannotBeMade(t *testing.T) {

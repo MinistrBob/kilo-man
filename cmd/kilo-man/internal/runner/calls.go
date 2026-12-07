@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
@@ -30,6 +31,7 @@ type Calls struct {
 	executor   ExecutorSpec
 	address    func(callID int64) string // address of the executor of the call
 	pace       pace                      // bounds of the waits in the container mode
+	now        func() time.Time          // the time the window of a start is counted by
 }
 
 // NewCalls returns the calls for the store, the Kilo CLI, the workspace of the target project,
@@ -44,7 +46,7 @@ func NewCalls(st *store.Store, kilo *Kilo, workspace Workspace, slotLimit int, l
 		}
 	}
 	return &Calls{store: st, startCall: st.StartCall, kilo: kilo, workspace: workspace, slots: slotLimit,
-		logs: logDir}, nil
+		logs: logDir, now: time.Now}, nil
 }
 
 // Assign prepares the one worktree and branch of the task and saves them. A task that already

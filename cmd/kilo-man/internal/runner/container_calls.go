@@ -17,6 +17,18 @@ var ErrNoContainer = errors.New("у вызова нет контейнера")
 // ErrRoleRunning means the executor reports the call as active: its role still works.
 var ErrRoleRunning = errors.New("роль вызова ещё работает у исполнителя")
 
+// ErrExecutorNotReady means the executor does not know the active call yet and the time of its
+// start has not run out: the container of the call stays until it does.
+var ErrExecutorNotReady = errors.New("исполнитель ещё не принял вызов")
+
+// starting tells whether the call is still inside the window of its start, counted from the
+// moment the call was recorded: the executor gets the time to come up and to take the call, the
+// readiness wait and the grace of the pace, before its ignorance of the call counts against
+// the container.
+func (c *Calls) starting(call store.Call) bool {
+	return c.now().Before(call.StartedAt.Add(c.pace.ready + c.pace.grace))
+}
+
 // pace bounds the waits of a call in its container.
 type pace struct {
 	ready   time.Duration // the started executor answers within it
@@ -254,10 +266,12 @@ func (c *Calls) awaitStopped(ctx context.Context, name string) (ContainerState, 
 }
 
 // Recheck confirms the stop of the call by the boundary of its container and records what it
-// found. A call the executor still runs is left alone: its role works and the slot stays. Any
-// other call has its container killed and inspected within the bound, and the inspection alone
-// confirms the stop; the reason already stored stays in the text of the call. In the local mode
-// nothing confirms the stop: a repeated search is not a confirmation either.
+// found. A call the executor still runs is left alone: its role works and the slot stays. An
+// active call the executor does not know yet is left alone as well inside the window of its
+// start (starting): the one-shot run may not have posted it. Any other call has its container
+// killed and inspected within the bound, and the inspection alone confirms the stop; the reason
+// already stored stays in the text of the call. In the local mode nothing confirms the stop: a
+// repeated search is not a confirmation either.
 func (c *Calls) Recheck(ctx context.Context, call store.Call) (store.Call, error) {
 	// The record decides, not the copy the caller holds: a repeated check of a settled call is a no-op.
 	stored, err := c.store.Call(ctx, call.ID)
@@ -286,6 +300,13 @@ func (c *Calls) Recheck(ctx context.Context, call store.Call) (store.Call, error
 			// The executor ended the call before the coordinator went away: take what it reported.
 			call.Session, call.Output, call.Err = reported.Session, reported.Output, reported.Error
 		case errors.Is(err, ErrNoCall):
+			// The executor does not know the call. Inside the window of its start that proves
+			// nothing: the container may be up before the coordinator posted the call, and the
+			// container stays. Past the window the call will not be posted: the container goes.
+			if c.starting(call) {
+				return call, fmt.Errorf("%w: контейнер вызова %s не тронут до истечения срока запуска",
+					ErrExecutorNotReady, ContainerName(call.ID))
+			}
 			notes = append(notes, "исполнитель не знает вызова")
 		case ctx.Err() != nil:
 			// The coordinator was stopped while asking: nothing is decided and the container stays.
