@@ -268,6 +268,7 @@ func TestExecutorRefusesUnknownRepeatedAndSecondCall(t *testing.T) {
 	stopEscaped(t, f.dir)
 	f.start(7)
 	awaitRun(t, f.dir)
+	awaitEscaped(t, f.dir) // the descendant runs before the stop: the stand-in has named it
 	if _, err := f.client.Start(ctx, f.request(7)); !errors.Is(err, ErrExecutorBusy) {
 		t.Errorf("повторный Start(7) error = %v; want %v", err, ErrExecutorBusy)
 	}
