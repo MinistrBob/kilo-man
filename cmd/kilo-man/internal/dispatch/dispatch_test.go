@@ -34,24 +34,32 @@ const issueBody = "## Критерии приёмки\n\n- [ ] КМ сохран
 // baseHead is the commit the working branch stood on when the pull request was observed.
 const baseHead = "cccc000000000000000000000000000000000000"
 
-// fakeGitHub answers the dispatcher from memory.
+// fakeGitHub answers the dispatcher from memory. trace collects the order of the requests of
+// one check next to the checks of the executor.
 type fakeGitHub struct {
-	pull     github.PullRequest
-	ci       map[string]github.CI // by commit; a commit without an entry passed every check
-	keys     []github.CIKey
-	ciErr    error
-	pullErr  error
-	headErr  error
-	labeled  []int
-	labels   []string
-	labelErr error
-	files    []string
-	filesErr error
-	issue    github.Issue
-	issueErr error
+	pull      github.PullRequest
+	ci        map[string]github.CI // by commit; a commit without an entry passed every check
+	keys      []github.CIKey
+	ciErr     error
+	pullErr   error
+	headErr   error
+	labeled   []int
+	labels    []string
+	labelErr  error
+	unlabeled []int
+	removed   []string
+	removeErr error
+	trace     *[]string
+	files     []string
+	filesErr  error
+	issue     github.Issue
+	issueErr  error
 }
 
 func (f *fakeGitHub) PullRequest(ctx context.Context, repo string, number int) (github.PullRequest, error) {
+	if f.trace != nil {
+		*f.trace = append(*f.trace, "github: pull request")
+	}
 	if f.pullErr != nil {
 		return github.PullRequest{}, f.pullErr
 	}
@@ -107,15 +115,33 @@ func (f *fakeGitHub) AddLabels(ctx context.Context, repo string, issue int, labe
 	return nil
 }
 
+func (f *fakeGitHub) RemoveLabels(ctx context.Context, repo string, issue int, labels []string) error {
+	if f.removeErr != nil {
+		return f.removeErr
+	}
+	f.unlabeled = append(f.unlabeled, issue)
+	f.removed = append(f.removed, labels...)
+	for i, label := range f.labels {
+		if len(labels) > 0 && label == labels[0] {
+			f.labels = append(f.labels[:i], f.labels[i+1:]...)
+			break
+		}
+	}
+	return nil
+}
+
 // fakeRoles records the commands of the dispatcher and creates the calls in the store as the
-// executor does.
+// executor does. Recheck confirms the stop of the call, or refuses it with recheckErr.
 type fakeRoles struct {
 	st         *store.Store
 	dir        string
+	trace      *[]string
 	assigned   []string
 	assignErr  error
 	commands   []runner.Command
 	calls      []store.Call
+	rechecks   []int64
+	recheckErr error
 	refuse     error
 	unknown    bool
 	nextOutput string
@@ -172,6 +198,29 @@ func (f *fakeRoles) Call(ctx context.Context, taskID int64, cmd runner.Command) 
 	return call, nil
 }
 
+func (f *fakeRoles) Recheck(ctx context.Context, call store.Call) (store.Call, error) {
+	if f.trace != nil {
+		*f.trace = append(*f.trace, "executor: check of the call")
+	}
+	f.rechecks = append(f.rechecks, call.ID)
+	if f.recheckErr != nil {
+		return store.Call{}, f.recheckErr
+	}
+	// The executor confirms the stop: the call ends and the slot of its attempt goes free.
+	saved, err := f.st.Call(ctx, call.ID)
+	if err != nil {
+		return store.Call{}, err
+	}
+	saved.State = store.CallStopped
+	if err := f.st.FinishCall(ctx, saved); err != nil {
+		return store.Call{}, err
+	}
+	if err := f.st.ReleaseSlot(ctx, call.AttemptID); err != nil && !errors.Is(err, store.ErrNotFound) {
+		return store.Call{}, err
+	}
+	return f.st.Call(ctx, call.ID)
+}
+
 type fixture struct {
 	t       *testing.T
 	st      *store.Store
@@ -182,6 +231,7 @@ type fixture struct {
 	config  Config
 	task    store.Task
 	attempt store.Attempt
+	trace   []string // the requests of the dispatcher to the executor and GitHub, in order
 }
 
 func newFixture(t *testing.T, reworks int) *fixture {
@@ -208,9 +258,10 @@ func newFixture(t *testing.T, reworks int) *fixture {
 		issue: github.Issue{RepoID: "R_kgDOB", IssueID: "I_kwD", Number: 11, Title: reserved.Task.Title,
 			Body: issueBody, URL: "https://github.com/example/tp/issues/11"}},
 		roles: &fakeRoles{st: st, dir: t.TempDir()}, task: reserved.Task, attempt: reserved.Attempt}
+	f.gh.trace, f.roles.trace = &f.trace, &f.trace
 	f.config = Config{Repo: repo, Base: base, Worktree: filepath.Join(t.TempDir(), "issue-11"), Branch: branch,
 		Spec: spec, Checks: []string{"check"}, Allowed: []string{"cmd/kilo-man/"}, Reviewer: reviewer,
-		Model: "provider/model", Timeout: time.Minute, Reworks: reworks}
+		Model: "provider/model", Timeout: time.Minute, Reworks: reworks, Slots: 1}
 	if f.d, err = New(st, f.gh, f.roles, f.config); err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
@@ -523,6 +574,7 @@ func TestNewRejectsIncompleteConfig(t *testing.T) {
 		{"no checks", func(c *Config) { c.Checks = nil }},
 		{"zero timeout", func(c *Config) { c.Timeout = 0 }},
 		{"negative reworks", func(c *Config) { c.Reworks = -1 }},
+		{"no slots", func(c *Config) { c.Slots = 0 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			config := f.config

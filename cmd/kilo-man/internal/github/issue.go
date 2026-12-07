@@ -112,7 +112,7 @@ func (c *Client) do(ctx context.Context, method, path string, sent []byte, targe
 		return fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 	switch {
-	case resp.StatusCode == http.StatusOK:
+	case resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent:
 	case resp.StatusCode == http.StatusNotFound:
 		return ErrNotFound
 	case resp.StatusCode == http.StatusUnauthorized:
@@ -123,6 +123,10 @@ func (c *Client) do(ctx context.Context, method, path string, sent []byte, targe
 		return fmt.Errorf("%w: статус %d, исчерпан лимит запросов", ErrUnavailable, resp.StatusCode)
 	default:
 		return fmt.Errorf("%w: статус %d", ErrUnavailable, resp.StatusCode)
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		// An answer without a body, such as the one of a deletion, carries nothing to read.
+		return nil
 	}
 	if err := json.Unmarshal(body, target); err != nil {
 		return fmt.Errorf("%w: не удалось разобрать ответ: %v", ErrUnavailable, err)
