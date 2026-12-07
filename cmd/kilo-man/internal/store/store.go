@@ -75,7 +75,8 @@ CREATE TABLE IF NOT EXISTS attempts (
 	created_at TEXT NOT NULL,
 	stage      TEXT NOT NULL DEFAULT '',
 	reason     TEXT NOT NULL DEFAULT '',
-	sha        TEXT NOT NULL DEFAULT ''
+	sha        TEXT NOT NULL DEFAULT '',
+	merge_sha  TEXT NOT NULL DEFAULT ''
 );
 CREATE UNIQUE INDEX IF NOT EXISTS attempts_active ON attempts(task_id) WHERE state = 'active';
 CREATE TABLE IF NOT EXISTS slots (
@@ -123,7 +124,9 @@ type Task struct {
 }
 
 // Attempt is one reservation of a task by the coordinator. Stage is where the attempt stands,
-// Reason why it reached the stage and SHA the commit the stage belongs to.
+// Reason why it reached the stage and SHA the commit the stage belongs to. MergeSHA is the
+// commit GitHub named as the result of the merge of the pull request of the attempt: it is kept
+// apart from the HEAD and stays empty until the merge is confirmed.
 type Attempt struct {
 	ID        int64
 	TaskID    int64
@@ -132,6 +135,7 @@ type Attempt struct {
 	Stage     string
 	Reason    string
 	SHA       string
+	MergeSHA  string
 }
 
 // Slot is one place from the common limit of simultaneously running agents.
@@ -250,7 +254,7 @@ func (s *Store) Task(ctx context.Context, repoID, issueID string) (Task, error) 
 // ActiveAttempt returns the active attempt of the task with its stage, or ErrNotFound when it
 // has none.
 func (s *Store) ActiveAttempt(ctx context.Context, taskID int64) (Attempt, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT id, task_id, state, created_at, stage, reason, sha FROM attempts
+	row := s.db.QueryRowContext(ctx, `SELECT id, task_id, state, created_at, stage, reason, sha, merge_sha FROM attempts
 		WHERE task_id = ? AND state = ?`, taskID, StateActive)
 	attempt, err := scanAttempt(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -669,12 +673,28 @@ func scanTask(row *sql.Row) (Task, error) {
 func scanAttempt(row *sql.Row) (Attempt, error) {
 	var attempt Attempt
 	var created string
-	err := row.Scan(&attempt.ID, &attempt.TaskID, &attempt.State, &created, &attempt.Stage, &attempt.Reason, &attempt.SHA)
+	err := row.Scan(&attempt.ID, &attempt.TaskID, &attempt.State, &created, &attempt.Stage, &attempt.Reason,
+		&attempt.SHA, &attempt.MergeSHA)
 	if err != nil {
 		return Attempt{}, err
 	}
 	attempt.CreatedAt, err = parseTime(created)
 	return attempt, err
+}
+
+// Confirmed reports whether the result of the task is confirmed in the working branch: its
+// active attempt keeps the commit of the merge and reached the stage done, where the checks of
+// the push to the working branch passed on that commit. Until then the tasks that need the
+// result wait; a task without an active attempt has no confirmed result either.
+func (s *Store) Confirmed(ctx context.Context, taskID int64) (bool, error) {
+	attempt, err := s.ActiveAttempt(ctx, taskID)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return attempt.Stage == StageDone && attempt.MergeSHA != "", nil
 }
 
 func scanSlot(row *sql.Row) (Slot, error) {
