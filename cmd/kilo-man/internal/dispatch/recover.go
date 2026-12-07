@@ -115,31 +115,23 @@ func (d *Dispatcher) unsettled(ctx context.Context, attempt store.Attempt) (stor
 	return lost, false, nil
 }
 
-// waitedCall returns the call the attempt waits for the human for: the one the last entry of
-// the needs-human stage names, as long as the journal says the restart interrupted it. A wait
-// for another reason, such as a question for the owner, names no such call.
+// waitedCall returns the call the attempt waits for the human for because its stop is not
+// confirmed: the one the last entry of the needs-human stage names, as long as that entry is
+// of the kind of the interruption. A wait for another reason, such as a question for the owner
+// or a verdict that could not be placed, names no such call.
 func (d *Dispatcher) waitedCall(ctx context.Context, attempt store.Attempt) (store.Call, error) {
 	events, err := d.store.Events(ctx, attempt.ID)
 	if err != nil {
 		return store.Call{}, err
 	}
-	var waited int64
 	for i := len(events) - 1; i >= 0; i-- {
 		if events[i].Stage != store.StageNeedsHuman {
 			break
 		}
-		if events[i].CallID > 0 {
-			waited = events[i].CallID
-			break
+		if events[i].CallID == 0 || events[i].Kind != store.EventInterrupt {
+			return store.Call{}, ErrNoInterruptedCall
 		}
-	}
-	if waited == 0 {
-		return store.Call{}, ErrNoInterruptedCall
-	}
-	for _, event := range events {
-		if event.Kind == store.EventInterrupt && event.CallID == waited {
-			return d.store.Call(ctx, waited)
-		}
+		return d.store.Call(ctx, events[i].CallID)
 	}
 	return store.Call{}, ErrNoInterruptedCall
 }
@@ -161,22 +153,30 @@ func (d *Dispatcher) settle(ctx context.Context, attempt store.Attempt, call sto
 		return Result{Stage: attempt.Stage, Reason: RoleRunning, SHA: attempt.SHA}, nil
 	case err != nil:
 		return Result{}, fmt.Errorf("попытка %d: сверка вызова %d роли %s: %w", attempt.ID, call.ID, call.Role, err)
-	case confirmed.State != store.CallStopped:
-		return d.stopUnconfirmed(ctx, attempt, call,
-			fmt.Errorf("%w: исполнитель вернул состояние %q", store.ErrCallActive, confirmed.State))
+	case confirmed.ID != call.ID:
+		return Result{}, fmt.Errorf("попытка %d: исполнитель сверил вызов %d вместо %d",
+			attempt.ID, confirmed.ID, call.ID)
 	}
-	return d.settled(ctx, attempt, confirmed)
+	// The call as the store keeps it now: the entries to come name its role.
+	saved, err := d.store.Call(ctx, call.ID)
+	if err != nil {
+		return Result{}, err
+	}
+	if saved.State != store.CallStopped {
+		return Result{}, fmt.Errorf("попытка %d: исполнитель подтвердил остановку вызова %d, но хранилище держит его "+
+			"в состоянии %q", attempt.ID, call.ID, saved.State)
+	}
+	return d.settled(ctx, attempt, saved)
 }
 
-// settled decides what becomes of the attempt whose call is confirmed stopped. An attempt that
-// waits for the human gets the label off the issue first, and the decision is taken for the
-// stage it came from; its interrupted call already has its entry.
+// settled decides what becomes of the attempt whose call is confirmed stopped. The decision is
+// taken for the stage the attempt stands in, or for the one it came to the human from, where
+// its interrupted call already has its entry. Every request to GitHub is made before the
+// attempt changes: an attempt that waits for the human gets the label off the issue only once
+// nothing else can fail, right before its entries.
 func (d *Dispatcher) settled(ctx context.Context, attempt store.Attempt, call store.Call) (Result, error) {
 	from, recorded := attempt.Stage, false
 	if from == store.StageNeedsHuman {
-		if err := d.unlabel(ctx, attempt); err != nil {
-			return Result{}, err
-		}
 		former, err := d.formerStage(ctx, attempt)
 		if err != nil {
 			return Result{}, err
@@ -196,9 +196,9 @@ func (d *Dispatcher) settled(ctx context.Context, attempt store.Attempt, call st
 }
 
 // stopUnconfirmed moves the attempt to the human because the stop of its call is not
-// confirmed. The entry about the call keeps the stage and the HEAD the attempt stood in with
-// the cause; the slot and the worktree stay held and nothing is issued. An attempt that
-// already waits keeps its label and only gets the cause of the check, as long as it changed.
+// confirmed: the stage and the HEAD the attempt stood in stay in the journal with the cause,
+// the slot and the worktree stay held and nothing is issued. An attempt that already waits
+// keeps its label and only gets the cause of the check, as long as it changed.
 func (d *Dispatcher) stopUnconfirmed(ctx context.Context, attempt store.Attempt, call store.Call, cause error) (Result, error) {
 	reason := fmt.Sprintf("сверка после перезапуска: остановка вызова %d роли %s не подтверждена: %v",
 		call.ID, call.Role, cause)
@@ -207,15 +207,30 @@ func (d *Dispatcher) stopUnconfirmed(ctx context.Context, attempt store.Attempt,
 		if attempt.Reason == reason {
 			return waited, nil
 		}
-		if _, err := d.setStage(ctx, attempt, store.StageNeedsHuman, reason, call); err != nil {
+		if _, err := d.store.Waited(ctx, attempt.ID, call.ID, reason); err != nil {
 			return Result{}, err
 		}
 		return waited, nil
 	}
-	if _, err := d.store.Interrupt(ctx, attempt.ID, call.ID, reason); err != nil {
+	return d.toHuman(ctx, attempt, call, reason)
+}
+
+// toHuman moves the attempt to the human because the stop of the call is not confirmed. The
+// issue gets its label first: while GitHub refuses, nothing is written and the error comes
+// back, and the next check ends the move. The journal then gets, in one transaction, the stage
+// and the HEAD the attempt stood in and the wait for the human with the cause.
+func (d *Dispatcher) toHuman(ctx context.Context, attempt store.Attempt, call store.Call, cause string) (Result, error) {
+	task, err := d.store.TaskByID(ctx, attempt.TaskID)
+	if err != nil {
 		return Result{}, err
 	}
-	return d.needsHuman(ctx, attempt, call, reason)
+	if err := d.github.AddLabels(ctx, d.config.Repo, task.Number, []string{store.LabelNeedsHuman}); err != nil {
+		return Result{}, fmt.Errorf("переход к ожиданию человека не сохранён, задача %d: %w", task.ID, err)
+	}
+	if _, err := d.store.ToHuman(ctx, attempt.ID, call.ID, cause); err != nil {
+		return Result{}, err
+	}
+	return Result{Stage: store.StageNeedsHuman, Reason: cause, SHA: attempt.SHA}, nil
 }
 
 // recoveredDeveloping settles the interrupted first call of the developer: GitHub names the
@@ -227,6 +242,9 @@ func (d *Dispatcher) recoveredDeveloping(ctx context.Context, attempt store.Atte
 		return Result{}, err
 	}
 	const cause = "вызов developer первой выдачи прерван перезапуском КМ: остановка подтверждена сверкой"
+	if err := d.returning(ctx, attempt, recorded); err != nil {
+		return Result{}, err
+	}
 	if err := d.interrupted(ctx, attempt.ID, call, recorded, cause); err != nil {
 		return Result{}, err
 	}
@@ -254,17 +272,34 @@ func (d *Dispatcher) recoveredRework(ctx context.Context, attempt store.Attempt,
 	if err != nil {
 		return Result{}, err
 	}
+	// A call that continues an interrupted rework is no new issue: the rework stays counted once,
+	// however many times the restart cuts the continuation off.
+	continues := false
+	if !recorded {
+		_, err := d.store.PendingResume(ctx, attempt.ID, store.StageRework, runner.RoleDeveloper)
+		continues = err == nil
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return Result{}, err
+		}
+	}
 	reworks, err := d.store.IssuedCalls(ctx, attempt.ID, store.StageRework, runner.RoleDeveloper)
 	if err != nil {
 		return Result{}, err
 	}
-	if !recorded {
+	if !recorded && !continues {
 		reworks++
 	}
-	cause := fmt.Sprintf("вызов доработки %d developer прерван перезапуском КМ: остановка подтверждена сверкой", reworks)
+	what := fmt.Sprintf("вызов доработки %d developer прерван", reworks)
+	if continues {
+		what = fmt.Sprintf("продолжение доработки %d (вызов %d) прервано", reworks, call.ID)
+	}
+	cause := what + " перезапуском КМ: остановка подтверждена сверкой"
 	if current.HeadSHA == attempt.SHA {
-		cause = fmt.Sprintf("доработка %d прервана перезапуском КМ: остановка вызова %d подтверждена сверкой, "+
-			"HEAD PR не изменился, продолжится в той же ветке, PR и сессии", reworks, call.ID)
+		cause = what + fmt.Sprintf(" перезапуском КМ: остановка вызова %d подтверждена сверкой, "+
+			"HEAD PR не изменился, продолжится в той же ветке, PR и сессии", call.ID)
+	}
+	if err := d.returning(ctx, attempt, recorded); err != nil {
+		return Result{}, err
 	}
 	if err := d.interrupted(ctx, attempt.ID, call, recorded, cause); err != nil {
 		return Result{}, err
@@ -296,24 +331,25 @@ func (d *Dispatcher) recoveredReviewing(ctx context.Context, attempt store.Attem
 		return Result{}, err
 	}
 	const cause = "вызов reviewer прерван перезапуском КМ: остановка подтверждена сверкой"
-	if current.HeadSHA != attempt.SHA {
-		if err := d.interrupted(ctx, attempt.ID, call, recorded, cause); err != nil {
+	moved := current.HeadSHA != attempt.SHA
+	var check confirmation
+	if !moved {
+		check, err = d.confirm(ctx, pull, call, attempt.SHA)
+		if err != nil {
 			return Result{}, err
 		}
-		return d.newCycle(ctx, attempt, current, call)
+		if check.pull.HeadSHA != "" && check.pull.HeadSHA != attempt.SHA {
+			moved, current = true, check.pull
+		}
 	}
-	check, err := d.confirm(ctx, pull, call, attempt.SHA)
-	if err != nil {
+	if err := d.returning(ctx, attempt, recorded); err != nil {
 		return Result{}, err
-	}
-	if check.pull.HeadSHA != "" && check.pull.HeadSHA != attempt.SHA {
-		if err := d.interrupted(ctx, attempt.ID, call, recorded, cause); err != nil {
-			return Result{}, err
-		}
-		return d.newCycle(ctx, attempt, check.pull, call)
 	}
 	if err := d.interrupted(ctx, attempt.ID, call, recorded, cause); err != nil {
 		return Result{}, err
+	}
+	if moved {
+		return d.newCycle(ctx, attempt, current, call)
 	}
 	if check.reason == "" {
 		return d.applyVerdict(ctx, attempt, pull, call, check)
@@ -362,6 +398,16 @@ func (d *Dispatcher) formerStage(ctx context.Context, attempt store.Attempt) (st
 	}
 	return "", fmt.Errorf("попытка %d: %w: журнал не называет стадию до ожидания человека",
 		attempt.ID, ErrNoInterruptedCall)
+}
+
+// returning takes the label of the human off the issue of an attempt that comes back from the
+// wait for the human. It is called once every request to GitHub is made: while the label stays,
+// the attempt stays in needs-human, and a later Recheck ends the return.
+func (d *Dispatcher) returning(ctx context.Context, attempt store.Attempt, recorded bool) error {
+	if !recorded {
+		return nil
+	}
+	return d.unlabel(ctx, attempt)
 }
 
 // unlabel takes the label of the human off the issue of the task.

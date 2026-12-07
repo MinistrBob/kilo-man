@@ -41,9 +41,10 @@ type GitHub interface {
 // Roles is what the dispatcher needs from the executor of the roles. Call continues the saved
 // session of the developer and starts the reviewer in a fresh one. Recheck checks the stop of
 // the process of the call: it returns the call in the state CallStopped when the stop is
-// confirmed; an error with store.ErrCallActive or store.ErrNoContainer when the stop is not
-// confirmed and only a human can confirm it; an error with store.ErrRoleRunning when the role
-// still works; and another error when the state of the process did not become known.
+// confirmed and keeps the call stopped in the store with its slot free; an error with
+// store.ErrCallActive or store.ErrNoContainer when the stop is not confirmed and only a human
+// can confirm it; an error with store.ErrRoleRunning when the role still works; and another
+// error when the state of the process did not become known.
 type Roles interface {
 	Assign(ctx context.Context, taskID int64, path, branch string) (store.Workspace, error)
 	Call(ctx context.Context, taskID int64, cmd runner.Command) (store.Call, error)
@@ -247,8 +248,11 @@ func (d *Dispatcher) waitCI(ctx context.Context, attempt store.Attempt) (Result,
 			return Result{}, err
 		}
 		if !free {
-			if _, err := d.setStage(ctx, attempt, store.StageWaitingReview, NoSlot, store.Call{}); err != nil {
-				return Result{}, err
+			// A poll that finds the slot taken again leaves the entry it wrote before.
+			if attempt.Stage != store.StageWaitingReview || attempt.Reason != NoSlot {
+				if _, err := d.setStage(ctx, attempt, store.StageWaitingReview, NoSlot, store.Call{}); err != nil {
+					return Result{}, err
+				}
 			}
 			return Result{Stage: store.StageWaitingReview, Reason: NoSlot, SHA: attempt.SHA}, nil
 		}
@@ -575,7 +579,8 @@ func (d *Dispatcher) issued(ctx context.Context, attempt store.Attempt, what str
 		return store.Call{}, Result{}, err
 	}
 	if call.State != store.CallStopped {
-		done, err := d.needsHuman(ctx, attempt, call, what+" завершён без подтверждения остановки: "+call.Err)
+		// The entry of the interruption lets a later Recheck tell this wait from one for another reason.
+		done, err := d.toHuman(ctx, attempt, call, what+" завершён без подтверждения остановки: "+call.Err)
 		return store.Call{}, done, err
 	}
 	return call, Result{}, nil

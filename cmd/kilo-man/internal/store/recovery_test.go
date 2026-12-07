@@ -156,6 +156,142 @@ func TestInterruptedCallIsJournaledOnceAndItsContinuationIsNotAnIssue(t *testing
 	}
 }
 
+func TestToHumanJournalsTheUnconfirmedStopAndItsWait(t *testing.T) {
+	store, _ := open(t)
+	ctx := context.Background()
+	reserved, err := store.Reserve(ctx, issue("R", "I_1", 1, "Доработка"), 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	attempt := reserved.Attempt.ID
+	if _, err := store.SetStage(ctx, attempt, StageRework, "reviewer: FAIL на aaaa0000", "aaaa0000", 0, ""); err != nil {
+		t.Fatalf("SetStage(rework) error = %v", err)
+	}
+	call, err := store.StartCall(ctx, attempt, "developer", "mark-1")
+	if err != nil {
+		t.Fatalf("StartCall() error = %v", err)
+	}
+	const cause = "сверка после перезапуска: остановка вызова не подтверждена: контейнер работает"
+
+	// Одна транзакция: стадия до сверки в журнале, затем ожидание человека с тем же вызовом.
+	waited, err := store.ToHuman(ctx, attempt, call.ID, cause)
+	if err != nil {
+		t.Fatalf("ToHuman() error = %v", err)
+	}
+	if waited.Stage != StageNeedsHuman || waited.Kind != EventInterrupt || waited.CallID != call.ID ||
+		waited.Role != "developer" || waited.SHA != "aaaa0000" || waited.Reason != cause || waited.ID == 0 {
+		t.Errorf("ToHuman() = %+v; want ожидание человека вида interrupt с вызовом %d", waited, call.ID)
+	}
+	current, err := store.ActiveAttempt(ctx, reserved.Task.ID)
+	if err != nil || current.Stage != StageNeedsHuman || current.Reason != cause || current.SHA != "aaaa0000" {
+		t.Errorf("ActiveAttempt() = %+v, %v; want needs-human на aaaa0000 с причиной сверки", current, err)
+	}
+	events, err := store.Events(ctx, attempt)
+	if err != nil || len(events) != 3 || events[1].Stage != StageRework || events[1].Kind != EventInterrupt ||
+		events[1].CallID != call.ID || events[1].SHA != "aaaa0000" || events[2].Stage != StageNeedsHuman ||
+		events[2].Kind != EventInterrupt || events[2].Reason != cause {
+		t.Errorf("Events() = %+v, %v; want прерывание в rework и ожидание человека вида interrupt", events, err)
+	}
+	if issued, err := store.IssuedCalls(ctx, attempt, StageRework, "developer"); err != nil || issued != 1 {
+		t.Errorf("IssuedCalls(rework, developer) = %d, %v; want 1: прерванная доработка выдана", issued, err)
+	}
+	// Повторная запись того же прерывания отклоняется и ничего не меняет.
+	if again, err := store.ToHuman(ctx, attempt, call.ID, "ещё раз"); !errors.Is(err, ErrInvalid) || again != (Event{}) {
+		t.Errorf("повторный ToHuman() = %+v, %v; want пустая запись и %v", again, err, ErrInvalid)
+	}
+	if got, err := store.ToHuman(ctx, attempt+99, call.ID, cause); !errors.Is(err, ErrNotFound) || got != (Event{}) {
+		t.Errorf("ToHuman(чужая попытка) = %+v, %v; want пустая запись и %v", got, err, ErrNotFound)
+	}
+
+	// Новая причина сверки обновляет ожидание: ещё одна запись needs-human того же вида.
+	const fresh = "сверка после перезапуска: остановка вызова не подтверждена: остались процессы"
+	note, err := store.Waited(ctx, attempt, call.ID, fresh)
+	if err != nil || note.Kind != EventInterrupt || note.Stage != StageNeedsHuman || note.CallID != call.ID {
+		t.Errorf("Waited() = %+v, %v; want запись ожидания вида interrupt с вызовом %d", note, err, call.ID)
+	}
+	if current, err := store.ActiveAttempt(ctx, reserved.Task.ID); err != nil || current.Reason != fresh ||
+		current.Stage != StageNeedsHuman {
+		t.Errorf("ActiveAttempt() после Waited() = %+v, %v; want needs-human с новой причиной", current, err)
+	}
+	if events, err := store.Events(ctx, attempt); err != nil || len(events) != 4 {
+		t.Errorf("Events() = %d записей, %v; want 4", len(events), err)
+	}
+}
+
+func TestPendingResumeStaysOnTheHeadOfTheInterruption(t *testing.T) {
+	store, _ := open(t)
+	ctx := context.Background()
+	reserved, err := store.Reserve(ctx, issue("R", "I_1", 1, "Доработка"), 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	attempt := reserved.Attempt.ID
+	first, err := store.StartCall(ctx, attempt, "developer", "mark-1")
+	if err != nil {
+		t.Fatalf("StartCall() error = %v", err)
+	}
+	first.State = CallStopped
+	if err := store.FinishCall(ctx, first); err != nil {
+		t.Fatalf("FinishCall() error = %v", err)
+	}
+	if _, err := store.SetStage(ctx, attempt, StageRework, "reviewer: FAIL на aaaa0000", "aaaa0000", 0, ""); err != nil {
+		t.Fatalf("SetStage(rework) error = %v", err)
+	}
+	if _, err := store.Interrupt(ctx, attempt, first.ID, "доработка прервана"); err != nil {
+		t.Fatalf("Interrupt() error = %v", err)
+	}
+	// Тот же HEAD: продолжение ждёт вызова.
+	if pending, err := store.PendingResume(ctx, attempt, StageRework, "developer"); err != nil || pending != first.ID {
+		t.Errorf("PendingResume() на прежнем HEAD = %d, %v; want вызов %d", pending, err, first.ID)
+	}
+	// Прерывание продолжения на том же HEAD: оба вызова — одна доработка.
+	second, err := store.StartCall(ctx, attempt, "developer", "mark-2")
+	if err != nil {
+		t.Fatalf("StartCall(продолжение) error = %v", err)
+	}
+	second.State = CallStopped
+	if err := store.FinishCall(ctx, second); err != nil {
+		t.Fatalf("FinishCall(продолжение) error = %v", err)
+	}
+	if _, err := store.Interrupt(ctx, attempt, second.ID, "продолжение доработки прервано"); err != nil {
+		t.Fatalf("Interrupt(продолжение) error = %v", err)
+	}
+	if pending, err := store.PendingResume(ctx, attempt, StageRework, "developer"); err != nil || pending != second.ID {
+		t.Errorf("PendingResume() после прерывания продолжения = %d, %v; want вызов %d", pending, err, second.ID)
+	}
+	if issued, err := store.IssuedCalls(ctx, attempt, StageRework, "developer"); err != nil || issued != 1 {
+		t.Errorf("IssuedCalls(rework, developer) = %d, %v; want 1: продолжение не выдача", issued, err)
+	}
+	// Новый цикл на другом HEAD: прерывание на прежнем HEAD ничего не продолжает.
+	if _, err := store.SetStage(ctx, attempt, StageWaitingPRCI, "новый цикл: HEAD bbbb0000", "bbbb0000", second.ID, "developer"); err != nil {
+		t.Fatalf("SetStage(waiting-pr-ci) error = %v", err)
+	}
+	if _, err := store.SetStage(ctx, attempt, StageRework, "обязательный CI не прошёл на bbbb0000", "bbbb0000", 0, ""); err != nil {
+		t.Fatalf("SetStage(rework на bbbb0000) error = %v", err)
+	}
+	if pending, err := store.PendingResume(ctx, attempt, StageRework, "developer"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("PendingResume() на новом HEAD = %d, %v; want %v", pending, err, ErrNotFound)
+	}
+	// Доработка на новом HEAD — новая выдача, даже если её прервали.
+	third, err := store.StartCall(ctx, attempt, "developer", "mark-3")
+	if err != nil {
+		t.Fatalf("StartCall(доработка 2) error = %v", err)
+	}
+	third.State = CallStopped
+	if err := store.FinishCall(ctx, third); err != nil {
+		t.Fatalf("FinishCall(доработка 2) error = %v", err)
+	}
+	if _, err := store.SetStage(ctx, attempt, StageRework, "выдана доработка 2", "bbbb0000", third.ID, "developer"); err != nil {
+		t.Fatalf("SetStage(выдана доработка 2) error = %v", err)
+	}
+	if issued, err := store.IssuedCalls(ctx, attempt, StageRework, "developer"); err != nil || issued != 2 {
+		t.Errorf("IssuedCalls(rework, developer) = %d, %v; want 2", issued, err)
+	}
+	if pending, err := store.PendingResume(ctx, attempt, StageRework, "developer"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("PendingResume() после выдачи доработки 2 = %d, %v; want %v", pending, err, ErrNotFound)
+	}
+}
+
 // formerRecoverySchema is the schema before the kind of the journal entries existed.
 const formerRecoverySchema = `CREATE TABLE tasks (
 	id         INTEGER PRIMARY KEY,
