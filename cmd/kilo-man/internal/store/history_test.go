@@ -153,12 +153,6 @@ func TestLegacyDatabaseOpensWithStageAndJournal(t *testing.T) {
 	if issued, err := reopened.IssuedCalls(ctx, 1, StageRework, "developer"); err != nil || issued != 0 {
 		t.Errorf("IssuedCalls(rework, developer) = %d, %v; want 0", issued, err)
 	}
-	if last, err := reopened.LastCall(ctx, 1, "developer"); err != nil || last.ID != 1 {
-		t.Errorf("LastCall(developer) = %+v, %v; want вызов 1", last, err)
-	}
-	if _, err := reopened.LastCall(ctx, 1, "reviewer"); !errors.Is(err, ErrNotFound) {
-		t.Errorf("LastCall(reviewer) error = %v; want %v", err, ErrNotFound)
-	}
 }
 
 func TestSetStageJournalsTransitionsWithTheirCall(t *testing.T) {

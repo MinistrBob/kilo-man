@@ -269,16 +269,6 @@ func (s *Store) IssuedCalls(ctx context.Context, attemptID int64, stage, role st
 	return count, nil
 }
 
-// LastCall returns the newest call of the role for the attempt, or ErrNotFound when it has none.
-func (s *Store) LastCall(ctx context.Context, attemptID int64, role string) (Call, error) {
-	call, err := scanCall(s.db.QueryRowContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at
-		FROM calls WHERE attempt_id = ? AND role = ? ORDER BY id DESC LIMIT 1`, attemptID, role))
-	if errors.Is(err, sql.ErrNoRows) {
-		return Call{}, fmt.Errorf("попытка %d, роль %s: %w", attemptID, role, ErrNotFound)
-	}
-	return call, err
-}
-
 // SavePullRequest stores the pull request of the attempt or updates it with the HEAD GitHub
 // reported last. Observing the same pull request again updates its record.
 func (s *Store) SavePullRequest(ctx context.Context, pull PullRequest) error {

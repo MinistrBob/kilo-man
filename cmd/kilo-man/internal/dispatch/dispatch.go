@@ -234,7 +234,7 @@ func (d *Dispatcher) review(ctx context.Context, attempt store.Attempt) (Result,
 	if current.HeadSHA != attempt.SHA {
 		return d.newCycle(ctx, attempt, current, store.Call{})
 	}
-	call, err := d.unverifiedReview(ctx, attempt.ID)
+	call, err := d.unverifiedReview(ctx, attempt)
 	if errors.Is(err, store.ErrNotFound) {
 		task, err := d.store.TaskByID(ctx, attempt.TaskID)
 		if err != nil {
@@ -258,8 +258,9 @@ func (d *Dispatcher) review(ctx context.Context, attempt store.Attempt) (Result,
 		return Result{}, err
 	}
 	if check.pull.HeadSHA != "" && check.pull.HeadSHA != attempt.SHA {
-		// The HEAD moved while the reviewer ran: the verdict of this call is not used.
-		return d.newCycle(ctx, attempt, check.pull, store.Call{})
+		// The HEAD moved while the reviewer ran: the verdict of this call is not used, and the
+		// entry of the new cycle keeps the call so the journal says what became of it.
+		return d.newCycle(ctx, attempt, check.pull, call)
 	}
 	if check.reason != "" {
 		reason := "вердикт reviewer не подтверждён: " + check.reason
@@ -493,23 +494,35 @@ func (d *Dispatcher) needsHuman(ctx context.Context, attempt store.Attempt, call
 	return Result{Stage: store.StageNeedsHuman, Reason: cause, SHA: attempt.SHA}, nil
 }
 
-// unverifiedReview returns the newest call of the reviewer whose verdict is not confirmed yet,
-// or ErrNotFound when every call of the role has its verdict: a new commit needs a new call.
-func (d *Dispatcher) unverifiedReview(ctx context.Context, attemptID int64) (store.Call, error) {
-	call, err := d.store.LastCall(ctx, attemptID, runner.RoleReviewer)
-	if err != nil {
+// unverifiedReview returns the call of the reviewer that the journal of the attempt names for
+// the current commit without a confirmed verdict, or ErrNotFound when the commit has no such
+// call. A call of the reviewer belongs to the commit of the entry of the reviewing stage that
+// names it: a call issued on another commit is not reused, a new commit needs a new call.
+func (d *Dispatcher) unverifiedReview(ctx context.Context, attempt store.Attempt) (store.Call, error) {
+	events, err := d.store.Events(ctx, attempt.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return store.Call{}, err
 	}
-	reviews, err := d.store.Reviews(ctx, attemptID)
+	var issued store.Event
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Stage == store.StageReviewing && events[i].Role == runner.RoleReviewer && events[i].CallID > 0 {
+			issued = events[i]
+			break
+		}
+	}
+	if issued.ID == 0 || issued.SHA != attempt.SHA {
+		return store.Call{}, fmt.Errorf("попытка %d на %s: %w", attempt.ID, attempt.SHA, store.ErrNotFound)
+	}
+	reviews, err := d.store.Reviews(ctx, attempt.ID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return store.Call{}, err
 	}
 	for _, review := range reviews {
-		if review.CallID == call.ID {
-			return store.Call{}, fmt.Errorf("попытка %d: %w", attemptID, store.ErrNotFound)
+		if review.CallID == issued.CallID {
+			return store.Call{}, fmt.Errorf("попытка %d: %w", attempt.ID, store.ErrNotFound)
 		}
 	}
-	return call, nil
+	return d.store.Call(ctx, issued.CallID)
 }
 
 // command is the call of the role in the worktree of the task.

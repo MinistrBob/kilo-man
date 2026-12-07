@@ -14,6 +14,7 @@ import (
 )
 
 const commentB = prURL + "#issuecomment-22"
+const commentC = prURL + "#issuecomment-23"
 
 // head returns a commit identity distinct for n.
 func head(n int) string {
@@ -579,6 +580,21 @@ func TestFollowUpRemarkLandsOnTheOriginalItem(t *testing.T) {
 		}
 	})
 
+	t.Run("number outside the records", func(t *testing.T) {
+		// «URL#7» у комментария с двумя записями не создаёт третью: пункт неоднозначен.
+		f := start(t)
+		followUp(f, c21+"#7 | FIXED | сценарий Y")
+		f.expectStage(store.StageNeedsHuman, headB, "неоднозначные пункты вердикта")
+		byKey, reviews := records(t, f)
+		if x, y := byKey[c21+"#1"], byKey[c21+"#2"]; x.Status != Open || y.Status != Open ||
+			x.ReviewID != reviews[0].ID || y.ReviewID != reviews[0].ID {
+			t.Errorf("X = %+v, Y = %+v; want обе записи прежними, без третьей", x, y)
+		}
+		if roles := f.rolesOfCommands(); strings.Join(roles, " ") != "developer reviewer developer reviewer" || len(f.gh.labels) != 1 {
+			t.Errorf("роли = %q, метки = %v; want без доработки, с меткой needs-human", roles, f.gh.labels)
+		}
+	})
+
 	t.Run("ambiguous link", func(t *testing.T) {
 		f := start(t)
 		followUp(f, c21+" | FIXED | сценарий Y")
@@ -692,6 +708,36 @@ func TestHeadMovedFromTheIssuedOneStartsANewCycle(t *testing.T) {
 		}
 	}
 
+	// secondReview идёт после зелёного CI на B: вызов reviewer на A не переиспользуется —
+	// запускается второй вызов reviewer на B, и его PASS на B подтверждается.
+	secondReview := func(t *testing.T, f *fixture) store.Call {
+		t.Helper()
+		pass := verdictBlock(Pass, headB)
+		f.publishComment(commentC, "IC_CCCC", reviewer, pass, func(call store.Call) time.Time { return call.StartedAt })
+		f.roles.nextOutput = reviewerOutput(pass, commentC)
+		f.step()
+		if roles := f.rolesOfCommands(); strings.Join(roles, " ") != "developer reviewer reviewer" {
+			t.Fatalf("роли = %q; want второй вызов reviewer на B, а не переиспользование вызова на A", roles)
+		}
+		first, second := f.roles.calls[1], f.roles.calls[2]
+		if second.ID == first.ID || second.Role != runner.RoleReviewer ||
+			!strings.Contains(f.roles.commands[2].Message, "HEAD: "+headB) {
+			t.Errorf("вызовы reviewer = %d и %d, команда %+v; want новый вызов на %s", first.ID, second.ID, f.roles.commands[2], headB)
+		}
+		f.expectStage(store.StageReviewed, headB, "reviewer: PASS")
+		reviews, err := f.st.Reviews(ctx, f.attempt.ID)
+		if err != nil || len(reviews) != 1 || reviews[0].SHA != headB || reviews[0].CallID != second.ID || reviews[0].Verdict != Pass {
+			t.Errorf("Reviews() = %+v, %v; want один PASS на %s от второго вызова %d", reviews, err, headB, second.ID)
+		}
+		// Событие нового цикла связано с вызовом, чей вердикт не использован.
+		events, err := f.st.Events(ctx, f.attempt.ID)
+		if err != nil || len(events) < 3 || events[2].Stage != store.StageWaitingPRCI || events[2].SHA != headB ||
+			events[2].CallID != first.ID || events[2].Role != runner.RoleReviewer {
+			t.Errorf("Events()[2] = %+v, %v; want новый цикл на %s с вызовом reviewer %d", events, err, headB, first.ID)
+		}
+		return second
+	}
+
 	t.Run("while the reviewer ran", func(t *testing.T) {
 		// Reviewer запущен на A, но разобрал фактический HEAD B и опубликовал PASS на B.
 		f := newFixture(t, 0)
@@ -700,10 +746,7 @@ func TestHeadMovedFromTheIssuedOneStartsANewCycle(t *testing.T) {
 			publishAndMove(f, commentB, "IC_BBBB", pass)
 		})
 		noVerdict(t, f)
-		if events, err := f.st.Events(ctx, f.attempt.ID); err != nil || events[len(events)-1].CallID != 0 ||
-			events[len(events)-1].SHA != headB {
-			t.Errorf("Events() в конце = %+v, %v; want новый цикл на %s без вызова", events, err, headB)
-		}
+		secondReview(t, f)
 	})
 
 	t.Run("verdict of the issued commit after a push", func(t *testing.T) {
@@ -714,6 +757,8 @@ func TestHeadMovedFromTheIssuedOneStartsANewCycle(t *testing.T) {
 			publishAndMove(f, commentA, "IC_AAAA", pass)
 		})
 		noVerdict(t, f)
+		// Зелёный CI на B: второй reviewer в свежей сессии на B, попытка не застревает в reviewing.
+		secondReview(t, f)
 	})
 
 	t.Run("while the checks ran", func(t *testing.T) {
@@ -735,4 +780,64 @@ func TestHeadMovedFromTheIssuedOneStartsANewCycle(t *testing.T) {
 			t.Errorf("ключ CI = %+v; want %s: B ещё не проверялся", key, headA)
 		}
 	})
+}
+
+func TestMainLineFromFailOnAToPassOnB(t *testing.T) {
+	// FAIL на A с замечанием → доработка → B → зелёный CI → второй reviewer на B → PASS на B
+	// с «URL#1 | FIXED» → reviewed.
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	f.openPull(headA)
+	f.step()
+	f.failOn(headA, commentA)
+	f.pushDuringRework(headB)
+	f.step()
+	f.expectStage(store.StageWaitingPRCI, headB, "")
+
+	fixed := commentA + "#1 | FIXED | тест TestSecond проходит на " + headB
+	pass := verdictBlock(Pass, headB, fixed)
+	f.publishComment(commentB, "IC_BBBB", reviewer, pass, func(call store.Call) time.Time { return call.StartedAt })
+	f.roles.nextOutput = reviewerOutput(pass, commentB)
+	result := f.step()
+	if result.Stage != store.StageReviewed || result.SHA != headB {
+		t.Fatalf("Step() = %+v; want reviewed на %s", result, headB)
+	}
+	if roles := f.rolesOfCommands(); strings.Join(roles, " ") != "developer reviewer developer reviewer" {
+		t.Errorf("роли = %q; want на B новый вызов reviewer, всего два вызова reviewer", roles)
+	}
+	if first, second := f.roles.calls[1], f.roles.calls[3]; first.ID == second.ID ||
+		!strings.Contains(f.roles.commands[3].Message, "HEAD: "+headB) {
+		t.Errorf("вызовы reviewer = %d и %d; want два разных вызова, второй на %s", first.ID, second.ID, headB)
+	}
+	reviews, err := f.st.Reviews(ctx, f.attempt.ID)
+	if err != nil || len(reviews) != 2 || reviews[0].SHA != headA || reviews[0].Verdict != Fail ||
+		reviews[1].SHA != headB || reviews[1].Verdict != Pass || reviews[1].CallID != f.roles.calls[3].ID {
+		t.Errorf("Reviews() = %+v, %v; want FAIL на A и PASS на B от разных вызовов", reviews, err)
+	}
+	remarks, err := f.st.Remarks(ctx, f.attempt.ID)
+	if err != nil || len(remarks) != 1 || remarks[0].Key != commentA+"#1" || remarks[0].Status != Fixed ||
+		remarks[0].SHA != headB || remarks[0].ReviewID != reviews[1].ID {
+		t.Errorf("Remarks() = %+v, %v; want прежняя запись %s#1 со статусом FIXED от ревью на B", remarks, err, commentA)
+	}
+	var stages, commits []string
+	for _, event := range events(t, f) {
+		stages = append(stages, event.Stage)
+		commits = append(commits, event.SHA)
+	}
+	if want := strings.Join([]string{store.StageWaitingPRCI, store.StageReviewing, store.StageRework, store.StageRework,
+		store.StageWaitingPRCI, store.StageReviewing, store.StageReviewed}, " "); strings.Join(stages, " ") != want {
+		t.Errorf("стадии = %q; want %q", stages, want)
+	}
+	if want := strings.Join([]string{headA, headA, headA, headA, headB, headB, headB}, " "); strings.Join(commits, " ") != want {
+		t.Errorf("коммиты = %q; want A до доработки и B после неё", commits)
+	}
+}
+
+func events(t *testing.T, f *fixture) []store.Event {
+	t.Helper()
+	list, err := f.st.Events(context.Background(), f.attempt.ID)
+	if err != nil {
+		t.Fatalf("Events() error = %v", err)
+	}
+	return list
 }

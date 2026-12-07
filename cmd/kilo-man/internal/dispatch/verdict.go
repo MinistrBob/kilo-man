@@ -260,9 +260,10 @@ func itemNumber(text string) (int, bool) {
 
 // remarkKeys gives every remark of the verdict the key of the record it belongs to. A new
 // item gets the comment of the verdict with its number there. An item of an earlier comment
-// gets that comment with the number its source names, or the one record of the comment when
-// the source names none. An item whose source leads to no single record, or to the record of
-// another item of the same verdict, is ambiguous: nothing of the verdict is applied to remarks.
+// gets the record of that comment with the number its source names, or the one record of the
+// comment when the source names none. An item whose source leads to no single record — a
+// number outside the records of the comment included — or to the record of another item of the
+// same verdict is ambiguous: nothing of the verdict is applied to remarks.
 func remarkKeys(remarks []Remark, comment string, stored []store.Remark) (keys []string, ambiguous []Remark) {
 	keys = make([]string, len(remarks))
 	taken := map[string]bool{}
@@ -273,7 +274,11 @@ func remarkKeys(remarks []Remark, comment string, stored []store.Remark) (keys [
 		case ref.fresh:
 			key = fmt.Sprintf("%s#%d", comment, remark.Number)
 		case ref.number > 0:
-			key = fmt.Sprintf("%s#%d", ref.link, ref.number)
+			for _, saved := range stored {
+				if saved.Key == fmt.Sprintf("%s#%d", ref.link, ref.number) {
+					key = saved.Key
+				}
+			}
 		case ref.link != "":
 			found := []string{}
 			for _, saved := range stored {

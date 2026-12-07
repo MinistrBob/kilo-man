@@ -140,9 +140,8 @@ func TestLastCommentLinkOfTheOutputNamesTheVerdictComment(t *testing.T) {
 
 func TestConfirmedFailSavesVerdictWithRemarksAndGoesToRework(t *testing.T) {
 	f := newFixture(t, 0)
-	const earlier = "https://github.com/example/tp/pull/7#issuecomment-9"
-	// Явный номер исходного пункта: ключ строится по нему, а не по номеру в новом вердикте.
-	fail := verdictBlock(Fail, headA, remarkScenario, earlier+"#2 | FIXED | тест TestSecond проходит на "+headA)
+	// Два новых пункта одного комментария вердикта: ключи — комментарий и номер в нём.
+	fail := verdictBlock(Fail, headA, remarkScenario, "«новое» | FIXED | тест TestSecond проходит на "+headA)
 	result := f.reviewing(reviewerOutput(fail, commentA), func() {
 		f.publishComment(commentA, "IC_kwDAAA", reviewer, fail, func(call store.Call) time.Time { return call.StartedAt })
 	})
@@ -174,11 +173,11 @@ func TestConfirmedFailSavesVerdictWithRemarksAndGoesToRework(t *testing.T) {
 	}
 	if got := byKey[commentA+"#1"]; got.Scenario != "при повторном запуске создаётся вторая запись" ||
 		got.Status != Open || got.SHA != headA || got.ReviewID != review.ID || got.UpdatedAt.IsZero() {
-		t.Errorf("замечание «новое» = %+v; want ключ %s#1, OPEN на %s, ревью %d", got, commentA, headA, review.ID)
+		t.Errorf("замечание 1 = %+v; want ключ %s#1, OPEN на %s, ревью %d", got, commentA, headA, review.ID)
 	}
-	if got := byKey[earlier+"#2"]; got.Scenario != "тест TestSecond проходит на "+headA ||
+	if got := byKey[commentA+"#2"]; got.Scenario != "тест TestSecond проходит на "+headA ||
 		got.Status != Fixed || got.SHA != headA || got.ReviewID != review.ID {
-		t.Errorf("замечание со ссылкой = %+v; want ключ %s#2, FIXED", got, earlier)
+		t.Errorf("замечание 2 = %+v; want ключ %s#2, FIXED", got, commentA)
 	}
 	events, err := f.st.Events(ctx, f.attempt.ID)
 	if err != nil || len(events) != 3 {
@@ -325,11 +324,19 @@ func TestRemarkKeysFollowTheOriginalItem(t *testing.T) {
 	for _, remarks := range [][]Remark{
 		{{Number: 1, Source: c21}},
 		{{Number: 1, Source: "к тесту"}},
+		{{Number: 1, Source: c9 + "#1"}},
 		{{Number: 1, Source: c21 + "#1"}, {Number: 2, Source: c21 + "#1"}},
 	} {
-		if _, ambiguous := remarkKeys(remarks, c9, nil); len(ambiguous) == 0 {
+		if _, ambiguous := remarkKeys(remarks, c30, nil); len(ambiguous) == 0 {
 			t.Errorf("remarkKeys(%+v) без неоднозначных; want неоднозначный пункт", remarks)
 		}
+	}
+	// Явный номер вне записей комментария не создаёт третью запись: пункт неоднозначен.
+	if _, ambiguous := remarkKeys([]Remark{{Number: 1, Source: c21 + "#7"}}, c30, two); len(ambiguous) != 1 {
+		t.Errorf("remarkKeys(номер вне записей): неоднозначные %+v; want один неоднозначный пункт", ambiguous)
+	}
+	if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: c21 + "#2"}}, c30, two); len(ambiguous) != 0 || keys[0] != c21+"#2" {
+		t.Errorf("remarkKeys(номер в записях) = %q, %+v; want %s#2", keys, ambiguous, c21)
 	}
 }
 
