@@ -125,7 +125,7 @@ func (c *Calls) Call(ctx context.Context, taskID int64, cmd Command) (store.Call
 		return store.Call{}, err
 	}
 	if c.containers != nil {
-		return c.callInContainer(ctx, taskID, attempt.ID, cmd, session, took)
+		return c.callsInContainer(ctx, taskID, attempt.ID, cmd, session, took)
 	}
 	for {
 		call, outcome, err := c.start(ctx, attempt.ID, cmd, session)

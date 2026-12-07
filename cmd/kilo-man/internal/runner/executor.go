@@ -25,13 +25,15 @@ type CallRequest struct {
 
 // CallState is what the executor knows about one call: the answer to every request. The state is
 // active while the call runs, stopped when its processes are confirmed stopped and unknown when
-// the executor could not confirm the stop.
+// the executor could not confirm the stop. SessionUnavailable tells the saved session was not
+// continued: the call ended before a single event, so the coordinator starts a new call.
 type CallState struct {
-	ID      int64  `json:"id"`
-	State   string `json:"state"`
-	Session string `json:"session"`
-	Error   string `json:"error"`
-	Output  string `json:"output"` // path of the full output of the call
+	ID                 int64  `json:"id"`
+	State              string `json:"state"`
+	Session            string `json:"session"`
+	Error              string `json:"error"`
+	Output             string `json:"output"` // path of the full output of the call
+	SessionUnavailable bool   `json:"sessionUnavailable"`
 }
 
 // Executor serves the internal HTTP interface of the executor: it starts the calls of the roles
@@ -169,7 +171,9 @@ func (e *Executor) run(call *execCall, ctx context.Context) {
 		unavailable := session != "" && outcome.Session == "" && outcome.Stopped && !outcome.TimedOut && outcome.Err != ""
 		switch {
 		case unavailable:
-			final.State, final.Error = store.CallStopped, "сессия "+session+" недоступна: "+outcome.Err
+			// Without a single event the saved session was not continued: the call ended before
+			// the model, and the coordinator starts a new call of the role without the session.
+			final.State, final.Error, final.SessionUnavailable = store.CallStopped, "сессия "+session+" недоступна: "+outcome.Err, true
 		default:
 			final.State, final.Error = state(outcome.Stopped), outcome.Err
 		}

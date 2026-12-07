@@ -302,6 +302,33 @@ func (f *executorFixture) runs() int {
 	return runs
 }
 
+func TestExecutorReportsUnavailableSessionApartFromTheReason(t *testing.T) {
+	f := newExecutorFixture(t)
+	ctx := context.Background()
+
+	// The saved session is not continued: the call ends before a single event and says so by
+	// its own field, not only by the text of the reason.
+	scenario(t, f.dir, "lost", "yes")
+	lost := f.request(7)
+	lost.Command.Session = "ses_lost"
+	if _, err := f.client.Start(ctx, lost); err != nil {
+		t.Fatalf("Start(7) error = %v", err)
+	}
+	if final := awaitState(t, f.client, 7, store.CallActive); final.State != store.CallStopped ||
+		!final.SessionUnavailable || final.Session != "" ||
+		!strings.Contains(final.Error, "сессия ses_lost недоступна") {
+		t.Errorf("State(7) = %+v; want остановленный вызов с sessionUnavailable и причиной", final)
+	}
+
+	// A call in a fresh session does not carry the field.
+	scenario(t, f.dir, "lost", "")
+	f.start(8)
+	if final := awaitState(t, f.client, 8, store.CallActive); final.State != store.CallStopped ||
+		final.SessionUnavailable || !strings.HasPrefix(final.Session, "ses_") {
+		t.Errorf("State(8) = %+v; want остановленный вызов с новой сессией без sessionUnavailable", final)
+	}
+}
+
 func TestExecutorEndsCallWithoutProcessWhenWorkspaceOrProfileFails(t *testing.T) {
 	f := newExecutorFixture(t)
 	ctx := context.Background()

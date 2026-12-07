@@ -51,21 +51,49 @@ func NewContainerCalls(st *store.Store, containers Containers, executor Executor
 	return calls, nil
 }
 
-// callInContainer runs the call through the executor in the container of the call. The call is
-// recorded first. Then the container is created and started, the executor gets the call and
-// reports its end within the timeout of the command and a margin, the call is stopped in the
-// executor whatever came of it, and the container is killed and inspected. The stop is
-// confirmed only by the inspection (haltContainer). While the container runs or Docker cannot
-// tell, the call stays unknown and keeps the slot and the worktree.
-func (c *Calls) callInContainer(ctx context.Context, taskID, attemptID int64, cmd Command, session string,
+// callsInContainer runs the call in the container of the call and, when the executor reports the
+// saved session unavailable, repeats the call of the same role without a session in the former
+// worktree with the same message, as the local mode does. Every call gets its own container: the
+// stop of the one before is confirmed by its inspection before the next one starts. The slot of
+// the attempt is released once every call is confirmed stopped.
+func (c *Calls) callsInContainer(ctx context.Context, taskID, attemptID int64, cmd Command, session string,
 	took bool) (store.Call, error) {
+	var call store.Call
+	for {
+		var unavailable bool
+		var err error
+		if call, unavailable, err = c.callInContainer(ctx, taskID, attemptID, cmd, session, took); err != nil ||
+			call.State != store.CallStopped {
+			return call, err
+		}
+		if !unavailable {
+			break
+		}
+		session = "" // the new call of the same role gets the former worktree and the same message
+	}
+	// The slot stayed with the attempt through every call of the role.
+	if err := c.store.ReleaseSlot(ctx, attemptID); err != nil {
+		return call, err
+	}
+	return call, nil
+}
+
+// callInContainer runs one call through the executor in the container of the call and records
+// it. The call is recorded first. Then the container is created and started, the executor gets
+// the call and reports its end within the timeout of the command and a margin, the call is
+// stopped in the executor whatever came of it, and the container is killed and inspected. The
+// stop is confirmed only by the inspection (haltContainer). While the container runs or Docker
+// cannot tell, the call stays unknown and keeps the slot and the worktree. unavailable reports
+// that the executor could not continue the saved session; the slot stays for a repeated call.
+func (c *Calls) callInContainer(ctx context.Context, taskID, attemptID int64, cmd Command, session string,
+	took bool) (call store.Call, unavailable bool, err error) {
 	mark, err := newMark()
 	if err != nil {
-		return store.Call{}, c.giveBack(ctx, attemptID, took, err)
+		return store.Call{}, false, c.giveBack(ctx, attemptID, took, err)
 	}
-	call, err := c.startCall(ctx, attemptID, cmd.Role, mark)
+	call, err = c.startCall(ctx, attemptID, cmd.Role, mark)
 	if err != nil {
-		return store.Call{}, c.giveBack(ctx, attemptID, took, err)
+		return store.Call{}, false, c.giveBack(ctx, attemptID, took, err)
 	}
 	reported, notes := c.runInContainer(ctx, call.ID, mark, attemptID, cmd, session)
 	confirmed, verdict := c.haltContainer(ctx, call.ID)
@@ -85,25 +113,18 @@ func (c *Calls) callInContainer(ctx context.Context, taskID, attemptID int64, cm
 		_ = c.containers.Remove(ctx, ContainerName(call.ID))
 	}
 	if err := c.store.FinishCall(ctx, call); err != nil {
-		return call, err
+		return call, false, err
 	}
-	return c.keep(ctx, taskID, call)
-}
-
-// keep saves what the ended call leaves: the session of the role and, once its stop is
-// confirmed, the slot of the attempt.
-func (c *Calls) keep(ctx context.Context, taskID int64, call store.Call) (store.Call, error) {
 	if call.Session != "" {
 		if err := c.store.SaveSession(ctx, taskID, call.Role, call.Session); err != nil {
-			return call, err
+			return call, false, err
 		}
 	}
-	if call.State == store.CallStopped {
-		if err := c.store.ReleaseSlot(ctx, call.AttemptID); err != nil {
-			return call, err
-		}
+	recorded, err := c.store.Call(ctx, call.ID)
+	if err != nil {
+		return call, false, err
 	}
-	return c.store.Call(ctx, call.ID)
+	return recorded, confirmed && reported.SessionUnavailable, nil
 }
 
 // runInContainer creates and starts the container of the call and runs the call in its executor.
@@ -247,8 +268,12 @@ func (c *Calls) Recheck(ctx context.Context, call store.Call) (store.Call, error
 		return call, nil
 	}
 	if c.containers == nil {
-		return call, fmt.Errorf("%w: остановка вызова %d не подтверждена повторной сверкой%s",
-			ErrNoContainer, call.ID, waiting)
+		reason := withoutWaiting(call.Err)
+		if reason == "" {
+			reason = "состояние вызова " + call.State
+		}
+		return call, fmt.Errorf("%w: повторная сверка без контейнера ничего не подтверждает: %s%s",
+			ErrNoContainer, reason, waiting)
 	}
 	var notes []string
 	if call.State == store.CallActive {

@@ -755,3 +755,62 @@ func TestRecheckConfirmsNothingWithoutContainer(t *testing.T) {
 		t.Errorf("слот = %+v, %v; want удержанный %d", slot, err, f.reserved.Slot.Number)
 	}
 }
+
+func TestContainerCallRepeatsWithoutSessionWhenSavedSessionIsUnavailable(t *testing.T) {
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	task := f.reserved.Task.ID
+	if first, err := f.calls.Call(ctx, task, f.command); err != nil || first.Session != "ses_executor" {
+		t.Fatalf("Call() = %+v, %v; want первый вызов с сессией ses_executor", first, err)
+	}
+	const lost = "сессия ses_executor недоступна: kilo run завершился с кодом возврата 1 без подробностей"
+	posts := 0
+	f.executor.onStart = func() { // runs under the lock of the stand-in
+		posts++
+		if posts == 1 {
+			f.executor.final = CallState{ID: 2, State: store.CallStopped, SessionUnavailable: true, Error: lost}
+			return
+		}
+		f.executor.final = CallState{ID: 3, State: store.CallStopped, Session: "ses_fresh",
+			Output: "/var/log/kilo-man/call-3.log"}
+	}
+
+	// The rework continues the saved session; the executor cannot: the same role runs again in a
+	// new call without the session, with the former worktree and the same message.
+	rework := f.command
+	rework.Message = "Доработка по замечанию"
+	second, err := f.calls.Call(ctx, task, rework)
+	if err != nil || second.ID != 3 || second.State != store.CallStopped || second.Err != "" ||
+		second.Session != "ses_fresh" {
+		t.Fatalf("Call() при недоступной сессии = %+v, %v; want новый вызов 3 с новой сессией", second, err)
+	}
+	if first, err := f.store.Call(ctx, 2); err != nil || first.State != store.CallStopped || first.Err != lost {
+		t.Errorf("вызов в недоступной сессии = %+v, %v; want остановленный вызов с причиной %q", first, err, lost)
+	}
+	requests := f.executor.started()
+	if len(requests) != 3 || requests[1].Command.Session != "ses_executor" ||
+		requests[1].Command.Message != rework.Message || requests[2].ID != 3 ||
+		requests[2].Command.Session != "" || requests[2].Command.Message != rework.Message ||
+		requests[2].Command.Role != RoleDeveloper || requests[2].Mark == requests[1].Mark {
+		t.Errorf("запросы к исполнителю = %+v; want продолжение сессии, затем новый вызов без сессии", requests)
+	}
+	// Every call gets its own container, and the one before is gone before the next starts.
+	events := f.containers.asked()
+	position := func(event string) int {
+		for i, candidate := range events {
+			if candidate == event {
+				return i
+			}
+		}
+		return -1
+	}
+	if position("remove kilo-man-call-2") < 0 || position("create kilo-man-call-3") < 0 ||
+		position("remove kilo-man-call-2") > position("create kilo-man-call-3") {
+		t.Errorf("обращения к Docker = %q; want контейнер вызова 2 убран до контейнера вызова 3", events)
+	}
+	if saved, err := f.store.Session(ctx, task, RoleDeveloper); err != nil || saved.ID != "ses_fresh" {
+		t.Errorf("Session(developer) = %+v, %v; want ses_fresh", saved, err)
+	}
+	f.slotFree()
+	f.ranByNobody()
+}
