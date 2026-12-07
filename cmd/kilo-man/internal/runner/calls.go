@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
@@ -171,7 +172,8 @@ func (c *Calls) start(ctx context.Context, attemptID int64, cmd Command, session
 }
 
 // confirm re-checks the stop of the unconfirmed call in the worktree. Without its processes the
-// call becomes stopped and the slot of its attempt is released; otherwise the call stays as it is.
+// call becomes stopped with the reason of the confirmation and the slot of its attempt is
+// released; otherwise the call stays as it is.
 func (c *Calls) confirm(ctx context.Context, call store.Call, worktree string) error {
 	found, err := remaining(call.Mark, worktree)
 	if err != nil {
@@ -181,6 +183,7 @@ func (c *Calls) confirm(ctx context.Context, call store.Call, worktree string) e
 		return fmt.Errorf("вызов %d не остановлен, остались процессы вызова %s", call.ID, list(found))
 	}
 	call.State = store.CallStopped
+	call.Err = strings.TrimSuffix(call.Err, waiting) + confirmedByCheck
 	if err := c.store.FinishCall(ctx, call); err != nil {
 		return err
 	}

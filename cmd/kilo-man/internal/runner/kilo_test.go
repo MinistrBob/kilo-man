@@ -157,15 +157,24 @@ func fakeRun(dir string, args []string) int {
 	if mode := setting(dir, "mode"); mode != "" {
 		name := "heartbeat"
 		var env []string
+		var stdio bool
 		switch mode {
 		case "setsid":
 			name = "escape"
+		case "hold":
+			// Escape and keep the output of the stand-in: the pipe stays open.
+			name, stdio = "escape", true
 		case "vanish":
 			// Escape and drop the environment: no mark of the call remains.
 			name, env = "escape", []string{"KILO_TEST_CLI=" + dir}
+		case "vanish-hold":
+			name, env, stdio = "escape", []string{"KILO_TEST_CLI=" + dir}, true
 		}
 		child := exec.Command(os.Args[0], "-test.run=^TestKiloCLI$", "--", name)
 		child.Env = env
+		if stdio {
+			child.Stdout, child.Stderr = os.Stdout, os.Stderr
+		}
 		if err := child.Start(); err != nil {
 			return 98
 		}
@@ -405,6 +414,108 @@ func TestRunCannotSeeDescendantThatLeftGroupDirectoryAndEnvironment(t *testing.T
 	if !outcome.Stopped || !outcome.TimedOut || outcome.Err != "превышен таймаут вызова: процесс и его потомки остановлены" {
 		t.Errorf("Run() = %+v; want подтверждённая остановка, потомок не виден", outcome)
 	}
+}
+
+func TestRunReturnsWhileDescendantKeepsTheOutputPipes(t *testing.T) {
+	dir := fakeKilo(t)
+	scenario(t, dir, "mode", "hold")
+	stopEscaped(t, dir)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	var output bytes.Buffer
+	got := bounded(t, 15*time.Second, func() outcomeOf {
+		outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(ctx, testMark, dir, []string{"run", "--format", "json"}, &output)
+		return outcomeOf{outcome: outcome, err: err}
+	})
+	if got.err != nil {
+		t.Fatalf("Run() error = %v", got.err)
+	}
+	pid := escaped(t, dir)
+	if !got.outcome.TimedOut || got.outcome.Stopped || !strings.Contains(got.outcome.Err, "не подтверждена") ||
+		!strings.Contains(got.outcome.Err, fmt.Sprintf("pid %d", pid)) {
+		t.Errorf("Run() = %+v; want таймаут без подтверждения остановки, потомок %d держит вывод", got.outcome, pid)
+	}
+	assertRunning(t, dir)
+}
+
+func TestRunSeesDescendantOnlyByTheOutputItKeeps(t *testing.T) {
+	dir := fakeKilo(t)
+	scenario(t, dir, "mode", "vanish-hold")
+	stopEscaped(t, dir)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	var output bytes.Buffer
+	got := bounded(t, 15*time.Second, func() outcomeOf {
+		outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(ctx, testMark, dir, []string{"run", "--format", "json"}, &output)
+		return outcomeOf{outcome: outcome, err: err}
+	})
+	if got.err != nil {
+		t.Fatalf("Run() error = %v", got.err)
+	}
+	// The descendant is invisible in /proc but keeps the output: the stop stays unconfirmed.
+	if !got.outcome.TimedOut || got.outcome.Stopped || !strings.Contains(got.outcome.Err, "держат каналы вывода") ||
+		!strings.Contains(got.outcome.Err, "ждёт решения человека") {
+		t.Errorf("Run() = %+v; want таймаут без подтверждения остановки из-за открытого вывода", got.outcome)
+	}
+	assertRunning(t, dir)
+}
+
+func TestEnvironmentCarriesOnlyTheMarkOfTheCall(t *testing.T) {
+	t.Setenv(CallMark, "mark-of-another-call")
+	t.Setenv("KILO_MAN_TEST_VALUE", "kept")
+	marks, kept := 0, false
+	for _, entry := range environment("mark") {
+		switch entry {
+		case CallMark + "=mark":
+			marks++
+		case "KILO_MAN_TEST_VALUE=kept":
+			kept = true
+		}
+		if strings.HasPrefix(entry, CallMark+"=") && entry != CallMark+"=mark" {
+			t.Errorf("environment() держит прежнюю метку %q", entry)
+		}
+	}
+	if marks != 1 || !kept {
+		t.Errorf("environment(): меток вызова %d, прочие переменные сохранены %t; want одна метка и прежние переменные", marks, kept)
+	}
+}
+
+// outcomeOf carries the result of Run through bounded.
+type outcomeOf struct {
+	outcome Outcome
+	err     error
+}
+
+// bounded runs the call in its own goroutine and fails the test when it does not return within
+// the bound: a hang must be reported, not waited for.
+func bounded[T any](t *testing.T, bound time.Duration, call func() T) T {
+	t.Helper()
+	done := make(chan T, 1)
+	go func() { done <- call() }()
+	select {
+	case value := <-done:
+		return value
+	case <-time.After(bound):
+		var zero T
+		t.Fatalf("вызов не вернулся за %s", bound)
+		return zero
+	}
+}
+
+// stopEscaped stops the descendant of the stand-in after the test even when the test fails
+// before the pid has been read.
+func stopEscaped(t *testing.T, dir string) {
+	t.Cleanup(func() {
+		content, err := os.ReadFile(filepath.Join(dir, "pids"))
+		if err != nil {
+			return
+		}
+		if pid, err := strconv.Atoi(string(content)); err == nil {
+			syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
 }
 
 // assertStopped checks that the descendant the stand-in started has stopped.

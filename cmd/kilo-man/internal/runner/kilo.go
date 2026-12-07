@@ -110,22 +110,36 @@ func runArgs(cmd Command, session string) []string {
 // the process. The mark of the call travels to every process the call starts in its environment.
 // The process leads its own process group: when ctx ends first or the process leaves descendants
 // behind, the whole group is killed. The stop is confirmed only when the process has been waited
-// for, the group kill has not failed and no process of the call remains in the system.
+// for, the group kill has not failed, the output of the call has ended and no process of the
+// call remains in the system.
 func (k *Kilo) Run(ctx context.Context, mark, dir string, args []string, output io.Writer) (Outcome, error) {
 	if err := ctx.Err(); err != nil {
 		return Outcome{}, fmt.Errorf("kilo run не начат: %w", err)
 	}
 	track := &events{}
+	// Both streams go through one pipe of the runner. The process gets the write end as a file, so
+	// os/exec copies nothing and Wait ends with the process; a descendant that keeps the write
+	// end is noticed by the end of the stream that does not come.
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return Outcome{}, fmt.Errorf("канал вывода: %w", err)
+	}
+	defer reader.Close()
 	cmd := exec.Command(k.path, args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), CallMark+"="+mark)
-	// One writer for both streams keeps the full output in order and lets one goroutine copy it.
-	sink := io.MultiWriter(output, track)
-	cmd.Stdout, cmd.Stderr = sink, sink
+	cmd.Env = environment(mark)
+	cmd.Stdout, cmd.Stderr = writer, writer
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
+		writer.Close()
 		return Outcome{}, fmt.Errorf("запуск Kilo CLI: %w", err)
 	}
+	writer.Close() // the runner holds no write end: the stream ends with the processes of the call
+	copied := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.MultiWriter(output, track), reader)
+		close(copied)
+	}()
 	group := -cmd.Process.Pid
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
@@ -149,26 +163,69 @@ func (k *Kilo) Run(ctx context.Context, mark, dir string, args []string, output 
 	if waited != nil && !errors.As(waited, &exit) {
 		outcome.Stopped = false // the process could not be waited for, its state is unknown
 	}
+	held := awaitOutput(copied, reader)
 	track.flush()
 	outcome.Session = track.session
 	outcome.Err = failure(track.errs, waited, outcome)
 	if outcome.Stopped {
-		// A process that left the group survives its kill: the call stays unconfirmed while it lives.
+		// A process that left the group survives its kill: the call stays unconfirmed while it
+		// lives or keeps the output of the call open.
 		found, err := remaining(mark, dir)
 		switch {
 		case err != nil:
 			outcome.Stopped = false
-			outcome.Err = "остановка процесса и его потомков не подтверждена: " + err.Error()
-		case len(found) > 0:
+			outcome.Err = "остановка процесса и его потомков не подтверждена: " + err.Error() + waiting
+		case len(found) > 0 || held:
 			outcome.Stopped = false
-			outcome.Err = "остановка процесса и его потомков не подтверждена: остались процессы вызова " +
-				list(found) + ". Задача ждёт решения человека"
+			outcome.Err = "остановка процесса и его потомков не подтверждена: " + leftOver(found, held) + waiting
 			if outcome.TimedOut {
 				outcome.Err = "превышен таймаут вызова, " + outcome.Err
 			}
 		}
 	}
 	return outcome, nil
+}
+
+// pipesDelay bounds the wait for the end of the output after the process has exited.
+const pipesDelay = 2 * time.Second
+
+// awaitOutput gives the processes of the call the time to close the output pipe and returns
+// whether one of them still holds it. The copying has ended when the function returns.
+func awaitOutput(copied <-chan struct{}, reader io.Closer) bool {
+	timer := time.NewTimer(pipesDelay)
+	defer timer.Stop()
+	select {
+	case <-copied:
+		return false
+	case <-timer.C:
+		reader.Close()
+		<-copied
+		return true
+	}
+}
+
+// leftOver names what keeps the stop of the call unconfirmed.
+func leftOver(found []leftover, held bool) string {
+	switch {
+	case len(found) == 0:
+		return "процессы вызова держат каналы вывода"
+	case !held:
+		return "остались процессы вызова " + list(found)
+	}
+	return "остались процессы вызова " + list(found) + ", они держат каналы вывода"
+}
+
+// environment returns the environment of the call with the mark of the call as its only one: a
+// runner started inside another call of Kilo must not pass the mark of that call on.
+func environment(mark string) []string {
+	entry := CallMark + "="
+	env := make([]string, 0, len(os.Environ())+1)
+	for _, value := range os.Environ() {
+		if !strings.HasPrefix(value, entry) {
+			env = append(env, value)
+		}
+	}
+	return append(env, entry+mark)
 }
 
 // killGroup sends SIGKILL to the process group. A group that no longer exists is already stopped.

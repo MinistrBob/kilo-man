@@ -14,6 +14,12 @@ import (
 // the call starts, unless a process drops its environment.
 const CallMark = "KILO_MAN_CALL"
 
+// waiting ends the reason of a call whose stop could not be confirmed.
+const waiting = ". Задача ждёт решения человека"
+
+// confirmedByCheck ends the reason of a call whose stop a later check has confirmed.
+const confirmedByCheck = ". Остановка подтверждена повторной сверкой"
+
 // leftover is a process of the call that is still running after the end of the call.
 type leftover struct {
 	pid int

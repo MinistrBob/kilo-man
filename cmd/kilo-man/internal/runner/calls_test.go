@@ -304,68 +304,86 @@ func TestCallReleasesSlotAfterConfirmedTimeout(t *testing.T) {
 }
 
 func TestCallKeepsSlotAndWorktreeWhileDescendantLeftTheGroupLives(t *testing.T) {
-	f := newFixture(t, 1)
-	ctx := context.Background()
-	task, attempt := f.reserved.Task.ID, f.reserved.Attempt.ID
-	scenario(t, f.dir, "mode", "setsid")
-	slow := f.command
-	slow.Timeout = 2 * time.Second
+	// hold: the descendant also keeps the output of the call, so the call must not wait for it.
+	for _, mode := range []string{"setsid", "hold"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFixture(t, 1)
+			ctx := context.Background()
+			task, attempt := f.reserved.Task.ID, f.reserved.Attempt.ID
+			scenario(t, f.dir, "mode", mode)
+			slow := f.command
+			slow.Timeout = 2 * time.Second
 
-	timed, err := f.calls.Call(ctx, task, slow)
-	if err != nil {
-		t.Fatalf("Call() по таймауту error = %v", err)
-	}
-	if timed.State != store.CallUnknown || !strings.Contains(timed.Err, "превышен таймаут") ||
-		!strings.Contains(timed.Err, "не подтверждена") || !strings.Contains(timed.Err, "ждёт решения человека") {
-		t.Errorf("Call() по таймауту = %+v; want неизвестное состояние, задача ждёт решения человека", timed)
-	}
-	pid := escaped(t, f.dir)
-	if !strings.Contains(timed.Err, fmt.Sprintf("pid %d", pid)) {
-		t.Errorf("причина %q не называет оставшийся процесс %d", timed.Err, pid)
-	}
-	if slot, err := f.store.Slot(ctx, attempt); err != nil || slot.Number != f.reserved.Slot.Number {
-		t.Errorf("слот = %+v, %v; want удержанный %d", slot, err, f.reserved.Slot.Number)
-	}
-	assertRunning(t, f.dir)
+			stopEscaped(t, f.dir)
+			got := bounded(t, 20*time.Second, func() callOf {
+				call, err := f.calls.Call(ctx, task, slow)
+				return callOf{call: call, err: err}
+			})
+			timed, err := got.call, got.err
+			if err != nil {
+				t.Fatalf("Call() по таймауту error = %v", err)
+			}
+			if timed.State != store.CallUnknown || !strings.Contains(timed.Err, "превышен таймаут") ||
+				!strings.Contains(timed.Err, "не подтверждена") || !strings.Contains(timed.Err, "ждёт решения человека") {
+				t.Errorf("Call() по таймауту = %+v; want неизвестное состояние, задача ждёт решения человека", timed)
+			}
+			pid := escaped(t, f.dir)
+			if !strings.Contains(timed.Err, fmt.Sprintf("pid %d", pid)) {
+				t.Errorf("причина %q не называет оставшийся процесс %d", timed.Err, pid)
+			}
+			if slot, err := f.store.Slot(ctx, attempt); err != nil || slot.Number != f.reserved.Slot.Number {
+				t.Errorf("слот = %+v, %v; want удержанный %d", slot, err, f.reserved.Slot.Number)
+			}
+			assertRunning(t, f.dir)
 
-	// Пока потомок жив, следующий вызов не получает ни слот, ни worktree.
-	scenario(t, f.dir, "mode", "")
-	runs := len(f.runs())
-	for round := 0; round < 2; round++ {
-		next, err := f.calls.Call(ctx, task, f.command)
-		if !errors.Is(err, store.ErrCallActive) || !strings.Contains(err.Error(), fmt.Sprintf("pid %d", pid)) {
-			t.Errorf("Call() при живом потомке = %+v, %v; want %v с pid потомка", next, err, store.ErrCallActive)
-		}
-	}
-	if got := len(f.runs()); got != runs {
-		t.Errorf("при живом потомке запущено %d новых вызовов CLI; want 0", got-runs)
-	}
-	if stored, err := f.store.Call(ctx, timed.ID); err != nil || stored.State != store.CallUnknown {
-		t.Errorf("Call() прежнего вызова = %+v, %v; want неизвестное состояние", stored, err)
-	}
-	if _, err := f.store.Slot(ctx, attempt); err != nil {
-		t.Errorf("слот не удержан при живом потомке: %v", err)
-	}
+			// Пока потомок жив, следующий вызов не получает ни слот, ни worktree.
+			scenario(t, f.dir, "mode", "")
+			runs := len(f.runs())
+			for round := 0; round < 2; round++ {
+				next, err := f.calls.Call(ctx, task, f.command)
+				if !errors.Is(err, store.ErrCallActive) || !strings.Contains(err.Error(), fmt.Sprintf("pid %d", pid)) {
+					t.Errorf("Call() при живом потомке = %+v, %v; want %v с pid потомка", next, err, store.ErrCallActive)
+				}
+			}
+			if got := len(f.runs()); got != runs {
+				t.Errorf("при живом потомке запущено %d новых вызовов CLI; want 0", got-runs)
+			}
+			if stored, err := f.store.Call(ctx, timed.ID); err != nil || stored.State != store.CallUnknown {
+				t.Errorf("Call() прежнего вызова = %+v, %v; want неизвестное состояние", stored, err)
+			}
+			if _, err := f.store.Slot(ctx, attempt); err != nil {
+				t.Errorf("слот не удержан при живом потомке: %v", err)
+			}
 
-	// Человек остановил потомка. КМ перезапущен: повторная сверка по сохранённой метке подтверждает
-	// остановку прежнего вызова, слот достаётся новому вызову.
-	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
-		t.Fatal(err)
+			// Человек остановил потомка. КМ перезапущен: повторная сверка по сохранённой метке
+			// подтверждает остановку прежнего вызова и заменяет причину, слот достаётся новому.
+			if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+				t.Fatal(err)
+			}
+			gone(t, pid)
+			done, err := f.reopen().Call(ctx, task, f.command)
+			if err != nil || done.State != store.CallStopped || done.Err != "" {
+				t.Errorf("Call() после остановки потомка = %+v, %v; want новый остановленный вызов", done, err)
+			}
+			stored, err := f.store.Call(ctx, timed.ID)
+			if err != nil || stored.State != store.CallStopped || !strings.HasPrefix(stored.Err, "превышен таймаут вызова") ||
+				!strings.HasSuffix(stored.Err, confirmedByCheck) || strings.Contains(stored.Err, "ждёт решения человека") {
+				t.Errorf("Call() прежнего вызова = %+v, %v; want остановленное состояние с причиной подтверждения", stored, err)
+			}
+			if _, err := f.store.UnconfirmedCall(ctx, attempt); !errors.Is(err, store.ErrNotFound) {
+				t.Errorf("после сверки остался незавершённый вызов: %v", err)
+			}
+			if _, err := f.store.Slot(ctx, attempt); !errors.Is(err, store.ErrNotFound) {
+				t.Errorf("слот не освобождён после нового вызова: %v", err)
+			}
+		})
 	}
-	gone(t, pid)
-	done, err := f.reopen().Call(ctx, task, f.command)
-	if err != nil || done.State != store.CallStopped || done.Err != "" {
-		t.Errorf("Call() после остановки потомка = %+v, %v; want новый остановленный вызов", done, err)
-	}
-	if stored, err := f.store.Call(ctx, timed.ID); err != nil || stored.State != store.CallStopped {
-		t.Errorf("Call() прежнего вызова = %+v, %v; want остановленное состояние после сверки", stored, err)
-	}
-	if _, err := f.store.UnconfirmedCall(ctx, attempt); !errors.Is(err, store.ErrNotFound) {
-		t.Errorf("после сверки остался незавершённый вызов: %v", err)
-	}
-	if _, err := f.store.Slot(ctx, attempt); !errors.Is(err, store.ErrNotFound) {
-		t.Errorf("слот не освобождён после нового вызова: %v", err)
-	}
+}
+
+// callOf carries the result of Calls.Call through bounded.
+type callOf struct {
+	call store.Call
+	err  error
 }
 
 func TestCallRejectsInvalidCommandAndBusySlot(t *testing.T) {
