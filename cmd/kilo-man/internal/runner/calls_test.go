@@ -286,20 +286,33 @@ func TestCallReturnsCauseAndGivesBackSlotWhenStartIsRefused(t *testing.T) {
 	}
 }
 
-func TestCallReleasesSlotAfterConfirmedTimeout(t *testing.T) {
-	f := newFixture(t, 1)
-	ctx := context.Background()
-	task, attempt := f.reserved.Task.ID, f.reserved.Attempt.ID
-	scenario(t, f.dir, "mode", "sleep")
-	slow := f.command
-	slow.Timeout = 2 * time.Second
-	timed, err := f.calls.Call(ctx, task, slow)
-	if err != nil || timed.State != store.CallStopped || timed.Err == "" {
-		t.Errorf("Call() по таймауту = %+v, %v; want остановленный вызов с причиной", timed, err)
-	}
-	assertStopped(t, f.dir)
-	if _, err := f.store.Slot(ctx, attempt); !errors.Is(err, store.ErrNotFound) {
-		t.Errorf("слот не освобождён после подтверждённой остановки: %v", err)
+func TestCallReleasesSlotAfterConfirmedStop(t *testing.T) {
+	// sleep: the role with a descendant in the group ends by the timeout; leave: it ends by
+	// itself and leaves the descendant behind. No descendant left the group: the stop is
+	// confirmed and the slot is released.
+	for _, tc := range []struct{ mode, wantErr string }{
+		{"sleep", "превышен таймаут вызова: процесс и его потомки остановлены"},
+		{"leave", ""},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			f := newFixture(t, 1)
+			ctx := context.Background()
+			task, attempt := f.reserved.Task.ID, f.reserved.Attempt.ID
+			scenario(t, f.dir, "mode", tc.mode)
+			slow := f.command
+			slow.Timeout = 2 * time.Second
+			call, err := f.calls.Call(ctx, task, slow)
+			if err != nil || call.State != store.CallStopped || call.Err != tc.wantErr {
+				t.Errorf("Call() = %+v, %v; want остановленный вызов с причиной %q", call, err, tc.wantErr)
+			}
+			assertStopped(t, f.dir)
+			if _, err := f.store.UnconfirmedCall(ctx, attempt); !errors.Is(err, store.ErrNotFound) {
+				t.Errorf("после подтверждённой остановки остался незавершённый вызов: %v", err)
+			}
+			if _, err := f.store.Slot(ctx, attempt); !errors.Is(err, store.ErrNotFound) {
+				t.Errorf("слот не освобождён после подтверждённой остановки: %v", err)
+			}
+		})
 	}
 }
 
@@ -355,27 +368,14 @@ func TestCallKeepsSlotAndWorktreeWhileDescendantLeftTheGroupLives(t *testing.T) 
 				t.Errorf("слот не удержан при живом потомке: %v", err)
 			}
 
-			// Человек остановил потомка. КМ перезапущен: повторная сверка по сохранённой метке
-			// подтверждает остановку прежнего вызова и заменяет причину, слот достаётся новому.
+			// Человек остановил потомка. КМ перезапущен: сверка по сохранённой метке не находит
+			// процессов вызова, но пустой поиск не подтверждает остановку. Вызов остаётся
+			// неизвестным, слот удержан, новый вызов не начинается: решает человек.
 			if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
 				t.Fatal(err)
 			}
 			gone(t, pid)
-			done, err := f.reopen().Call(ctx, task, f.command)
-			if err != nil || done.State != store.CallStopped || done.Err != "" {
-				t.Errorf("Call() после остановки потомка = %+v, %v; want новый остановленный вызов", done, err)
-			}
-			stored, err := f.store.Call(ctx, timed.ID)
-			if err != nil || stored.State != store.CallStopped || !strings.HasPrefix(stored.Err, "превышен таймаут вызова") ||
-				!strings.HasSuffix(stored.Err, confirmedByCheck) || strings.Contains(stored.Err, "ждёт решения человека") {
-				t.Errorf("Call() прежнего вызова = %+v, %v; want остановленное состояние с причиной подтверждения", stored, err)
-			}
-			if _, err := f.store.UnconfirmedCall(ctx, attempt); !errors.Is(err, store.ErrNotFound) {
-				t.Errorf("после сверки остался незавершённый вызов: %v", err)
-			}
-			if _, err := f.store.Slot(ctx, attempt); !errors.Is(err, store.ErrNotFound) {
-				t.Errorf("слот не освобождён после нового вызова: %v", err)
-			}
+			f.rejects(t, f.reopen(), timed)
 		})
 	}
 }
@@ -384,6 +384,97 @@ func TestCallKeepsSlotAndWorktreeWhileDescendantLeftTheGroupLives(t *testing.T) 
 type callOf struct {
 	call store.Call
 	err  error
+}
+
+// vanished runs the call of the fixture in the vanish mode of the stand-in: the descendant left
+// the group, the worktree and its environment and runs on. The call ends unknown, the slot of
+// the attempt stays held. It returns the call and the pid of the descendant.
+func (f *fixture) vanished(t *testing.T) (store.Call, int) {
+	t.Helper()
+	ctx := context.Background()
+	task, attempt := f.reserved.Task.ID, f.reserved.Attempt.ID
+	scenario(t, f.dir, "mode", "vanish")
+	slow := f.command
+	slow.Timeout = 2 * time.Second
+	stopEscaped(t, f.dir)
+	got := bounded(t, 20*time.Second, func() callOf {
+		call, err := f.calls.Call(ctx, task, slow)
+		return callOf{call: call, err: err}
+	})
+	if got.err != nil {
+		t.Fatalf("Call() по таймауту error = %v", got.err)
+	}
+	timed := got.call
+	if timed.State != store.CallUnknown || !strings.Contains(timed.Err, "превышен таймаут") ||
+		!strings.Contains(timed.Err, "не подтверждена") || !strings.Contains(timed.Err, "ждёт решения человека") {
+		t.Errorf("Call() по таймауту = %+v; want неизвестное состояние, задача ждёт решения человека", timed)
+	}
+	pid := escaped(t, f.dir)
+	if !strings.Contains(timed.Err, fmt.Sprintf("pid %d", pid)) {
+		t.Errorf("причина %q не называет потомка %d вне группы", timed.Err, pid)
+	}
+	if found, err := leftovers(timed.Mark, f.worktree); err != nil || len(found) != 0 {
+		t.Errorf("leftovers() = %v, %v; want потомок не виден ни по метке, ни по каталогу", found, err)
+	}
+	if slot, err := f.store.Slot(ctx, attempt); err != nil || slot.Number != f.reserved.Slot.Number {
+		t.Errorf("слот = %+v, %v; want удержанный %d", slot, err, f.reserved.Slot.Number)
+	}
+	assertRunning(t, f.dir)
+	return timed, pid
+}
+
+// rejects checks that the call of the restarted coordinator is refused while the call stays
+// unknown: no CLI starts, the slot stays held and the reason of the call is not replaced.
+func (f *fixture) rejects(t *testing.T, restarted *Calls, timed store.Call) {
+	t.Helper()
+	ctx := context.Background()
+	task, attempt := f.reserved.Task.ID, f.reserved.Attempt.ID
+	before := len(invocations(t, f.dir))
+	next, err := restarted.Call(ctx, task, f.command)
+	if !errors.Is(err, store.ErrCallActive) || !strings.Contains(err.Error(), fmt.Sprintf("вызова %d", timed.ID)) ||
+		!strings.Contains(err.Error(), "не подтверждена") || !strings.Contains(err.Error(), "ждёт решения человека") {
+		t.Errorf("Call() при неподтверждённой остановке = %+v, error = %v; want %v с номером вызова %d",
+			next, err, store.ErrCallActive, timed.ID)
+	}
+	if got := len(invocations(t, f.dir)); got != before {
+		t.Errorf("при неподтверждённой остановке запущено %d вызовов CLI; want 0", got-before)
+	}
+	if stored, err := f.store.Call(ctx, timed.ID); err != nil || stored.State != store.CallUnknown || stored.Err != timed.Err {
+		t.Errorf("Call() прежнего вызова = %+v, %v; want неизвестное состояние с прежней причиной", stored, err)
+	}
+	if slot, err := f.store.Slot(ctx, attempt); err != nil || slot.Number != f.reserved.Slot.Number {
+		t.Errorf("слот = %+v, %v; want удержанный %d", slot, err, f.reserved.Slot.Number)
+	}
+}
+
+func TestCallKeepsSlotAndWorktreeWhileVanishedDescendantRuns(t *testing.T) {
+	f := newFixture(t, 1)
+	timed, _ := f.vanished(t)
+
+	// The descendant is alive and invisible: the worktree goes to no next call, and the search
+	// that finds nothing is not a confirmation.
+	scenario(t, f.dir, "mode", "")
+	f.rejects(t, f.calls, timed)
+	assertRunning(t, f.dir)
+}
+
+func TestCallStaysUnknownAfterRestartWhileStopIsUnconfirmed(t *testing.T) {
+	f := newFixture(t, 1)
+	timed, pid := f.vanished(t)
+
+	// The coordinator restarts: a new connection to the same database finds no process of the
+	// call and must not take it for a confirmation.
+	scenario(t, f.dir, "mode", "")
+	f.rejects(t, f.reopen(), timed)
+	assertRunning(t, f.dir)
+
+	// The human stopped the descendant: the restart still does not confirm the stop. Only a human
+	// decision does.
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	gone(t, pid)
+	f.rejects(t, f.reopen(), timed)
 }
 
 func TestCallRejectsInvalidCommandAndBusySlot(t *testing.T) {

@@ -507,7 +507,7 @@ func TestSlotIsReleasedOnlyAfterConfirmedStop(t *testing.T) {
 	}
 }
 
-func TestOneUnconfirmedCallPerAttemptUntilReopen(t *testing.T) {
+func TestOneUnconfirmedCallPerAttemptAcrossReopen(t *testing.T) {
 	store, path := open(t)
 	ctx := context.Background()
 	reserved, err := store.Reserve(ctx, issue("R", "I_1", 1, "Первая"), 1)
@@ -574,20 +574,21 @@ func TestOneUnconfirmedCallPerAttemptUntilReopen(t *testing.T) {
 		t.Errorf("слот не удержан после открытия: %v", err)
 	}
 
-	// Сверка подтвердила остановку: тот же вызов обновляется, слот освобождается.
+	// Хранилище не подтверждает остановку само: вызов остаётся неизвестным, пока в него не
+	// запишут решение человека. Тот же вызов обновляется, слот освобождается.
 	confirmed, err := store.UnconfirmedCall(ctx, attempt)
 	if err != nil || confirmed.ID != developer.ID || confirmed.Mark != "mark-1" {
 		t.Fatalf("UnconfirmedCall() после открытия = %+v, %v; want вызов %d с меткой mark-1", confirmed, err, developer.ID)
 	}
 	confirmed.State = CallStopped
 	if err := store.FinishCall(ctx, confirmed); err != nil {
-		t.Fatalf("FinishCall() после сверки error = %v", err)
+		t.Fatalf("FinishCall() после решения error = %v", err)
 	}
 	if err := store.ReleaseSlot(ctx, attempt); err != nil {
-		t.Fatalf("ReleaseSlot() после сверки error = %v", err)
+		t.Fatalf("ReleaseSlot() после решения error = %v", err)
 	}
 	if calls := callCount(t, store); calls != 1 {
-		t.Errorf("после сверки в базе %d вызовов; want 1", calls)
+		t.Errorf("после решения в базе %d вызовов; want 1", calls)
 	}
 
 	// Reviewer идёт через тот же слот той же попытки после developer.

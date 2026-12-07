@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
@@ -66,7 +65,8 @@ func (c *Calls) Assign(ctx context.Context, taskID int64, path, branch string) (
 // saved session of the task; when that session is unavailable, a new call of the role starts in
 // the same worktree with the same message. The reviewer and any other role always start a fresh
 // session. The slot is released only when the stop of the call is confirmed: a process of the
-// call that outlives it keeps the call unknown, the slot held and the task waiting for a human.
+// call that outlives it keeps the call unknown, the slot held and the task waiting for a human,
+// in this process and after a restart alike.
 func (c *Calls) Call(ctx context.Context, taskID int64, cmd Command) (store.Call, error) {
 	if err := validate(cmd); err != nil {
 		return store.Call{}, err
@@ -84,11 +84,10 @@ func (c *Calls) Call(ctx context.Context, taskID int64, cmd Command) (store.Call
 			ErrWorkspaceMismatch, cmd.Worktree, cmd.Branch, saved.Path, saved.Branch)
 	}
 	if previous, err := c.store.UnconfirmedCall(ctx, attempt.ID); err == nil {
-		// The previous call is checked again; while its processes live, neither the slot nor the
-		// worktree goes to the next call.
-		if err := c.confirm(ctx, previous, saved.Path); err != nil {
-			return store.Call{}, fmt.Errorf("попытка %d: %w: %v", attempt.ID, store.ErrCallActive, err)
-		}
+		// The stop of the previous call is not confirmed: neither the slot nor the worktree goes
+		// to the next call. A search that finds no process of the call is not a confirmation.
+		return store.Call{}, fmt.Errorf("попытка %d: %w: %v", attempt.ID, store.ErrCallActive,
+			unconfirmed(previous, saved.Path))
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return store.Call{}, err
 	}
@@ -171,10 +170,12 @@ func (c *Calls) start(ctx context.Context, attemptID int64, cmd Command, session
 	return call, outcome, err
 }
 
-// confirm re-checks the stop of the unconfirmed call in the worktree. Without its processes the
-// call becomes stopped with the reason of the confirmation and the slot of its attempt is
-// released; otherwise the call stays as it is.
-func (c *Calls) confirm(ctx context.Context, call store.Call, worktree string) error {
+// unconfirmed names why the unconfirmed call keeps the slot of its attempt: the processes of the
+// call a search still finds in the worktree, or the absence of a confirmation. The search is not
+// a confirmation: a descendant that left the group, the worktree and its environment stays
+// unseen, in this process and after a restart alike. The call stays as it is until a human
+// decides.
+func unconfirmed(call store.Call, worktree string) error {
 	found, err := remaining(call.Mark, worktree)
 	if err != nil {
 		return err
@@ -182,12 +183,8 @@ func (c *Calls) confirm(ctx context.Context, call store.Call, worktree string) e
 	if len(found) > 0 {
 		return fmt.Errorf("вызов %d не остановлен, остались процессы вызова %s", call.ID, list(found))
 	}
-	call.State = store.CallStopped
-	call.Err = strings.TrimSuffix(call.Err, waiting) + confirmedByCheck
-	if err := c.store.FinishCall(ctx, call); err != nil {
-		return err
-	}
-	return c.store.ReleaseSlot(ctx, call.AttemptID)
+	return fmt.Errorf("остановка вызова %d не подтверждена: сверка не нашла процессов вызова, "+
+		"но пустой поиск не подтверждает остановку%s", call.ID, waiting)
 }
 
 // newMark returns the mark of a call that no other call shares.

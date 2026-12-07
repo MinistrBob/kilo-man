@@ -387,7 +387,7 @@ func TestRunKeepsCallUnconfirmedWhileDescendantLeftTheGroup(t *testing.T) {
 		t.Errorf("leftovers() = %v, %v; want потомок %d", found, err, pid)
 	}
 
-	// Without the process of the call the stop is confirmed.
+	// Without the process of the call the search by the mark and the directory finds nothing.
 	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
 		t.Fatal(err)
 	}
@@ -397,7 +397,7 @@ func TestRunKeepsCallUnconfirmedWhileDescendantLeftTheGroup(t *testing.T) {
 	}
 }
 
-func TestRunCannotSeeDescendantThatLeftGroupDirectoryAndEnvironment(t *testing.T) {
+func TestRunStaysUnconfirmedWhileVanishedDescendantRuns(t *testing.T) {
 	dir := fakeKilo(t)
 	scenario(t, dir, "mode", "vanish")
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -408,11 +408,17 @@ func TestRunCannotSeeDescendantThatLeftGroupDirectoryAndEnvironment(t *testing.T
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
-	// The limit of the check without a container: the descendant runs on and the call looks stopped.
-	escaped(t, dir)
+	// The descendant left the group, the worktree and its environment: no search by the mark or
+	// the directory sees it. It is seen by its parent while the tree of the call is intact, and
+	// the call stays unconfirmed while it runs.
+	pid := escaped(t, dir)
 	assertRunning(t, dir)
-	if !outcome.Stopped || !outcome.TimedOut || outcome.Err != "превышен таймаут вызова: процесс и его потомки остановлены" {
-		t.Errorf("Run() = %+v; want подтверждённая остановка, потомок не виден", outcome)
+	if !outcome.TimedOut || outcome.Stopped || !strings.Contains(outcome.Err, "не подтверждена") ||
+		!strings.Contains(outcome.Err, "ждёт решения человека") || !strings.Contains(outcome.Err, fmt.Sprintf("pid %d", pid)) {
+		t.Errorf("Run() = %+v; want таймаут без подтверждения остановки из-за потомка %d вне группы", outcome, pid)
+	}
+	if found, err := leftovers(testMark, dir); err != nil || len(found) != 0 {
+		t.Errorf("leftovers() = %v, %v; want потомок не виден ни по метке, ни по каталогу", found, err)
 	}
 }
 
@@ -439,7 +445,7 @@ func TestRunReturnsWhileDescendantKeepsTheOutputPipes(t *testing.T) {
 	assertRunning(t, dir)
 }
 
-func TestRunSeesDescendantOnlyByTheOutputItKeeps(t *testing.T) {
+func TestRunReturnsWhileVanishedDescendantKeepsTheOutputPipes(t *testing.T) {
 	dir := fakeKilo(t)
 	scenario(t, dir, "mode", "vanish-hold")
 	stopEscaped(t, dir)
@@ -454,9 +460,11 @@ func TestRunSeesDescendantOnlyByTheOutputItKeeps(t *testing.T) {
 	if got.err != nil {
 		t.Fatalf("Run() error = %v", got.err)
 	}
-	// The descendant is invisible in /proc but keeps the output: the stop stays unconfirmed.
+	// The descendant keeps the output: the call must not wait for it, and the stop stays
+	// unconfirmed even though the kill of the group has ended.
+	pid := escaped(t, dir)
 	if !got.outcome.TimedOut || got.outcome.Stopped || !strings.Contains(got.outcome.Err, "держат каналы вывода") ||
-		!strings.Contains(got.outcome.Err, "ждёт решения человека") {
+		!strings.Contains(got.outcome.Err, fmt.Sprintf("pid %d", pid)) || !strings.Contains(got.outcome.Err, "ждёт решения человека") {
 		t.Errorf("Run() = %+v; want таймаут без подтверждения остановки из-за открытого вывода", got.outcome)
 	}
 	assertRunning(t, dir)
