@@ -52,8 +52,9 @@ RUN apt-get update \
 ENV PATH=/usr/local/go/bin:/usr/local/bin:$PATH
 RUN npm install -g --omit=dev "@kilocode/cli@${KILO_VERSION}"
 COPY --from=build /src/bin/kilo-man /usr/local/bin/kilo-man
-RUN mkdir -p /home/kilo/.local/state/kilo /work /var/log/kilo-man \
-    && chown node:node /home/kilo /home/kilo/.local/state /home/kilo/.local/state/kilo /work /var/log/kilo-man
+RUN mkdir -p /home/kilo/.local/share/kilo /home/kilo/.local/state/kilo /home/kilo/.config/kilo \
+    /home/kilo/go /home/kilo/.cache /work /var/log/kilo-man \
+    && chown -R node:node /home/kilo /work /var/log/kilo-man
 ENV HOME=/home/kilo
 RUN git config --global credential.helper '!gh auth git-credential' \
     && git config --global --add safe.directory '*'
