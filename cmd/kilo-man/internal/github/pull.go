@@ -18,6 +18,7 @@ type PullRequest struct {
 	HeadBranch string    `json:"head_branch"`
 	HeadSHA    string    `json:"head_sha"` // the HEAD the next checks and reviews belong to
 	BaseBranch string    `json:"base_branch"`
+	BaseSHA    string    `json:"base_sha"` // the commit the base branch stood on when the pull request was read
 	URL        string    `json:"url"`
 	Comments   []Comment `json:"comments"`
 	Reviews    []Review  `json:"reviews"`
@@ -67,6 +68,7 @@ func (c *Client) PullRequest(ctx context.Context, repo string, number int) (Pull
 		} `json:"head"`
 		Base struct {
 			Ref string `json:"ref"`
+			SHA string `json:"sha"`
 		} `json:"base"`
 	}
 	if err := c.get(ctx, prefix+"/pulls/"+numberPath, &raw); err != nil {
@@ -77,7 +79,7 @@ func (c *Client) PullRequest(ctx context.Context, repo string, number int) (Pull
 	}
 	pr := PullRequest{
 		Number: raw.Number, State: raw.State, Merged: raw.Merged,
-		HeadBranch: raw.Head.Ref, HeadSHA: raw.Head.SHA, BaseBranch: raw.Base.Ref, URL: raw.HTMLURL,
+		HeadBranch: raw.Head.Ref, HeadSHA: raw.Head.SHA, BaseBranch: raw.Base.Ref, BaseSHA: raw.Base.SHA, URL: raw.HTMLURL,
 	}
 
 	if err := c.forEachPage(ctx, prefix+"/issues/"+numberPath+"/comments", nil, "", func(item json.RawMessage) error {
@@ -149,6 +151,7 @@ func (c *Client) PullRequestByHead(ctx context.Context, repo, head, base string)
 			} `json:"head"`
 			Base struct {
 				Ref string `json:"ref"`
+				SHA string `json:"sha"`
 			} `json:"base"`
 		}
 		if err := json.Unmarshal(item, &raw); err != nil {
@@ -162,7 +165,7 @@ func (c *Client) PullRequestByHead(ctx context.Context, repo, head, base string)
 			return fmt.Errorf("PR %s#%d: %w: неполный ответ", repo, raw.Number, ErrUnavailable)
 		}
 		pulls = append(pulls, PullRequest{Number: raw.Number, State: "open", HeadBranch: raw.Head.Ref,
-			HeadSHA: raw.Head.SHA, BaseBranch: raw.Base.Ref, URL: raw.HTMLURL})
+			HeadSHA: raw.Head.SHA, BaseBranch: raw.Base.Ref, BaseSHA: raw.Base.SHA, URL: raw.HTMLURL})
 		return nil
 	}); err != nil {
 		return PullRequest{}, fmt.Errorf("PR %s: %q → %q: %w", repo, head, base, err)

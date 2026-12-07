@@ -24,6 +24,8 @@ var ErrInvalid = errors.New("недопустимые параметры дис�
 type GitHub interface {
 	PullRequest(ctx context.Context, repo string, number int) (github.PullRequest, error)
 	PullRequestByHead(ctx context.Context, repo, head, base string) (github.PullRequest, error)
+	PullRequestFiles(ctx context.Context, repo string, number int) ([]string, error)
+	Issue(ctx context.Context, repo string, number int) (github.Issue, error)
 	RequiredChecks(ctx context.Context, key github.CIKey, required []string) (github.CI, error)
 	AddLabels(ctx context.Context, repo string, issue int, labels []string) error
 }
@@ -43,6 +45,7 @@ type Config struct {
 	Branch   string        // branch of the task
 	Spec     string        // link to the accepted edition of the spec
 	Checks   []string      // names of the required checks
+	Allowed  []string      // paths of the project the pull request of the task may change
 	Reviewer string        // GitHub account that publishes the verdict of the reviewer
 	Model    string        // model of the roles in the form provider/model
 	Timeout  time.Duration // time limit of one call
@@ -62,6 +65,7 @@ type Dispatcher struct {
 	github GitHub
 	roles  Roles
 	config Config
+	admit  *Admission
 }
 
 // New returns the dispatcher for the store, the GitHub adapter, the executor of the roles and
@@ -86,7 +90,12 @@ func New(st *store.Store, gh GitHub, roles Roles, config Config) (*Dispatcher, e
 	if config.Reworks == 0 {
 		config.Reworks = DefaultReworks
 	}
-	return &Dispatcher{store: st, github: gh, roles: roles, config: config}, nil
+	admit, err := NewAdmission(st, gh, AdmissionConfig{Repo: config.Repo, Base: config.Base,
+		Checks: config.Checks, Allowed: config.Allowed})
+	if err != nil {
+		return nil, err
+	}
+	return &Dispatcher{store: st, github: gh, roles: roles, config: config, admit: admit}, nil
 }
 
 // Step reads the stage of the active attempt of the task, checks GitHub and performs the next
@@ -217,11 +226,11 @@ func (d *Dispatcher) waitCI(ctx context.Context, attempt store.Attempt) (Result,
 // without a confirmed verdict, then checks the verdict of the call against GitHub. The HEAD
 // of the pull request is read before the call and with the verdict: a HEAD that moved from
 // the issued one starts the checks of the new cycle, and the verdict of the call is not used.
-// A confirmed PASS ends the work on the commit unless it carries an open item: such a PASS
-// counts as FAIL. A confirmed FAIL saves its remarks and sends the attempt to the rework. A
-// remark with a question for the owner, an item that cannot be tied to its record and a FAIL
-// without a single item send the attempt to the human; a verdict that is not confirmed
-// changes nothing.
+// A confirmed PASS ends the work on the commit unless an open item is stored, from this
+// verdict or an earlier one: such a PASS counts as FAIL. A confirmed FAIL saves its remarks and
+// sends the attempt to the rework. A remark with a question for the owner, an item that cannot
+// be tied to its record, a FAIL without a single item and a FAIL without a single open item
+// send the attempt to the human; a verdict that is not confirmed changes nothing.
 func (d *Dispatcher) review(ctx context.Context, attempt store.Attempt) (Result, error) {
 	pull, err := d.store.PullRequest(ctx, attempt.ID)
 	if err != nil {
@@ -299,10 +308,20 @@ func (d *Dispatcher) review(ctx context.Context, attempt store.Attempt) (Result,
 			return Result{}, err
 		}
 	}
+	// The outcome is decided by every stored remark of the attempt, not only by the items of
+	// this verdict: an item of an earlier round that the verdict does not name keeps its status.
+	stored, err = d.store.Remarks(ctx, attempt.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return Result{}, err
+	}
 	// A remark that carries a question for the owner waits for the human, also next to open ones.
 	var questions []string
-	for _, remark := range remarks {
-		if remark.Status == NeedsHuman {
+	open := 0
+	for _, remark := range stored {
+		switch remark.Status {
+		case Open:
+			open++
+		case NeedsHuman:
 			questions = append(questions, remark.Scenario)
 		}
 	}
@@ -315,12 +334,6 @@ func (d *Dispatcher) review(ctx context.Context, attempt store.Attempt) (Result,
 			" без разобранного пункта ("+check.comment.URL+")")
 	}
 	if check.verdict.Kind == Pass {
-		open := 0
-		for _, remark := range remarks {
-			if remark.Status == Open {
-				open++
-			}
-		}
 		if open == 0 {
 			reason := "reviewer: PASS на " + check.verdict.Head + " (" + check.comment.URL + ")"
 			if _, err := d.setStage(ctx, attempt, store.StageReviewed, reason, call); err != nil {
@@ -335,6 +348,11 @@ func (d *Dispatcher) review(ctx context.Context, attempt store.Attempt) (Result,
 			return Result{}, err
 		}
 		return Result{Stage: store.StageRework, Reason: reason, SHA: check.verdict.Head}, nil
+	}
+	if open == 0 {
+		// A FAIL whose every stored item is resolved names nothing to rework: the verdict and the
+		// records disagree, which is the human's to settle.
+		return d.needsHuman(ctx, attempt, call, "reviewer: FAIL без открытого пункта на "+check.verdict.Head+" ("+check.comment.URL+")")
 	}
 	reason := fmt.Sprintf("reviewer: FAIL на %s, замечаний %d (%s)", check.verdict.Head, len(remarks), check.comment.URL)
 	if _, err := d.setStage(ctx, attempt, store.StageRework, reason, call); err != nil {
@@ -539,7 +557,7 @@ func (d *Dispatcher) setStage(ctx context.Context, attempt store.Attempt, stage,
 
 func (d *Dispatcher) savePull(ctx context.Context, attemptID int64, pull github.PullRequest) error {
 	return d.store.SavePullRequest(ctx, store.PullRequest{AttemptID: attemptID, Number: pull.Number, Repo: d.config.Repo,
-		HeadBranch: pull.HeadBranch, BaseBranch: pull.BaseBranch, HeadSHA: pull.HeadSHA, URL: pull.URL})
+		HeadBranch: pull.HeadBranch, BaseBranch: pull.BaseBranch, HeadSHA: pull.HeadSHA, BaseSHA: pull.BaseSHA, URL: pull.URL})
 }
 
 // failedChecks names the checks of the observation that completed with a failure: the name,
