@@ -144,11 +144,14 @@ func TestLegacyDatabaseOpensWithStageAndJournal(t *testing.T) {
 	if err != nil || len(events) != 1 || events[0].ID != event.ID || events[0].CallID != 1 || events[0].Role != "developer" {
 		t.Errorf("Events() = %+v, %v; want одна запись с прежним вызовом 1", events, err)
 	}
-	if issued, err := reopened.IssuedCalls(ctx, 1, "developer"); err != nil || issued != 1 {
-		t.Errorf("IssuedCalls(developer) = %d, %v; want 1", issued, err)
+	if issued, err := reopened.IssuedCalls(ctx, 1, StageWaitingPRCI, "developer"); err != nil || issued != 1 {
+		t.Errorf("IssuedCalls(waiting-pr-ci, developer) = %d, %v; want 1", issued, err)
 	}
-	if issued, err := reopened.IssuedCalls(ctx, 1, "reviewer"); err != nil || issued != 0 {
-		t.Errorf("IssuedCalls(reviewer) = %d, %v; want 0", issued, err)
+	if issued, err := reopened.IssuedCalls(ctx, 1, StageWaitingPRCI, "reviewer"); err != nil || issued != 0 {
+		t.Errorf("IssuedCalls(waiting-pr-ci, reviewer) = %d, %v; want 0", issued, err)
+	}
+	if issued, err := reopened.IssuedCalls(ctx, 1, StageRework, "developer"); err != nil || issued != 0 {
+		t.Errorf("IssuedCalls(rework, developer) = %d, %v; want 0", issued, err)
 	}
 	if last, err := reopened.LastCall(ctx, 1, "developer"); err != nil || last.ID != 1 {
 		t.Errorf("LastCall(developer) = %+v, %v; want вызов 1", last, err)
@@ -231,11 +234,21 @@ func TestSetStageJournalsTransitionsWithTheirCall(t *testing.T) {
 			t.Errorf("Events()[%d] = %+v; want %+v", i, got, want)
 		}
 	}
-	if issued, err := store.IssuedCalls(ctx, attempt, "developer"); err != nil || issued != 1 {
-		t.Errorf("IssuedCalls(developer) = %d, %v; want 1", issued, err)
+	if issued, err := store.IssuedCalls(ctx, attempt, StageWaitingPRCI, "developer"); err != nil || issued != 1 {
+		t.Errorf("IssuedCalls(waiting-pr-ci, developer) = %d, %v; want 1", issued, err)
 	}
-	if issued, err := store.IssuedCalls(ctx, attempt, ""); err != nil || issued != 0 {
-		t.Errorf("IssuedCalls(\"\") = %d, %v; want 0: запись без вызова не считается", issued, err)
+	if issued, err := store.IssuedCalls(ctx, attempt, StageReviewing, ""); err != nil || issued != 0 {
+		t.Errorf("IssuedCalls(reviewing, \"\") = %d, %v; want 0: запись без вызова не считается", issued, err)
+	}
+	// Доработка: вызов developer записывается в стадию rework, и считается каждый такой вызов.
+	if _, err := store.SetStage(ctx, attempt, StageRework, "выдана доработка 1", "aaaa0000", call.ID, "developer"); err != nil {
+		t.Fatalf("SetStage(rework) error = %v", err)
+	}
+	if issued, err := store.IssuedCalls(ctx, attempt, StageRework, "developer"); err != nil || issued != 1 {
+		t.Errorf("IssuedCalls(rework, developer) = %d, %v; want 1", issued, err)
+	}
+	if issued, err := store.IssuedCalls(ctx, attempt, StageRework, "reviewer"); err != nil || issued != 0 {
+		t.Errorf("IssuedCalls(rework, reviewer) = %d, %v; want 0", issued, err)
 	}
 }
 

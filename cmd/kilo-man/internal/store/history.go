@@ -258,12 +258,13 @@ func (s *Store) Events(ctx context.Context, attemptID int64) ([]Event, error) {
 	return events, nil
 }
 
-// IssuedCalls returns how many calls of the role the journal of the attempt names.
-func (s *Store) IssuedCalls(ctx context.Context, attemptID int64, role string) (int, error) {
+// IssuedCalls returns how many calls of the role the journal of the attempt names for the
+// stage: the entries that reached the stage with a call of the role.
+func (s *Store) IssuedCalls(ctx context.Context, attemptID int64, stage, role string) (int, error) {
 	var count int
 	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM events
-		WHERE attempt_id = ? AND role = ? AND call_id IS NOT NULL`, attemptID, role).Scan(&count); err != nil {
-		return 0, fmt.Errorf("подсчёт вызовов роли %s попытки %d: %w", role, attemptID, err)
+		WHERE attempt_id = ? AND stage = ? AND role = ? AND call_id IS NOT NULL`, attemptID, stage, role).Scan(&count); err != nil {
+		return 0, fmt.Errorf("подсчёт вызовов роли %s в стадии %s попытки %d: %w", role, stage, attemptID, err)
 	}
 	return count, nil
 }

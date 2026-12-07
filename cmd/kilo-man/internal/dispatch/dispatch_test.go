@@ -1,0 +1,537 @@
+package dispatch
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/runner"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
+)
+
+const (
+	repo     = "example/tp"
+	base     = "develop"
+	branch   = "feature/11-rework-same-pr"
+	headA    = "aaaa000000000000000000000000000000000000"
+	headB    = "bbbb000000000000000000000000000000000000"
+	reviewer = "reviewer-bot"
+	spec     = "https://github.com/example/tp/blob/644fba9/docs/spec.md"
+	prURL    = "https://github.com/example/tp/pull/7"
+	commentA = prURL + "#issuecomment-21"
+	jobURL   = "https://github.com/example/tp/actions/runs/1/job/2"
+)
+
+const issueBody = "## Критерии приёмки\n\n- [ ] КМ сохраняет замечание и выдаёт доработку в прежней ветке и PR."
+
+// fakeGitHub answers the dispatcher from memory.
+type fakeGitHub struct {
+	pull     github.PullRequest
+	ci       map[string]github.CI // by commit; a commit without an entry passed every check
+	keys     []github.CIKey
+	ciErr    error
+	pullErr  error
+	headErr  error
+	labeled  []int
+	labels   []string
+	labelErr error
+}
+
+func (f *fakeGitHub) PullRequest(ctx context.Context, repo string, number int) (github.PullRequest, error) {
+	if f.pullErr != nil {
+		return github.PullRequest{}, f.pullErr
+	}
+	return f.pull, nil
+}
+
+func (f *fakeGitHub) PullRequestByHead(ctx context.Context, repo, head, base string) (github.PullRequest, error) {
+	if f.headErr != nil {
+		return github.PullRequest{}, f.headErr
+	}
+	if f.pull.HeadBranch == "" {
+		return github.PullRequest{}, fmt.Errorf("%w", github.ErrNotFound)
+	}
+	return f.pull, nil
+}
+
+func (f *fakeGitHub) RequiredChecks(ctx context.Context, key github.CIKey, required []string) (github.CI, error) {
+	f.keys = append(f.keys, key)
+	if f.ciErr != nil {
+		return github.CI{}, f.ciErr
+	}
+	ci, ok := f.ci[key.SHA]
+	if !ok {
+		ci = github.CI{State: github.CISuccess}
+		for _, name := range required {
+			ci.Checks = append(ci.Checks, github.Check{Name: name, State: github.CISuccess, Status: "completed", Conclusion: "success"})
+		}
+	}
+	ci.Key = key
+	return ci, nil
+}
+
+func (f *fakeGitHub) AddLabels(ctx context.Context, repo string, issue int, labels []string) error {
+	if f.labelErr != nil {
+		return f.labelErr
+	}
+	f.labeled = append(f.labeled, issue)
+	f.labels = append(f.labels, labels...)
+	return nil
+}
+
+// fakeRoles records the commands of the dispatcher and creates the calls in the store as the
+// executor does.
+type fakeRoles struct {
+	st         *store.Store
+	dir        string
+	assigned   []string
+	assignErr  error
+	commands   []runner.Command
+	calls      []store.Call
+	refuse     error
+	unknown    bool
+	nextOutput string
+	afterCall  func(call store.Call)
+}
+
+func (f *fakeRoles) Assign(ctx context.Context, taskID int64, path, branch string) (store.Workspace, error) {
+	if f.assignErr != nil {
+		return store.Workspace{}, f.assignErr
+	}
+	f.assigned = append(f.assigned, path+" на "+branch)
+	if saved, err := f.st.Workspace(ctx, taskID); err == nil {
+		return saved, nil
+	}
+	return f.st.SetWorkspace(ctx, taskID, path, branch)
+}
+
+func (f *fakeRoles) Call(ctx context.Context, taskID int64, cmd runner.Command) (store.Call, error) {
+	f.commands = append(f.commands, cmd)
+	if f.refuse != nil {
+		return store.Call{}, f.refuse
+	}
+	attempt, err := f.st.ActiveAttempt(ctx, taskID)
+	if err != nil {
+		return store.Call{}, err
+	}
+	call, err := f.st.StartCall(ctx, attempt.ID, cmd.Role, fmt.Sprintf("mark-%d", len(f.commands)))
+	if err != nil {
+		return store.Call{}, err
+	}
+	call.State, call.Session = store.CallStopped, "ses_"+cmd.Role
+	if f.unknown {
+		call.State, call.Err = store.CallUnknown, "остановка процесса и его потомков не подтверждена"
+	}
+	if f.nextOutput != "" {
+		path := filepath.Join(f.dir, fmt.Sprintf("call-%d.log", call.ID))
+		if err := os.WriteFile(path, []byte(f.nextOutput), 0644); err != nil {
+			return store.Call{}, err
+		}
+		call.Output = path
+		f.nextOutput = ""
+	}
+	if err := f.st.FinishCall(ctx, call); err != nil {
+		return store.Call{}, err
+	}
+	call, err = f.st.Call(ctx, call.ID)
+	if err != nil {
+		return store.Call{}, err
+	}
+	if f.afterCall != nil {
+		f.afterCall(call)
+	}
+	f.calls = append(f.calls, call)
+	return call, nil
+}
+
+type fixture struct {
+	t       *testing.T
+	st      *store.Store
+	gh      *fakeGitHub
+	roles   *fakeRoles
+	d       *Dispatcher
+	config  Config
+	task    store.Task
+	attempt store.Attempt
+}
+
+func newFixture(t *testing.T, reworks int) *fixture {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "kilo-man.db"))
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	ctx := context.Background()
+	reserved, err := st.Reserve(ctx, github.Issue{RepoID: "R_kgDOB", IssueID: "I_kwD", Number: 11,
+		Title: "Доработка в том же PR", Body: issueBody, URL: "https://github.com/example/tp/issues/11"}, 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	// The calls hold and release the slot themselves; the dispatcher does not need it held.
+	if err := st.ReleaseSlot(ctx, reserved.Attempt.ID); err != nil {
+		t.Fatalf("ReleaseSlot() error = %v", err)
+	}
+	f := &fixture{t: t, st: st, gh: &fakeGitHub{ci: map[string]github.CI{}},
+		roles: &fakeRoles{st: st, dir: t.TempDir()}, task: reserved.Task, attempt: reserved.Attempt}
+	f.config = Config{Repo: repo, Base: base, Worktree: filepath.Join(t.TempDir(), "issue-11"), Branch: branch,
+		Spec: spec, Checks: []string{"check"}, Reviewer: reviewer, Model: "provider/model", Timeout: time.Minute,
+		Reworks: reworks}
+	if f.d, err = New(st, f.gh, f.roles, f.config); err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	return f
+}
+
+func (f *fixture) step() Result {
+	f.t.Helper()
+	result, err := f.d.Step(context.Background(), f.task.ID)
+	if err != nil {
+		f.t.Fatalf("Step() error = %v", err)
+	}
+	return result
+}
+
+func (f *fixture) attemptNow() store.Attempt {
+	f.t.Helper()
+	attempt, err := f.st.ActiveAttempt(context.Background(), f.task.ID)
+	if err != nil {
+		f.t.Fatalf("ActiveAttempt() error = %v", err)
+	}
+	return attempt
+}
+
+func (f *fixture) expectStage(stage, sha, reasonPart string) {
+	f.t.Helper()
+	attempt := f.attemptNow()
+	if attempt.Stage != stage || attempt.SHA != sha || !strings.Contains(attempt.Reason, reasonPart) {
+		f.t.Fatalf("попытка в стадии %q на %q с причиной %q; want %q на %q с %q",
+			attempt.Stage, attempt.SHA, attempt.Reason, stage, sha, reasonPart)
+	}
+}
+
+func (f *fixture) openPull(head string) {
+	f.gh.pull = github.PullRequest{Number: 7, State: "open", HeadBranch: branch, BaseBranch: base, HeadSHA: head, URL: prURL}
+}
+
+func (f *fixture) setCI(sha string, checks ...github.Check) {
+	f.gh.ci[sha] = github.CI{State: ciState(checks), Checks: checks}
+}
+
+func ciState(checks []github.Check) string {
+	state := github.CISuccess
+	for _, check := range checks {
+		switch check.State {
+		case github.CIFailure:
+			return github.CIFailure
+		case github.CIPending:
+			state = github.CIPending
+		}
+	}
+	return state
+}
+
+// verdictBlock is the block the reviewer publishes and prints.
+func verdictBlock(kind, head string, remarks ...string) string {
+	block := verdictMarker + "\nVERDICT: " + kind + "\nHEAD: " + head + "\nCI: passed\n\n" +
+		"Критерии приёмки:\n- [x] КМ сохраняет замечание — TestFail, dispatch_test.go\n\nСущественные замечания:\n"
+	if len(remarks) == 0 {
+		return block + "нет\n"
+	}
+	for i, remark := range remarks {
+		block += fmt.Sprintf("%d. %s\n", i+1, remark)
+	}
+	return block
+}
+
+// reviewerOutput is the full output of a call of the reviewer: the text event with the block
+// and the link to the published comment.
+func reviewerOutput(block, link string) string {
+	event := struct {
+		Type string `json:"type"`
+		Part struct {
+			Text string `json:"text"`
+		} `json:"part"`
+	}{Type: "text"}
+	event.Part.Text = block + "\nКомментарий вердикта: " + link + "\n"
+	line, err := json.Marshal(event)
+	if err != nil {
+		panic(err)
+	}
+	return string(line) + "\n"
+}
+
+// publishComment adds the verdict comment to the discussion of the pull request; stamp decides
+// when it was created relative to the next call of the reviewer.
+func (f *fixture) publishComment(id, author, body string, stamp func(call store.Call) time.Time) {
+	f.gh.pull.Comments = append(f.gh.pull.Comments, github.Comment{ID: id, Author: author, Body: body, URL: commentA})
+	index := len(f.gh.pull.Comments) - 1
+	f.roles.afterCall = func(call store.Call) {
+		f.roles.afterCall = nil
+		f.gh.pull.Comments[index].CreatedAt = stamp(call)
+	}
+}
+
+func TestFirstAssignmentMessageNamesIssueSpecAndWorkplace(t *testing.T) {
+	f := newFixture(t, 0)
+	result := f.step()
+	if result.Stage != store.StageWaitingPR || result.SHA != "" {
+		t.Errorf("Step() = %+v; want %s без SHA, пока PR нет", result, store.StageWaitingPR)
+	}
+	if len(f.roles.assigned) != 1 || f.roles.assigned[0] != f.config.Worktree+" на "+branch {
+		t.Errorf("назначения = %q; want %s на %s", f.roles.assigned, f.config.Worktree, branch)
+	}
+	if len(f.roles.commands) != 1 {
+		t.Fatalf("запущено %d вызовов; want 1", len(f.roles.commands))
+	}
+	got := f.roles.commands[0]
+	if got.Role != runner.RoleDeveloper || got.Model != "provider/model" || got.Timeout != time.Minute ||
+		got.Worktree != f.config.Worktree || got.Branch != branch || got.Fresh {
+		t.Errorf("команда = %+v; want developer в модели provider/model на таймауте 1m в worktree задачи", got)
+	}
+	for _, want := range []string{
+		"#11",
+		"Доработка в том же PR",
+		issueBody,
+		spec,
+		f.config.Worktree,
+		"ожидаемая ветка: " + branch,
+		"базовая ветка PR: " + base,
+		"git rev-parse --show-toplevel",
+		"git branch --show-current",
+		"До первой правки сверь",
+	} {
+		if !strings.Contains(got.Message, want) {
+			t.Errorf("сообщение не содержит %q:\n%s", want, got.Message)
+		}
+	}
+	if !filepath.IsAbs(f.config.Worktree) {
+		t.Errorf("путь worktree %q не абсолютный", f.config.Worktree)
+	}
+	event, err := f.st.Events(context.Background(), f.attempt.ID)
+	if err != nil || len(event) != 1 || event[0].Stage != store.StageWaitingPR || event[0].CallID == 0 ||
+		event[0].Role != runner.RoleDeveloper || event[0].SHA != "" {
+		t.Errorf("Events() = %+v, %v; want переход в %s с вызовом developer", event, err, store.StageWaitingPR)
+	}
+	if workspace, err := f.st.Workspace(context.Background(), f.task.ID); err != nil ||
+		workspace.Path != f.config.Worktree || workspace.Branch != branch {
+		t.Errorf("Workspace() = %+v, %v; want %s на %s", workspace, err, f.config.Worktree, branch)
+	}
+}
+
+func TestPullRequestFoundByTaskBranchAfterDeveloperCall(t *testing.T) {
+	f := newFixture(t, 0)
+	f.openPull(headA)
+	result := f.step()
+	if result.Stage != store.StageWaitingPRCI || result.SHA != headA || !strings.Contains(result.Reason, "PR #7") {
+		t.Errorf("Step() = %+v; want %s на %s", result, store.StageWaitingPRCI, headA)
+	}
+	pull, err := f.st.PullRequest(context.Background(), f.attempt.ID)
+	if err != nil || pull.Number != 7 || pull.Repo != repo || pull.HeadBranch != branch ||
+		pull.BaseBranch != base || pull.HeadSHA != headA || pull.URL != prURL || pull.UpdatedAt.IsZero() {
+		t.Errorf("PullRequest() = %+v, %v; want PR 7 репозитория %s, ветки %s → %s, HEAD %s",
+			pull, err, repo, branch, base, headA)
+	}
+	f.expectStage(store.StageWaitingPRCI, headA, "открыт PR #7")
+	events, err := f.st.Events(context.Background(), f.attempt.ID)
+	if err != nil || len(events) != 1 || events[0].Stage != store.StageWaitingPRCI || events[0].SHA != headA ||
+		events[0].CallID == 0 || events[0].Role != runner.RoleDeveloper || !strings.Contains(events[0].Reason, "открыт PR #7") {
+		t.Errorf("Events() = %+v, %v; want переход в waiting-pr-ci на %s с вызовом developer", events, err, headA)
+	}
+
+	t.Run("pull request appears later", func(t *testing.T) {
+		f := newFixture(t, 0)
+		f.step()
+		f.expectStage(store.StageWaitingPR, "", "не найден")
+		pull, err := f.st.PullRequest(context.Background(), f.attempt.ID)
+		if !errors.Is(err, store.ErrNotFound) || pull != (store.PullRequest{}) {
+			t.Errorf("PullRequest() до открытия PR = %+v, %v; want %v", pull, err, store.ErrNotFound)
+		}
+		// Пока PR нет, повторный шаг ничего не выдаёт и не пишет в журнал.
+		f.step()
+		f.expectStage(store.StageWaitingPR, "", "не найден")
+		if events, err := f.st.Events(context.Background(), f.attempt.ID); err != nil || len(events) != 1 {
+			t.Errorf("Events() = %d записей, %v; want 1", len(events), err)
+		}
+		f.openPull(headA)
+		result := f.step()
+		if result.Stage != store.StageWaitingPRCI || result.SHA != headA {
+			t.Errorf("Step() после открытия PR = %+v; want %s на %s", result, store.StageWaitingPRCI, headA)
+		}
+		if len(f.roles.commands) != 1 {
+			t.Errorf("запущено %d вызовов; want 1: developer не повторяется", len(f.roles.commands))
+		}
+		if events, err := f.st.Events(context.Background(), f.attempt.ID); err != nil || len(events) != 2 ||
+			events[1].Stage != store.StageWaitingPRCI || events[1].CallID != 0 || events[1].Role != "" {
+			t.Errorf("Events() = %+v, %v; want переход без вызова, когда PR найден позже", events, err)
+		}
+	})
+
+	t.Run("github refuses the search", func(t *testing.T) {
+		f := newFixture(t, 0)
+		f.gh.headErr = fmt.Errorf("PR %s: %w", repo, github.ErrUnauthorized)
+		if _, err := f.d.Step(context.Background(), f.task.ID); !errors.Is(err, github.ErrUnauthorized) {
+			t.Fatalf("Step() error = %v; want %v", err, github.ErrUnauthorized)
+		}
+		f.expectStage(store.StageDeveloping, "", "")
+		if events, err := f.st.Events(context.Background(), f.attempt.ID); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("после отказа в журнале есть записи: %+v, %v", events, err)
+		}
+		if pull, err := f.st.PullRequest(context.Background(), f.attempt.ID); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("после отказа сохранён PR: %+v, %v", pull, err)
+		}
+	})
+}
+
+func TestWaitForRequiredChecksOfThePullRequestCommit(t *testing.T) {
+	key := github.CIKey{Repo: repo, Branch: branch, Event: github.EventPullRequest, SHA: headA}
+
+	t.Run("pending keeps the wait", func(t *testing.T) {
+		f := newFixture(t, 0)
+		f.openPull(headA)
+		f.step()
+		f.setCI(headA, github.Check{Name: "check", State: github.CIPending, Status: "in_progress"})
+		result := f.step()
+		if result.Stage != store.StageWaitingPRCI || result.SHA != headA {
+			t.Errorf("Step() = %+v; want %s на %s", result, store.StageWaitingPRCI, headA)
+		}
+		if len(f.gh.keys) != 1 || f.gh.keys[0] != key {
+			t.Errorf("ключи CI = %+v; want %+v", f.gh.keys, key)
+		}
+		checks, err := f.st.Checks(context.Background(), f.attempt.ID)
+		if err != nil || len(checks) != 1 || checks[0].SHA != headA || checks[0].State != github.CIPending ||
+			checks[0].Event != github.EventPullRequest || checks[0].Branch != branch || checks[0].Number != 7 ||
+			!strings.Contains(checks[0].Detail, `"name":"check"`) {
+			t.Errorf("Checks() = %+v, %v; want наблюдение pending на %s", checks, err, headA)
+		}
+		if len(f.roles.commands) != 1 {
+			t.Errorf("запущено %d вызовов; want 1: пока CI идёт, роли не запускаются", len(f.roles.commands))
+		}
+	})
+
+	t.Run("success calls a fresh reviewer", func(t *testing.T) {
+		f := newFixture(t, 0)
+		f.openPull(headA)
+		f.step()
+		f.step()
+		if len(f.roles.commands) != 2 {
+			t.Fatalf("запущено %d вызовов; want 2", len(f.roles.commands))
+		}
+		got := f.roles.commands[1]
+		if got.Role != runner.RoleReviewer || got.Fresh || got.Worktree != f.config.Worktree || got.Branch != branch {
+			t.Errorf("команда = %+v; want reviewer в worktree задачи", got)
+		}
+		for _, want := range []string{"PR #7", prURL, "HEAD: " + headA, base, issueBody, verdictMarker, "VERDICT: PASS | FAIL"} {
+			if !strings.Contains(got.Message, want) {
+				t.Errorf("сообщение reviewer не содержит %q:\n%s", want, got.Message)
+			}
+		}
+		// Вывод вызова без вердикта: стадия reviewing, вердикт не записан.
+		f.expectStage(store.StageReviewing, headA, "не подтверждён")
+		if _, err := f.st.Reviews(context.Background(), f.attempt.ID); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("Reviews() без вердикта error = %v; want %v", err, store.ErrNotFound)
+		}
+		if events, err := f.st.Events(context.Background(), f.attempt.ID); err != nil || len(events) != 3 ||
+			events[1].Stage != store.StageReviewing || events[1].Reason != "обязательный CI успешен" || events[1].CallID != 0 ||
+			events[2].Stage != store.StageReviewing || events[2].CallID == 0 || events[2].Role != runner.RoleReviewer {
+			t.Errorf("Events() = %+v, %v; want переход в reviewing без вызова, затем запись вызова reviewer", events, err)
+		}
+	})
+
+	t.Run("failure goes to rework with the failed check", func(t *testing.T) {
+		f := newFixture(t, 0)
+		f.openPull(headA)
+		f.step()
+		f.setCI(headA, github.Check{Name: "check", State: github.CIPending, Status: "in_progress"},
+			github.Check{Name: "lint", State: github.CIFailure, Status: "completed", Conclusion: "timed_out", URL: jobURL})
+		result := f.step()
+		if result.Stage != store.StageRework || result.SHA != headA || !strings.Contains(result.Reason, "lint") ||
+			!strings.Contains(result.Reason, "failure (timed_out)") || !strings.Contains(result.Reason, jobURL) ||
+			strings.Contains(result.Reason, "check:") {
+			t.Errorf("Step() = %+v; want %s с именем, состоянием и ссылкой упавшей проверки", result, store.StageRework)
+		}
+		f.expectStage(store.StageRework, headA, "упали проверки")
+		if events, err := f.st.Events(context.Background(), f.attempt.ID); err != nil || len(events) != 2 ||
+			events[1].Stage != store.StageRework || events[1].CallID != 0 {
+			t.Errorf("Events() = %+v, %v; want переход в rework без вызова", events, err)
+		}
+	})
+
+	t.Run("github refuses the checks", func(t *testing.T) {
+		f := newFixture(t, 0)
+		f.openPull(headA)
+		f.step()
+		f.gh.ciErr = fmt.Errorf("CI %s: %w", headA, github.ErrUnavailable)
+		if _, err := f.d.Step(context.Background(), f.task.ID); !errors.Is(err, github.ErrUnavailable) {
+			t.Fatalf("Step() error = %v; want %v", err, github.ErrUnavailable)
+		}
+		f.expectStage(store.StageWaitingPRCI, headA, "открыт PR #7")
+		if _, err := f.st.Checks(context.Background(), f.attempt.ID); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("после отказа сохранено наблюдение CI: %v; want %v", err, store.ErrNotFound)
+		}
+	})
+}
+
+func TestNewRejectsIncompleteConfig(t *testing.T) {
+	f := newFixture(t, 0)
+	for _, tc := range []struct {
+		name   string
+		change func(*Config)
+	}{
+		{"no repo", func(c *Config) { c.Repo = "" }},
+		{"no base", func(c *Config) { c.Base = "" }},
+		{"no branch", func(c *Config) { c.Branch = "" }},
+		{"no spec", func(c *Config) { c.Spec = "" }},
+		{"no reviewer", func(c *Config) { c.Reviewer = "" }},
+		{"no model", func(c *Config) { c.Model = "" }},
+		{"relative worktree", func(c *Config) { c.Worktree = "issue-11" }},
+		{"no checks", func(c *Config) { c.Checks = nil }},
+		{"zero timeout", func(c *Config) { c.Timeout = 0 }},
+		{"negative reworks", func(c *Config) { c.Reworks = -1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := f.config
+			tc.change(&config)
+			if _, err := New(f.st, f.gh, f.roles, config); !errors.Is(err, ErrInvalid) {
+				t.Errorf("New() error = %v; want %v", err, ErrInvalid)
+			}
+		})
+	}
+	if _, err := New(nil, f.gh, f.roles, f.config); !errors.Is(err, ErrInvalid) {
+		t.Errorf("New() без хранилища error = %v; want %v", err, ErrInvalid)
+	}
+	if d, err := New(f.st, f.gh, f.roles, f.config); err != nil || d.config.Reworks != DefaultReworks {
+		t.Errorf("New() = %+v, %v; want предел доработок по умолчанию %d", d, err, DefaultReworks)
+	}
+}
+
+func TestStepNeedsActiveAttemptAndIssuesNothingInTerminalStages(t *testing.T) {
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	if _, err := f.d.Step(ctx, f.task.ID+99); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("Step() неизвестной задачи error = %v; want %v", err, store.ErrNotFound)
+	}
+	for _, stage := range []string{store.StageReviewed, store.StageNeedsHuman} {
+		if _, err := f.st.SetStage(ctx, f.attempt.ID, stage, "решение "+stage, headA, 0, ""); err != nil {
+			t.Fatalf("SetStage(%s) error = %v", stage, err)
+		}
+		got, err := f.d.Step(ctx, f.task.ID)
+		if err != nil || got != (Result{Stage: stage, Reason: "решение " + stage, SHA: headA}) {
+			t.Errorf("Step() в %s = %+v, %v; want сохранённые стадия, причина и SHA", stage, got, err)
+		}
+	}
+	if len(f.roles.commands) != 0 || len(f.gh.keys) != 0 || len(f.gh.labeled) != 0 {
+		t.Errorf("в конечных стадиях что-то выдано: команды %d, CI %d, метки %d",
+			len(f.roles.commands), len(f.gh.keys), len(f.gh.labeled))
+	}
+	if events, err := f.st.Events(ctx, f.attempt.ID); err != nil || len(events) != 2 {
+		t.Errorf("Events() = %d записей, %v; want 2: шаги в конечных стадиях ничего не пишут", len(events), err)
+	}
+}
