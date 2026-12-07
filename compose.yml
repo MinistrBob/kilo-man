@@ -1,0 +1,81 @@
+# kilo-man, каркас первой вехи: координатор и исполнитель в отдельных контейнерах.
+#
+# Параметры стенда — в .env рядом с этим файлом (образец — .env.example). Секреты в Git
+# не попадают: учётные данные роли лежат в файле executor.env вне репозитория.
+#
+# Контейнер исполнителя создаётся на каждый вызов координатором через Docker Engine API.
+# Его монтирования координатор получает флагами --executor-binds: этот список и
+# x-executor-volumes должны совпадать. Сервис executor — тот же шаблон для ручных
+# проверок (docker compose --profile manual run --rm executor ...); сам он не запускается.
+
+name: kilo-man
+
+x-executor: &executor
+  image: ${KILO_MAN_EXECUTOR_IMAGE:?}
+  user: ${KILO_MAN_UID:-1000}:${KILO_MAN_GID:-1000}
+  restart: "no"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  networks: [internal]
+  volumes: &executor-volumes
+    # Рабочие копии Git с worktree — один и тот же путь /work при пересоздании контейнеров.
+    - ${KILO_MAN_EXECUTOR_DATA:?}/work:/work
+    # Роли и настройки Kilo CLI, включая ключи провайдеров модели.
+    - ${KILO_MAN_EXECUTOR_DATA:?}/kilo-config:/home/kilo/.config/kilo
+    # Сессии Kilo переживают пересоздание контейнера и перезагрузку ВМ.
+    - ${KILO_MAN_EXECUTOR_DATA:?}/kilo-data:/home/kilo/.local/share/kilo
+    # Полные логи вызовов.
+    - ${KILO_MAN_EXECUTOR_DATA:?}/logs:/var/log/kilo-man
+    # Кэши стека тестового ТП: модули и сборка Go.
+    - ${KILO_MAN_EXECUTOR_DATA:?}/go:/home/kilo/go
+    - ${KILO_MAN_EXECUTOR_DATA:?}/go-build:/home/kilo/.cache
+
+services:
+  coordinator:
+    image: ${KILO_MAN_COORDINATOR_IMAGE:?}
+    # Пользователь и группа Docker хоста нужны для доступа к сокету и каталогу данных.
+    user: ${KILO_MAN_UID:-1000}:${KILO_MAN_GID:-1000}
+    group_add: ["${DOCKER_GID:?}"]
+    restart: unless-stopped
+    command:
+      - coordinator
+      - --db
+      - /data/km/km.sqlite
+      - --docker
+      - /var/run/docker.sock
+      - --executor-image
+      - ${KILO_MAN_EXECUTOR_IMAGE:?}
+      - --executor-network
+      - kilo-man_internal
+      - --executor-user
+      - ${KILO_MAN_UID:-1000}:${KILO_MAN_GID:-1000}
+      - --executor-binds
+      - ${KILO_MAN_EXECUTOR_DATA:?}/work:/work
+      - --executor-binds
+      - ${KILO_MAN_EXECUTOR_DATA:?}/kilo-config:/home/kilo/.config/kilo
+      - --executor-binds
+      - ${KILO_MAN_EXECUTOR_DATA:?}/kilo-data:/home/kilo/.local/share/kilo
+      - --executor-binds
+      - ${KILO_MAN_EXECUTOR_DATA:?}/logs:/var/log/kilo-man
+      - --executor-binds
+      - ${KILO_MAN_EXECUTOR_DATA:?}/go:/home/kilo/go
+      - --executor-binds
+      - ${KILO_MAN_EXECUTOR_DATA:?}/go-build:/home/kilo/.cache
+      - --executor-env-file
+      - /run/kilo-man/executor.env
+    volumes:
+      # База SQLite и журнал координатора. Исполнителю этот каталог недоступен.
+      - ${KILO_MAN_COORDINATOR_DATA:?}:/data/km
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${KILO_MAN_SECRETS_DIR:?}/executor.env:/run/kilo-man/executor.env:ro
+    networks: [internal]
+
+  executor:
+    <<: *executor
+    profiles: [manual]
+
+networks:
+  # Внутренняя сеть Compose: только координатор и исполнители. Порты наружу не публикуются,
+  # исходящие соединения исполнителя к GitHub и провайдеру модели остаются.
+  internal:
+    name: kilo-man_internal

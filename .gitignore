@@ -4,5 +4,7 @@
 .kilo/agent-manager.json
 
 .env
-
+# Учётные данные роли и данные стенда — вне Git.
+*.env
+/data/
 /bin/
