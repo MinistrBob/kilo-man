@@ -386,14 +386,15 @@ type callOf struct {
 	err  error
 }
 
-// vanished runs the call of the fixture in the vanish mode of the stand-in: the descendant left
-// the group, the worktree and its environment and runs on. The call ends unknown, the slot of
-// the attempt stays held. It returns the call and the pid of the descendant.
-func (f *fixture) vanished(t *testing.T) (store.Call, int) {
+// vanished runs the call of the fixture in the given vanish mode of the stand-in: the descendant
+// left the group, the worktree and its environment and runs on. In the mode vanish the role waits
+// for the timeout, in vanish-leave it ends by itself. The call ends unknown, the slot of the
+// attempt stays held. It returns the call and the pid of the descendant.
+func (f *fixture) vanished(t *testing.T, mode string) (store.Call, int) {
 	t.Helper()
 	ctx := context.Background()
 	task, attempt := f.reserved.Task.ID, f.reserved.Attempt.ID
-	scenario(t, f.dir, "mode", "vanish")
+	scenario(t, f.dir, "mode", mode)
 	slow := f.command
 	slow.Timeout = 2 * time.Second
 	stopEscaped(t, f.dir)
@@ -402,12 +403,13 @@ func (f *fixture) vanished(t *testing.T) (store.Call, int) {
 		return callOf{call: call, err: err}
 	})
 	if got.err != nil {
-		t.Fatalf("Call() по таймауту error = %v", got.err)
+		t.Fatalf("Call() в режиме %s error = %v", mode, got.err)
 	}
 	timed := got.call
-	if timed.State != store.CallUnknown || !strings.Contains(timed.Err, "превышен таймаут") ||
-		!strings.Contains(timed.Err, "не подтверждена") || !strings.Contains(timed.Err, "ждёт решения человека") {
-		t.Errorf("Call() по таймауту = %+v; want неизвестное состояние, задача ждёт решения человека", timed)
+	if timed.State != store.CallUnknown || !strings.Contains(timed.Err, "не подтверждена") ||
+		!strings.Contains(timed.Err, "ждёт решения человека") ||
+		(mode == "vanish") != strings.Contains(timed.Err, "превышен таймаут") {
+		t.Errorf("Call() в режиме %s = %+v; want неизвестное состояние, задача ждёт решения человека", mode, timed)
 	}
 	pid := escaped(t, f.dir)
 	if !strings.Contains(timed.Err, fmt.Sprintf("pid %d", pid)) {
@@ -449,7 +451,7 @@ func (f *fixture) rejects(t *testing.T, restarted *Calls, timed store.Call) {
 
 func TestCallKeepsSlotAndWorktreeWhileVanishedDescendantRuns(t *testing.T) {
 	f := newFixture(t, 1)
-	timed, _ := f.vanished(t)
+	timed, _ := f.vanished(t, "vanish")
 
 	// The descendant is alive and invisible: the worktree goes to no next call, and the search
 	// that finds nothing is not a confirmation.
@@ -458,9 +460,21 @@ func TestCallKeepsSlotAndWorktreeWhileVanishedDescendantRuns(t *testing.T) {
 	assertRunning(t, f.dir)
 }
 
+func TestCallKeepsSlotAndWorktreeWhileVanishedDescendantOutlivesTheRole(t *testing.T) {
+	f := newFixture(t, 1)
+	timed, _ := f.vanished(t, "vanish-leave")
+
+	// The role ended by itself with the code 0: its orphan keeps the slot and the worktree from
+	// the next call, in this process and after a restart alike.
+	scenario(t, f.dir, "mode", "")
+	f.rejects(t, f.calls, timed)
+	f.rejects(t, f.reopen(), timed)
+	assertRunning(t, f.dir)
+}
+
 func TestCallStaysUnknownAfterRestartWhileStopIsUnconfirmed(t *testing.T) {
 	f := newFixture(t, 1)
-	timed, pid := f.vanished(t)
+	timed, pid := f.vanished(t, "vanish")
 
 	// The coordinator restarts: a new connection to the same database finds no process of the
 	// call and must not take it for a confirmation.

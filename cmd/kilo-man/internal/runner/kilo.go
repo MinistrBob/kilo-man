@@ -109,14 +109,21 @@ func runArgs(cmd Command, session string) []string {
 // Run starts the CLI with args in dir, writes its full output to output and waits for the end of
 // the process. The mark of the call travels to every process the call starts in its environment.
 // The process leads its own process group: when ctx ends first or the process leaves descendants
-// behind, the whole group is killed. The stop is confirmed only on positive evidence: the process
-// has been waited for, the group kill has not failed, no descendant of the call was seen outside
-// the group before the kill, the output of the call has ended and no process of the call carries
-// the mark or works in dir. A search that finds nothing after a descendant has left the group is
-// not a confirmation: the call stays unconfirmed until a human decides.
+// behind, the whole group is killed. The executor adopts the orphans of the call (adopt), so a
+// descendant that left the group stays visible after the leader is waited for, whether the role
+// ended by the timeout or by itself. The stop is confirmed only on positive evidence: the
+// process has been waited for, the group kill has not failed, the output of the call has ended,
+// no process of the call carries the mark or works in dir and no process of the call that
+// survived the group runs on as the orphan of the executor or the child of such a process. A
+// process seen outside the group that has ended by the time the reason is assembled does not
+// keep the call unconfirmed. After a restart nothing confirms the stop: a search that finds
+// nothing is not a confirmation, the call stays unconfirmed until a human decides.
 func (k *Kilo) Run(ctx context.Context, mark, dir string, args []string, output io.Writer) (Outcome, error) {
 	if err := ctx.Err(); err != nil {
 		return Outcome{}, fmt.Errorf("kilo run не начат: %w", err)
+	}
+	if err := adopt(); err != nil {
+		return Outcome{}, err
 	}
 	track := &events{}
 	// Both streams go through one pipe of the runner. The process gets the write end as a file, so
@@ -137,27 +144,34 @@ func (k *Kilo) Run(ctx context.Context, mark, dir string, args []string, output 
 		return Outcome{}, fmt.Errorf("запуск Kilo CLI: %w", err)
 	}
 	writer.Close() // the runner holds no write end: the stream ends with the processes of the call
+	group := -cmd.Process.Pid
+	// The leader is not waited for yet: its record stays in /proc for the read of its start time.
+	started, err := readStat(cmd.Process.Pid)
+	if err != nil {
+		// The call cannot be told from the rest of the system: it is stopped, and nothing can
+		// confirm what it left behind.
+		_ = killGroup(group)
+		_ = cmd.Wait()
+		return Outcome{Err: "остановка процесса и его потомков не подтверждена: лидер вызова не читается в /proc: " +
+			err.Error() + waiting}, nil
+	}
+	leader := leaderRef{pid: cmd.Process.Pid, start: started.start}
+	running.add(leader)
+	defer running.remove(leader)
 	copied := make(chan struct{})
 	go func() {
 		_, _ = io.Copy(io.MultiWriter(output, track), reader)
 		close(copied)
 	}()
-	group := -cmd.Process.Pid
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 
 	outcome := Outcome{Stopped: true}
 	var waited error
-	var escaped []leftover // the descendants seen outside the group before its kill
-	var looked error
 	select {
 	case waited = <-done:
-		// The leader has exited, the group is alive: its members still lead to their children.
-		escaped, looked = outside(cmd.Process.Pid)
 	case <-ctx.Done():
 		outcome.TimedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
-		// The tree of the call is intact: a descendant that left the group is seen by its parent.
-		escaped, looked = outside(cmd.Process.Pid)
 		if err := killGroup(group); err != nil {
 			outcome.Stopped = false
 		}
@@ -175,16 +189,18 @@ func (k *Kilo) Run(ctx context.Context, mark, dir string, args []string, output 
 	track.flush()
 	outcome.Session = track.session
 	outcome.Err = failure(track.errs, waited, outcome)
-	if outcome.Stopped || looked != nil {
+	if outcome.Stopped {
 		// A process that left the group survives its kill: the call stays unconfirmed while it
-		// lives or keeps the output of the call open. A descendant seen outside the group is
-		// named even when no search by the mark or the directory finds it afterwards.
+		// lives or keeps the output of the call open. After the kill the processes of the call
+		// are seen by the mark, by the directory or as the orphans of the executor with their
+		// children; those that have ended by now are not named.
+		escaped, looked := outside(leader, mark)
 		var found []leftover
 		var err error
 		if looked != nil {
 			err = looked
 		} else if found, err = remaining(mark, dir); err == nil {
-			found = append(found, missing(found, escaped)...)
+			found = living(append(found, missing(found, escaped)...))
 		}
 		switch {
 		case err != nil:
@@ -198,6 +214,7 @@ func (k *Kilo) Run(ctx context.Context, mark, dir string, args []string, output 
 			}
 		}
 	}
+	reap()
 	return outcome, nil
 }
 
