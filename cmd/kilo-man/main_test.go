@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -10,8 +13,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
 
 func TestHelp(t *testing.T) {
@@ -292,4 +299,167 @@ func gitFixture(t *testing.T, repo string, args ...string) string {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
 	}
 	return strings.TrimSpace(string(out))
+}
+
+// TestRunKiloCLI is the Kilo CLI stand-in of TestRun: the scenario directory is in KILO_MAN_TEST_KILO.
+func TestRunKiloCLI(t *testing.T) {
+	if dir := os.Getenv("KILO_MAN_TEST_KILO"); dir != "" {
+		os.Exit(runKiloStandIn(dir))
+	}
+}
+
+func runKiloStandIn(dir string) int {
+	var args []string
+	for i, arg := range os.Args {
+		if arg == "--" {
+			args = os.Args[i+1:]
+		}
+	}
+	log, err := os.OpenFile(filepath.Join(dir, "args"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return 97
+	}
+	fmt.Fprintln(log, strings.Join(args, " "))
+	log.Close()
+	switch args[0] {
+	case "--version":
+		fmt.Println("7.8.32-test")
+	case "agent":
+		if agents, _ := os.ReadFile(filepath.Join(dir, "agents")); len(agents) > 0 {
+			fmt.Print(string(agents))
+		} else {
+			fmt.Println("developer (primary)\nreviewer (primary)")
+		}
+	case "run":
+		session := fmt.Sprintf("ses_%d", os.Getpid())
+		for i, arg := range args {
+			if arg == "--session" {
+				session = args[i+1]
+			}
+		}
+		fmt.Printf(`{"type":"text","timestamp":1,"sessionID":%q,"part":{"type":"text","text":"готово"}}`+"\n", session)
+	}
+	return 0
+}
+
+func TestRun(t *testing.T) {
+	root := t.TempDir()
+	// ТП: локальный origin с develop и его клон.
+	origin, seed, repo := filepath.Join(root, "origin.git"), filepath.Join(root, "seed"), filepath.Join(root, "tp")
+	gitFixture(t, root, "init", "--quiet", "--bare", "--template=", origin)
+	gitFixture(t, root, "init", "--quiet", "--template=", seed)
+	if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte("ТП\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, seed, "add", "--all")
+	gitFixture(t, seed, "commit", "--quiet", "-m", "initial")
+	gitFixture(t, seed, "push", "--quiet", origin, "HEAD:refs/heads/develop")
+	gitFixture(t, root, "clone", "--quiet", origin, repo)
+
+	kiloDir := filepath.Join(root, "kilo")
+	if err := os.Mkdir(kiloDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nexec \"" + os.Args[0] + "\" -test.run=^TestRunKiloCLI$ -- \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(kiloDir, "kilo"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KILO_MAN_TEST_KILO", kiloDir)
+
+	const db = "kilo-man.db"
+	open := func() *store.Store {
+		t.Helper()
+		st, err := store.Open(filepath.Join(root, db))
+		if err != nil {
+			t.Fatalf("store.Open() error = %v", err)
+		}
+		t.Cleanup(func() { st.Close() })
+		return st
+	}
+	ctx := context.Background()
+	reserved, err := open().Reserve(ctx, github.Issue{RepoID: "R", IssueID: "I_9", Number: 9,
+		Title: "Один слот", Body: "Тело", URL: "https://github.com/example/tp/issues/9"}, 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	task, attempt := reserved.Task.ID, reserved.Attempt.ID
+	worktree := filepath.Join(root, "issue-9")
+	const branch = "feature/9-single-slot"
+	call := func(role, message string) (int, callResult, string) {
+		t.Helper()
+		args := []string{"run", "--db", filepath.Join(root, db), "--task", strconv.Itoa(int(task)), "--repo", repo,
+			"--worktree", worktree, "--branch", branch, "--role", role, "--model", "provider/model",
+			"--variant", "high", "--timeout", "1m", "--message", message, "--kilo", filepath.Join(kiloDir, "kilo")}
+		var stdout, stderr bytes.Buffer
+		code := run(args, &stdout, &stderr)
+		var result callResult
+		if err := json.Unmarshal(stdout.Bytes(), &result); err != nil && stdout.Len() > 0 {
+			t.Fatalf("invalid result %q: %v", stdout.String(), err)
+		}
+		return code, result, stderr.String()
+	}
+
+	code, developer, stderr := call("developer", "Выполни issue #9")
+	if code != 0 || stderr != "" {
+		t.Fatalf("run(developer) = %d, stdout = %+v, stderr = %q; want success", code, developer, stderr)
+	}
+	if developer.State != store.CallStopped || developer.Error != "" || !strings.HasPrefix(developer.Session, "ses_") {
+		t.Errorf("developer = %+v; want остановленный вызов с сессией", developer)
+	}
+	st := open()
+	if saved, err := st.Session(ctx, task, "developer"); err != nil || saved.ID != developer.Session {
+		t.Errorf("Session(developer) = %+v, %v; want %s", saved, err, developer.Session)
+	}
+	if workspace, err := st.Workspace(ctx, task); err != nil || workspace.Path != worktree || workspace.Branch != branch {
+		t.Errorf("Workspace() = %+v, %v; want %s на %s", workspace, err, worktree, branch)
+	}
+	if got := gitFixture(t, worktree, "branch", "--show-current"); got != branch {
+		t.Errorf("ветка worktree %s; want %s", got, branch)
+	}
+	if _, err := st.Slot(ctx, attempt); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("слот не освобождён после вызова: %v", err)
+	}
+	if content, err := os.ReadFile(developer.Output); err != nil || !strings.Contains(string(content), developer.Session) {
+		t.Errorf("полный вывод %s = %q, %v; want сессия %s", developer.Output, content, err, developer.Session)
+	}
+	invocations, err := os.ReadFile(filepath.Join(kiloDir, "args"))
+	if err != nil || !strings.Contains(string(invocations),
+		"run --format json --agent developer --model provider/model --variant high --dir "+worktree+" Выполни issue #9\n") {
+		t.Errorf("обращения к CLI = %q, %v; want отдельные значения и каталог задачи", invocations, err)
+	}
+
+	code, reviewer, stderr := call("reviewer", "Проверь коммит")
+	if code != 0 || stderr != "" || reviewer.State != store.CallStopped || reviewer.Session == developer.Session {
+		t.Errorf("run(reviewer) = %d, %+v, stderr = %q; want свежая сессия", code, reviewer, stderr)
+	}
+	if invocations, err := os.ReadFile(filepath.Join(kiloDir, "args")); err != nil || strings.Contains(string(invocations), "--session") {
+		t.Errorf("обращения к CLI = %q, %v; want без --session", invocations, err)
+	}
+	code, again, stderr := call("developer", "Доработка")
+	if code != 0 || again.Session != developer.Session {
+		t.Errorf("повторный run(developer) = %d, %+v, stderr = %q; want та же сессия %s", code, again, stderr, developer.Session)
+	}
+
+	if err := os.WriteFile(filepath.Join(kiloDir, "agents"), []byte("developer (primary)\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr = call("reviewer", "Проверь коммит")
+	if code != 1 || !strings.Contains(stderr, "не предоставляет роль") {
+		t.Errorf("run(reviewer) без роли в профиле = %d, stderr = %q; want отказ до запуска", code, stderr)
+	}
+
+	gitFixture(t, worktree, "checkout", "--quiet", "-b", "feature/9-other")
+	code, _, stderr = call("developer", "Доработка")
+	if code != 1 || !strings.Contains(stderr, "фактическая ветка") {
+		t.Errorf("run(developer) на другой ветке = %d, stderr = %q; want остановку до правок", code, stderr)
+	}
+	if got := gitFixture(t, worktree, "branch", "--show-current"); got != "feature/9-other" {
+		t.Errorf("ветка %s после отказа; want прежняя", got)
+	}
+
+	var stdout, usage bytes.Buffer
+	if code := run([]string{"run", "--db", filepath.Join(root, db)}, &stdout, &usage); code != 2 || stdout.Len() != 0 ||
+		!strings.Contains(usage.String(), "kilo-man run") {
+		t.Errorf("run without parameters = %d, stdout = %q, stderr = %q; want 2 and usage", code, stdout.String(), usage.String())
+	}
 }
