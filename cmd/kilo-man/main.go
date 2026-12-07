@@ -231,14 +231,15 @@ func githubAPIURL() string {
 
 // localRoles is the executor of this build for the dispatcher. The executor runs the roles
 // without containers here, so it cannot look into the process of a call of a former process:
-// its check does not confirm the stop of such a call, and the task waits for the human.
+// its check does not confirm the stop of such a call, and the task waits for the human. The
+// wrapper stands in until the executor learns to check the call by its container; then
+// dispatch gets the executor itself, whose Recheck confirms the stop by the container.
 type localRoles struct {
 	*runner.Calls
 }
 
 func (l localRoles) Recheck(ctx context.Context, call store.Call) (store.Call, error) {
-	return store.Call{}, fmt.Errorf("попытка %d: %w: у вызова %d нет контейнера, остановка прежнего процесса не подтверждена",
-		call.AttemptID, store.ErrCallActive, call.ID)
+	return store.Call{}, fmt.Errorf("попытка %d: %w (вызов %d)", call.AttemptID, store.ErrNoContainer, call.ID)
 }
 
 // runDispatch performs one step of the dispatcher for the task. The result goes to stdout as

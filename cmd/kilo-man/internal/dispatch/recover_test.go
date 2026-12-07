@@ -916,3 +916,92 @@ func TestStepChecksTheUnconfirmedCallBeforeAnythingElse(t *testing.T) {
 			blocked, len(refused.roles.commands), len(refused.gh.labels))
 	}
 }
+
+func TestCheckWithoutAContainerEndsInTheHuman(t *testing.T) {
+	// Локальный режим: у вызова нет контейнера, остановку подтверждает только человек.
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	f.openPull(headA)
+	f.step()
+	f.failOn(headA, commentA)
+	before := events(t, f)
+	slot, err := f.st.TakeSlot(ctx, f.attempt.ID, 1)
+	if err != nil {
+		t.Fatalf("TakeSlot() error = %v", err)
+	}
+	interrupted := f.interrupt(runner.RoleDeveloper)
+	f.openPull(headB)
+	f.roles.recheckErr = fmt.Errorf("попытка %d: %w (вызов %d)", f.attempt.ID, store.ErrNoContainer, interrupted.ID)
+
+	result, err := f.d.Recover(ctx, f.task.ID)
+	if err != nil {
+		t.Fatalf("Recover() error = %v", err)
+	}
+	if result.Stage != store.StageNeedsHuman || result.SHA != headA ||
+		!strings.Contains(result.Reason, "не подтверждена") || !strings.Contains(result.Reason, "нет контейнера") {
+		t.Errorf("Recover() = %+v; want needs-human на %s с причиной вызова без контейнера", result, headA)
+	}
+	f.expectStage(store.StageNeedsHuman, headA, "нет контейнера")
+	if held, err := f.st.Slot(ctx, f.attempt.ID); err != nil || held != slot {
+		t.Errorf("Slot() = %+v, %v; want удержанный %+v", held, err, slot)
+	}
+	if len(f.gh.labels) != 1 || f.gh.labels[0] != store.LabelNeedsHuman || len(f.roles.commands) != 2 {
+		t.Errorf("метки = %v, команд %d; want %s и ничего не выдано", f.gh.labels, len(f.roles.commands), store.LabelNeedsHuman)
+	}
+	after := events(t, f)
+	if len(after) != len(before)+2 || after[len(before)].Kind != store.EventInterrupt ||
+		after[len(before)].Stage != store.StageRework || after[len(before)].CallID != interrupted.ID ||
+		after[len(before)+1].Stage != store.StageNeedsHuman {
+		t.Errorf("Events() = %+v; want стадия до сверки в журнале и needs-human с вызовом %d", after, interrupted.ID)
+	}
+	// Повторная сверка без изменений ничего не освобождает и не дублирует.
+	checked, err := f.d.Recheck(ctx, f.task.ID)
+	if err != nil || checked != result || len(events(t, f)) != len(after) {
+		t.Errorf("Recheck() = %+v, %v; записей %d, было %d; want тот же результат без новых записей",
+			checked, err, len(events(t, f)), len(after))
+	}
+	if held, err := f.st.Slot(ctx, f.attempt.ID); err != nil || held != slot {
+		t.Errorf("Slot() после Recheck = %+v, %v; want всё ещё удержанный", held, err)
+	}
+}
+
+func TestRunningRoleIsReportedWithoutAChange(t *testing.T) {
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	f.openPull(headA)
+	f.step()
+	f.failOn(headA, commentA)
+	saved := f.attemptNow()
+	before := events(t, f)
+	slot, err := f.st.TakeSlot(ctx, f.attempt.ID, 1)
+	if err != nil {
+		t.Fatalf("TakeSlot() error = %v", err)
+	}
+	f.interrupt(runner.RoleDeveloper)
+	f.roles.recheckErr = fmt.Errorf("попытка %d: %w", f.attempt.ID, store.ErrRoleRunning)
+	want := Result{Stage: saved.Stage, Reason: RoleRunning, SHA: saved.SHA}
+
+	// Роль вызова ещё работает у исполнителя: не ошибка и не смена состояния, ничего не выдаётся.
+	for name, check := range map[string]func() (Result, error){
+		"Recover": func() (Result, error) { return f.d.Recover(ctx, f.task.ID) },
+		"Recheck": func() (Result, error) { return f.d.Recheck(ctx, f.task.ID) },
+		"Step":    func() (Result, error) { return f.d.Step(ctx, f.task.ID) },
+	} {
+		if got, err := check(); err != nil || got != want {
+			t.Errorf("%s() = %+v, %v; want %+v без ошибки", name, got, err, want)
+		}
+	}
+	if got := f.attemptNow(); got != saved {
+		t.Errorf("попытка = %+v; want без изменений %+v", got, saved)
+	}
+	if after := events(t, f); len(after) != len(before) {
+		t.Errorf("Events() = %d записей, было %d; want без новых записей", len(after), len(before))
+	}
+	if held, err := f.st.Slot(ctx, f.attempt.ID); err != nil || held != slot {
+		t.Errorf("Slot() = %+v, %v; want удержанный %+v", held, err, slot)
+	}
+	if len(f.roles.commands) != 2 || len(f.gh.labeled) != 0 || len(f.gh.unlabeled) != 0 {
+		t.Errorf("команд %d, меток %d, снятий %d; want ничего не выдано и не помечено",
+			len(f.roles.commands), len(f.gh.labeled), len(f.gh.unlabeled))
+	}
+}

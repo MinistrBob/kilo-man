@@ -144,14 +144,21 @@ func (d *Dispatcher) waitedCall(ctx context.Context, attempt store.Attempt) (sto
 	return store.Call{}, ErrNoInterruptedCall
 }
 
+// RoleRunning is the reason of a check that found the role of the call still working.
+const RoleRunning = "роль вызова ещё работает"
+
 // settle checks the process of the call with the executor and moves the attempt by what the
-// check said: an unconfirmed stop leads to the human, a confirmed one to the decision by the
-// stage of the attempt.
+// check said: an unconfirmed stop, with or without a container to look into, leads to the
+// human; a role that still works changes nothing and is reported; a confirmed stop leads to
+// the decision by the stage of the attempt.
 func (d *Dispatcher) settle(ctx context.Context, attempt store.Attempt, call store.Call) (Result, error) {
 	confirmed, err := d.roles.Recheck(ctx, call)
 	switch {
-	case errors.Is(err, store.ErrCallActive):
+	case errors.Is(err, store.ErrCallActive), errors.Is(err, store.ErrNoContainer):
 		return d.stopUnconfirmed(ctx, attempt, call, err)
+	case errors.Is(err, store.ErrRoleRunning):
+		// The call goes on: its slot stays held and nothing is issued until it ends.
+		return Result{Stage: attempt.Stage, Reason: RoleRunning, SHA: attempt.SHA}, nil
 	case err != nil:
 		return Result{}, fmt.Errorf("попытка %d: сверка вызова %d роли %s: %w", attempt.ID, call.ID, call.Role, err)
 	case confirmed.State != store.CallStopped:

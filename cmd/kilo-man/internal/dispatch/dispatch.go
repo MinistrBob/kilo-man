@@ -38,8 +38,9 @@ type GitHub interface {
 // Roles is what the dispatcher needs from the executor of the roles. Call continues the saved
 // session of the developer and starts the reviewer in a fresh one. Recheck checks the stop of
 // the process of the call: it returns the call in the state CallStopped when the stop is
-// confirmed, an error with store.ErrCallActive when it is not, and another error when the
-// state of the process did not become known.
+// confirmed; an error with store.ErrCallActive or store.ErrNoContainer when the stop is not
+// confirmed and only a human can confirm it; an error with store.ErrRoleRunning when the role
+// still works; and another error when the state of the process did not become known.
 type Roles interface {
 	Assign(ctx context.Context, taskID int64, path, branch string) (store.Workspace, error)
 	Call(ctx context.Context, taskID int64, cmd runner.Command) (store.Call, error)
@@ -401,6 +402,8 @@ func (d *Dispatcher) currentPull(ctx context.Context, pull store.PullRequest) (g
 // rework calls the developer with the open remarks and the failed checks in the same branch,
 // worktree, pull request and session, up to the limit of reworks. A new HEAD of the pull
 // request starts the checks of the new cycle; the same HEAD leaves the attempt in the rework.
+// A rework the restart interrupted continues as the issue it already was: the call is made
+// again without a new issue, and its result is journalled as a continuation.
 func (d *Dispatcher) rework(ctx context.Context, attempt store.Attempt) (Result, error) {
 	pull, err := d.store.PullRequest(ctx, attempt.ID)
 	if err != nil {
