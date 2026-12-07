@@ -33,6 +33,9 @@ x-executor: &executor
 
 services:
   coordinator:
+    # Ссылка на образ — тег стенда или digest после зелёного CI SHA релиза (docs/deploy.md, «Прод»).
+    # Откат — предыдущая ссылка в .env и `up -d --force-recreate coordinator`; KILO_MAN_EXECUTOR_IMAGE
+    # меняется вместе с ней.
     image: ${KILO_MAN_COORDINATOR_IMAGE:?}
     # Пользователь и группа Docker хоста нужны для доступа к сокету и каталогу данных.
     user: ${KILO_MAN_UID:-1000}:${KILO_MAN_GID:-1000}
