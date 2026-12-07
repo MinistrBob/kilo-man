@@ -24,7 +24,8 @@ const connectUsage = "kilo-man connect --repo <репозиторий> --path <�
 const runUsage = "kilo-man run --db <база SQLite> --task <id> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --role <роль> --model <модель> --timeout <длительность> --message <текст>\n"
 const dispatchUsage = "kilo-man dispatch --db <база SQLite> --task <id> --github <owner/name> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --spec <ссылка> --checks <имена через запятую> --reviewer <учётная запись> --model <модель> [--base <ветка ТП>] [--timeout <длительность>] [--reworks <предел>] [--kilo <путь>] [--slots <предел>] [--recover | --recheck]\n"
 const admitUsage = "kilo-man admit --db <база SQLite> --task <id> --github <owner/name> --checks <имена через запятую> --allow <путь> [--base <ветка ТП>]\n"
-const usage = "kilo-man — координатор разработки\n\nkilo-man [--help]\n" + checkSpecUsage + connectUsage + runUsage + dispatchUsage + admitUsage
+const mergeUsage = "kilo-man merge --db <база SQLite> --task <id> --github <owner/name> --checks <имена через запятую> --allow <путь> [--base <ветка ТП>] [--merge-method <merge|squash|rebase>]\n"
+const usage = "kilo-man — координатор разработки\n\nkilo-man [--help]\n" + checkSpecUsage + connectUsage + runUsage + dispatchUsage + admitUsage + mergeUsage
 
 // githubAPIEnv overrides the GitHub REST API base URL.
 const githubAPIEnv = "KILO_MAN_GITHUB_API_URL"
@@ -65,6 +66,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runDispatch(args[1:], stdout, stderr)
 	case "admit":
 		return runAdmit(args[1:], stdout, stderr)
+	case "merge":
+		return runMerge(args[1:], stdout, stderr)
 	}
 
 	fmt.Fprintf(stderr, "Неизвестный аргумент %q.\n", args[0])
@@ -380,6 +383,63 @@ func runAdmit(args []string, stdout, stderr io.Writer) int {
 	}
 	if err := json.NewEncoder(stdout).Encode(decision); err != nil {
 		fmt.Fprintf(stderr, "Задача %d: не удалось вывести решение: %v\n", *task, err)
+		return 1
+	}
+	return 0
+}
+
+// runMerge performs one merge step of the task: the admission for the current HEAD of its pull
+// request, the request to GitHub and the observation of the checks of the push to the working
+// branch. The result goes to stdout as JSON with the stage, the reason, the HEAD of the pull
+// request, the commit of the merge and the decision of the admission; a failed step leaves the
+// attempt where it stood and names the cause on stderr.
+func runMerge(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("merge", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.Usage = func() { fmt.Fprint(stderr, mergeUsage) }
+	db := flags.String("db", "", "база SQLite КМ")
+	task := flags.Int64("task", 0, "идентификатор задачи в базе")
+	githubRepo := flags.String("github", "", "репозиторий GitHub ТП в виде owner/name")
+	base := flags.String("base", "origin/develop", "рабочая ветка ТП в виде origin/develop или develop")
+	checks := flags.String("checks", "", "имена обязательных проверок через запятую")
+	method := flags.String("merge-method", github.MergeCommit, "метод мержа: merge, squash или rebase")
+	var allowed []string
+	flags.Func("allow", "разрешённый путь ТП, файл или каталог; повторяется для каждого пути", func(path string) error {
+		allowed = append(allowed, path)
+		return nil
+	})
+	if err := flags.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	names := checkNames(*checks)
+	if flags.NArg() != 0 || *db == "" || *task <= 0 || *githubRepo == "" || len(names) == 0 {
+		fmt.Fprintln(stderr, "Укажите --db, положительный --task, --github и --checks без позиционных аргументов.")
+		flags.Usage()
+		return 2
+	}
+
+	st, err := store.Open(*db)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer st.Close()
+	merger, err := dispatch.NewMerger(st, github.NewClient(githubAPIURL(), &http.Client{Timeout: 30 * time.Second}),
+		dispatch.MergeConfig{Repo: *githubRepo, Base: prBranch(*base), Checks: names, Allowed: allowed, Method: *method})
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	result, err := merger.Merge(context.Background(), *task)
+	if err != nil {
+		fmt.Fprintf(stderr, "Шаг мержа диспетчера не выполнен, прежнее состояние сохранено: %v.\n", err)
+		return 1
+	}
+	if err := json.NewEncoder(stdout).Encode(result); err != nil {
+		fmt.Fprintf(stderr, "Задача %d: не удалось вывести результат: %v\n", *task, err)
 		return 1
 	}
 	return 0
