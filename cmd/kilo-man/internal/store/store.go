@@ -577,6 +577,38 @@ func (s *Store) UnjournaledCall(ctx context.Context, attemptID int64, role strin
 	return call, err
 }
 
+// UnconfirmedCalls lists the calls of every attempt whose process is not confirmed stopped,
+// oldest first. An empty list means that every call is confirmed stopped.
+func (s *Store) UnconfirmedCalls(ctx context.Context) ([]Call, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at
+		FROM calls WHERE state <> ? ORDER BY id`, CallStopped)
+	if err != nil {
+		return nil, fmt.Errorf("поиск вызовов без подтверждения: %w", err)
+	}
+	defer rows.Close()
+	var calls []Call
+	for rows.Next() {
+		call, err := scanCall(rows)
+		if err != nil {
+			return nil, fmt.Errorf("поиск вызовов без подтверждения: %w", err)
+		}
+		calls = append(calls, call)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("поиск вызовов без подтверждения: %w", err)
+	}
+	return calls, nil
+}
+
+// Attempt returns the attempt by its ID, or ErrNotFound when there is none.
+func (s *Store) Attempt(ctx context.Context, id int64) (Attempt, error) {
+	attempt, err := scanAttempt(s.db.QueryRowContext(ctx, `SELECT id, task_id, state, created_at, stage, reason, sha, issue_body, merge_sha FROM attempts WHERE id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Attempt{}, fmt.Errorf("попытка %d: %w", id, ErrNotFound)
+	}
+	return attempt, err
+}
+
 // SaveSession stores the session of the role for the task, replacing the former session of the same pair.
 func (s *Store) SaveSession(ctx context.Context, taskID int64, role, sessionID string) error {
 	if role == "" || sessionID == "" {
@@ -661,7 +693,7 @@ func freeSlot(ctx context.Context, q querier, slotLimit int) (int, error) {
 	return free, nil
 }
 
-func scanTask(row *sql.Row) (Task, error) {
+func scanTask(row scanner) (Task, error) {
 	var task Task
 	var created, updated string
 	err := row.Scan(&task.ID, &task.RepoID, &task.IssueID, &task.Number, &task.Title, &task.Body, &task.URL, &created, &updated)
@@ -675,7 +707,7 @@ func scanTask(row *sql.Row) (Task, error) {
 	return task, err
 }
 
-func scanAttempt(row *sql.Row) (Attempt, error) {
+func scanAttempt(row scanner) (Attempt, error) {
 	var attempt Attempt
 	var created string
 	err := row.Scan(&attempt.ID, &attempt.TaskID, &attempt.State, &created, &attempt.Stage, &attempt.Reason, &attempt.SHA,

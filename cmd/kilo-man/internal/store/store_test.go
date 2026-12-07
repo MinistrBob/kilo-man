@@ -626,3 +626,88 @@ func TestOneUnconfirmedCallPerAttemptAcrossReopen(t *testing.T) {
 		t.Errorf("TakeSlot() после открытия = %+v, %v; want прежний слот %d", slot, err, reserved.Slot.Number)
 	}
 }
+
+func TestUnconfirmedCallsListsEveryAttemptAcrossReopen(t *testing.T) {
+	store, path := open(t)
+	ctx := context.Background()
+	first, err := store.Reserve(ctx, issue("R", "I_1", 1, "Первая"), 2)
+	if err != nil {
+		t.Fatalf("Reserve(первая) error = %v", err)
+	}
+	second, err := store.Reserve(ctx, issue("R", "I_2", 2, "Вторая"), 2)
+	if err != nil {
+		t.Fatalf("Reserve(вторая) error = %v", err)
+	}
+	if calls, err := store.UnconfirmedCalls(ctx); err != nil || len(calls) != 0 {
+		t.Fatalf("UnconfirmedCalls() без вызовов = %+v, %v; want пустой список", calls, err)
+	}
+
+	// Остановленный вызов первой задачи не входит; неизвестный и активный входят по номеру.
+	done, err := store.StartCall(ctx, first.Attempt.ID, "developer", "mark-1")
+	if err != nil {
+		t.Fatalf("StartCall() error = %v", err)
+	}
+	done.State = CallStopped
+	if err := store.FinishCall(ctx, done); err != nil {
+		t.Fatalf("FinishCall() error = %v", err)
+	}
+	unknown, err := store.StartCall(ctx, second.Attempt.ID, "developer", "mark-2")
+	if err != nil {
+		t.Fatalf("StartCall(вторая) error = %v", err)
+	}
+	unknown.State, unknown.Err = CallUnknown, "остановка не подтверждена"
+	if err := store.FinishCall(ctx, unknown); err != nil {
+		t.Fatalf("FinishCall() error = %v", err)
+	}
+	active, err := store.StartCall(ctx, first.Attempt.ID, "reviewer", "mark-3")
+	if err != nil {
+		t.Fatalf("StartCall(reviewer) error = %v", err)
+	}
+	listed := func(store *Store) []int64 {
+		t.Helper()
+		calls, err := store.UnconfirmedCalls(ctx)
+		if err != nil {
+			t.Fatalf("UnconfirmedCalls() error = %v", err)
+		}
+		var ids []int64
+		for _, call := range calls {
+			ids = append(ids, call.ID)
+			if call.Mark == "" || call.StartedAt.IsZero() {
+				t.Errorf("вызов %d в списке без метки или времени старта: %+v", call.ID, call)
+			}
+		}
+		return ids
+	}
+	if got := listed(store); len(got) != 2 || got[0] != unknown.ID || got[1] != active.ID {
+		t.Errorf("UnconfirmedCalls() = %v; want [%d %d]", got, unknown.ID, active.ID)
+	}
+	if attempt, err := store.Attempt(ctx, active.AttemptID); err != nil || attempt.TaskID != first.Task.ID || attempt.State != StateActive {
+		t.Errorf("Attempt(%d) = %+v, %v; want активная попытка задачи %d", active.AttemptID, attempt, err, first.Task.ID)
+	}
+	if _, err := store.Attempt(ctx, active.AttemptID+100); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Attempt() неизвестной попытки error = %v; want %v", err, ErrNotFound)
+	}
+
+	// После переоткрытия список тот же; подтверждённый вызов покидает его.
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	store, err = Open(path)
+	if err != nil {
+		t.Fatalf("повторный Open() error = %v", err)
+	}
+	defer store.Close()
+	if got := listed(store); len(got) != 2 || got[0] != unknown.ID || got[1] != active.ID {
+		t.Errorf("UnconfirmedCalls() после открытия = %v; want [%d %d]", got, unknown.ID, active.ID)
+	}
+	unknown.State = CallStopped
+	if err := store.FinishCall(ctx, unknown); err != nil {
+		t.Fatalf("FinishCall() после подтверждения error = %v", err)
+	}
+	if got := listed(store); len(got) != 1 || got[0] != active.ID {
+		t.Errorf("UnconfirmedCalls() после подтверждения = %v; want [%d]", got, active.ID)
+	}
+	if calls := callCount(t, store); calls != 3 {
+		t.Errorf("в базе %d вызовов; want 3: список не добавляет записей", calls)
+	}
+}
