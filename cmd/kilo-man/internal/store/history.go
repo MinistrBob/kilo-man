@@ -210,11 +210,12 @@ func (s *Store) Interrupt(ctx context.Context, attemptID, callID int64, cause st
 	return s.journal(ctx, attemptID, "", cause, "", callID, "", EventInterrupt)
 }
 
-// Resume appends the entry about the continuation of an interrupted call to the journal in one
-// transaction and makes its reason the reason of the attempt; the stage and the HEAD stay as
-// they were. IssuedCalls does not count the entry: the continuation is not a new issue.
-func (s *Store) Resume(ctx context.Context, attemptID int64, reason string, callID int64, role string) (Event, error) {
-	return s.journal(ctx, attemptID, "", reason, "", callID, role, EventResume)
+// Resume appends the entry about the continuation of an interrupted call to the journal and
+// updates the attempt in one transaction. Without a stage the attempt keeps its stage and HEAD
+// and only the reason changes; with a stage the attempt moves to it on the HEAD, as SetStage
+// says. IssuedCalls does not count the entry: the continuation is not a new issue.
+func (s *Store) Resume(ctx context.Context, attemptID int64, stage, reason, sha string, callID int64, role string) (Event, error) {
+	return s.journal(ctx, attemptID, stage, reason, sha, callID, role, EventResume)
 }
 
 // journal appends the entry of the kind to the journal of the attempt and updates the attempt

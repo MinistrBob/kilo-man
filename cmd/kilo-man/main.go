@@ -229,6 +229,18 @@ func githubAPIURL() string {
 	return "https://api.github.com"
 }
 
+// localRoles is the executor of this build for the dispatcher. The executor runs the roles
+// without containers here, so it cannot look into the process of a call of a former process:
+// its check does not confirm the stop of such a call, and the task waits for the human.
+type localRoles struct {
+	*runner.Calls
+}
+
+func (l localRoles) Recheck(ctx context.Context, call store.Call) (store.Call, error) {
+	return store.Call{}, fmt.Errorf("попытка %d: %w: у вызова %d нет контейнера, остановка прежнего процесса не подтверждена",
+		call.AttemptID, store.ErrCallActive, call.ID)
+}
+
 // runDispatch performs one step of the dispatcher for the task. The result goes to stdout as
 // JSON with the stage, the reason and the HEAD; a failed step leaves the attempt where it
 // stood and names the cause on stderr.
@@ -277,9 +289,11 @@ func runDispatch(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	dispatcher, err := dispatch.New(st, github.NewClient(githubAPIURL(), &http.Client{Timeout: 30 * time.Second}), calls,
+	dispatcher, err := dispatch.New(st, github.NewClient(githubAPIURL(), &http.Client{Timeout: 30 * time.Second}),
+		localRoles{calls},
 		dispatch.Config{Repo: *githubRepo, Base: prBranch(*base), Worktree: *worktree, Branch: *branch,
-			Spec: *spec, Checks: names, Reviewer: *reviewer, Model: *model, Timeout: *timeout, Reworks: *reworks})
+			Spec: *spec, Checks: names, Reviewer: *reviewer, Model: *model, Timeout: *timeout, Reworks: *reworks,
+			Slots: *slots})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1

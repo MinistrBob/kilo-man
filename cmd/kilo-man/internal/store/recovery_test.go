@@ -69,7 +69,7 @@ func TestInterruptedCallIsJournaledOnceAndItsContinuationIsNotAnIssue(t *testing
 
 	// Продолжение прерванного вызова — не новая выдача.
 	continuation := stopped("developer", "mark-2")
-	resumed, err := store.Resume(ctx, attempt, "доработка 1 продолжена, HEAD PR не изменился", continuation.ID, "developer")
+	resumed, err := store.Resume(ctx, attempt, "", "доработка 1 продолжена, HEAD PR не изменился", "", continuation.ID, "developer")
 	if err != nil {
 		t.Fatalf("Resume() error = %v", err)
 	}
@@ -106,7 +106,7 @@ func TestInterruptedCallIsJournaledOnceAndItsContinuationIsNotAnIssue(t *testing
 			t.Errorf("Interrupt(%s) = %+v, %v; want пустая запись и %v", tc.name, got, err, ErrNotFound)
 		}
 	}
-	if got, err := store.Resume(ctx, attempt+99, "причина", next.ID, "developer"); !errors.Is(err, ErrNotFound) || got != (Event{}) {
+	if got, err := store.Resume(ctx, attempt+99, "", "причина", "", next.ID, "developer"); !errors.Is(err, ErrNotFound) || got != (Event{}) {
 		t.Errorf("Resume(неизвестная попытка) = %+v, %v; want пустая запись и %v", got, err, ErrNotFound)
 	}
 	if got, err := store.Interrupt(ctx, 0, next.ID, "причина"); !errors.Is(err, ErrInvalid) || got != (Event{}) {
