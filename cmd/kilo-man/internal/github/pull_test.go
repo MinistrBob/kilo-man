@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const pullRequestJSON = `{"id":1,"node_id":"PR_kwD","number":7,"state":"open","merged":false,"html_url":"https://github.com/example/tp/pull/7","head":{"ref":"feature/8-pr-ci-state","sha":"bbbb0000"},"base":{"ref":"develop"}}`
+const pullRequestJSON = `{"id":1,"node_id":"PR_kwD","number":7,"state":"open","merged":false,"html_url":"https://github.com/example/tp/pull/7","head":{"ref":"feature/8-pr-ci-state","sha":"bbbb0000"},"base":{"ref":"develop","sha":"cccc0000"}}`
 const commentsJSON = `[{"id":11,"node_id":"IC_kwDAAA","user":{"login":"kilo-man"},"body":"Отчёт: make check прошёл","created_at":"2026-12-06T19:38:01Z","html_url":"https://github.com/example/tp/pull/7#issuecomment-11"},{"id":12,"node_id":"IC_kwDBBB","user":{"login":"reviewer-bot"},"body":"FAIL на aaaa0000","created_at":"2026-12-06T19:40:00Z","html_url":"https://github.com/example/tp/pull/7#issuecomment-12"}]`
 const reviewsJSON = `[{"id":21,"node_id":"PRR_kwDAAA","user":{"login":"reviewer-bot"},"state":"CHANGES_REQUESTED","body":"FAIL","commit_id":"aaaa0000","submitted_at":"2026-12-06T19:39:00Z","html_url":"https://github.com/example/tp/pull/7#pullrequestreview-21"},{"id":22,"node_id":"PRR_kwDBBB","user":{"login":"reviewer-bot"},"state":"APPROVED","body":"PASS","commit_id":"bbbb0000","submitted_at":"2026-12-06T19:41:00Z","html_url":"https://github.com/example/tp/pull/7#pullrequestreview-22"}]`
 
@@ -42,7 +42,7 @@ func TestPullRequest(t *testing.T) {
 		{
 			name: "head moved to B keeps reviews on A and B", pullBody: pullRequestJSON, commentsBody: commentsJSON, reviewsBody: reviewsJSON,
 			want: PullRequest{
-				Number: 7, State: "open", HeadBranch: "feature/8-pr-ci-state", HeadSHA: "bbbb0000", BaseBranch: "develop", URL: "https://github.com/example/tp/pull/7",
+				Number: 7, State: "open", HeadBranch: "feature/8-pr-ci-state", HeadSHA: "bbbb0000", BaseBranch: "develop", BaseSHA: "cccc0000", URL: "https://github.com/example/tp/pull/7",
 				Comments: []Comment{
 					{
 						ID:        "IC_kwDAAA",
@@ -84,7 +84,7 @@ func TestPullRequest(t *testing.T) {
 		},
 		{
 			name: "no discussion yet", pullBody: pullRequestJSON, commentsBody: `[]`, reviewsBody: `[]`, wantPaths: readAll,
-			want: PullRequest{Number: 7, State: "open", HeadBranch: "feature/8-pr-ci-state", HeadSHA: "bbbb0000", BaseBranch: "develop", URL: "https://github.com/example/tp/pull/7"},
+			want: PullRequest{Number: 7, State: "open", HeadBranch: "feature/8-pr-ci-state", HeadSHA: "bbbb0000", BaseBranch: "develop", BaseSHA: "cccc0000", URL: "https://github.com/example/tp/pull/7"},
 		},
 		{
 			name: "merged pull request", pullBody: `{"number":7,"state":"closed","merged":true,"html_url":"u","head":{"ref":"feature/8-pr-ci-state","sha":"bbbb0000"},"base":{"ref":"develop"}}`, commentsBody: `[]`, reviewsBody: `[]`, wantPaths: readAll,
@@ -192,8 +192,8 @@ func TestPullRequestReadsEveryPage(t *testing.T) {
 
 func TestPullRequestByHead(t *testing.T) {
 	// GitHub answers the list of the branch; a pull request of another head is ignored.
-	const list = `[{"number":7,"html_url":"https://github.com/example/tp/pull/7","head":{"ref":"feature/11-rework","sha":"aaaa0000"},"base":{"ref":"develop"}},
-		{"number":8,"html_url":"https://github.com/example/tp/pull/8","head":{"ref":"feature/11-other","sha":"cccc0000"},"base":{"ref":"develop"}}]`
+	const list = `[{"number":7,"html_url":"https://github.com/example/tp/pull/7","head":{"ref":"feature/11-rework","sha":"aaaa0000"},"base":{"ref":"develop","sha":"cccc0000"}},
+		{"number":8,"html_url":"https://github.com/example/tp/pull/8","head":{"ref":"feature/11-other","sha":"cccc0000"},"base":{"ref":"develop","sha":"dddd0000"}}]`
 	tests := []struct {
 		name    string
 		body    string
@@ -202,7 +202,7 @@ func TestPullRequestByHead(t *testing.T) {
 		wantErr error
 	}{
 		{name: "pull request of the branch", body: list, want: PullRequest{Number: 7, State: "open",
-			HeadBranch: "feature/11-rework", HeadSHA: "aaaa0000", BaseBranch: "develop", URL: "https://github.com/example/tp/pull/7"}},
+			HeadBranch: "feature/11-rework", HeadSHA: "aaaa0000", BaseBranch: "develop", BaseSHA: "cccc0000", URL: "https://github.com/example/tp/pull/7"}},
 		{name: "no pull request yet", body: `[]`, wantErr: ErrNotFound},
 		{name: "pull request without commit", body: `[{"number":7,"html_url":"u","head":{"ref":"feature/11-rework","sha":""},"base":{"ref":"develop"}}]`,
 			wantErr: ErrUnavailable},
