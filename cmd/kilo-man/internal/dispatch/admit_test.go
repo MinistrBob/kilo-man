@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/runner"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
 
@@ -38,9 +40,10 @@ func joined(decision Decision) string {
 	return strings.Join(decision.Reasons, "\n")
 }
 
-// reviewedOn leads the attempt from the first FAIL on A to the PASS of the reviewer on commit,
-// whose verdict carries the given items: the attempt stands in the reviewed stage on commit.
-func (f *fixture) reviewedOn(commit, link string, items ...string) {
+// reviewedOn leads the attempt from the first FAIL on A to the confirmed verdict of the
+// reviewer on commit, whose block carries the given items, and returns the result of that
+// step: the attempt stands where the dispatcher put it.
+func (f *fixture) reviewedOn(commit, link string, items ...string) Result {
 	f.t.Helper()
 	f.openPull(headA)
 	f.step()
@@ -48,11 +51,16 @@ func (f *fixture) reviewedOn(commit, link string, items ...string) {
 	f.pushDuringRework(commit)
 	f.step()
 	f.expectStage(store.StageWaitingPRCI, commit, "")
-	pass := verdictBlock(Pass, commit, items...)
-	f.publishComment(link, "IC_"+strings.ToUpper(commit[:4]), reviewer, pass, duringCall)
-	f.roles.nextOutput = reviewerOutput(pass, link)
-	f.step()
-	f.expectStage(store.StageReviewed, commit, "reviewer: PASS")
+	return f.verdictOn(commit, link, verdictBlock(Pass, commit, items...))
+}
+
+// verdictOn publishes the verdict block on commit from the reviewer's account during the next
+// call of the reviewer and runs the checks with the output of that call naming the comment.
+func (f *fixture) verdictOn(commit, link, block string) Result {
+	f.t.Helper()
+	f.publishComment(link, "IC_"+strings.ToUpper(commit[:4]), reviewer, block, duringCall)
+	f.roles.nextOutput = reviewerOutput(block, link)
+	return f.step()
 }
 
 // corrupt breaks one stored time of the attempt through a second connection, so that the
@@ -72,14 +80,20 @@ func (f *fixture) corrupt(statement string) {
 func TestAdmitAllowsTheMergeOnlyWhenEveryConditionHolds(t *testing.T) {
 	t.Run("every condition holds", func(t *testing.T) {
 		f := newFixture(t, 0)
-		f.reviewedOn(headB, commentB, fixedOnB)
+		if result := f.reviewedOn(headB, commentB, fixedOnB); result.Stage != store.StageReviewed {
+			t.Fatalf("Step() = %+v; want reviewed на %s", result, headB)
+		}
 		if got := f.admit(); !got.Admitted || got.Expected != headB || len(got.Reasons) != 0 {
 			t.Errorf("Admit() = %+v; want допустим на %s без причин", got, headB)
 		}
-		// CI спрашивается для текущего HEAD по событию pull_request.
+		// CI спрашивается для текущего HEAD по событию pull_request; голова рабочей ветки
+		// читается отдельно от base.sha ответа о PR.
 		if key := f.gh.keys[len(f.gh.keys)-1]; key.SHA != headB || key.Event != github.EventPullRequest ||
 			key.Branch != branch || key.Repo != repo {
 			t.Errorf("ключ CI = %+v; want %s на %s по событию %s", key, headB, branch, github.EventPullRequest)
+		}
+		if got := f.gh.branchRead[len(f.gh.branchRead)-1]; got != repo+" "+base {
+			t.Errorf("голова ветки прочитана как %q; want %s %s", got, repo, base)
 		}
 	})
 
@@ -121,8 +135,12 @@ func TestAdmitAllowsTheMergeOnlyWhenEveryConditionHolds(t *testing.T) {
 			"файлы вне разрешённых путей: cmd/other/x.go"},
 		{"changed issue body", func(f *fixture) { f.gh.issue.Body += "\n- [ ] новый критерий" }, headB,
 			"тело issue #11 изменилось с момента выдачи задачи: критерии приёмки нужно сверить заново"},
-		{"advanced base", func(f *fixture) { f.gh.pull.BaseSHA = head(9) }, headB,
+		{"advanced base", func(f *fixture) { f.gh.branch = head(9) }, headB,
 			"база продвинулась, нужна интеграция и новые проверки: сохранён " + baseHead + ", текущий HEAD develop " + head(9)},
+		{"advanced base behind a stale base.sha", func(f *fixture) {
+			f.gh.branch = head(9)
+			f.gh.pull.BaseSHA = baseHead
+		}, headB, "база продвинулась, нужна интеграция и новые проверки: сохранён " + baseHead + ", текущий HEAD develop " + head(9)},
 		{"closed pull request", func(f *fixture) { f.gh.pull.State = "closed" }, headB, `PR #7 не открыт: состояние "closed", не слит`},
 		{"merged pull request", func(f *fixture) { f.gh.pull.State, f.gh.pull.Merged = "closed", true }, headB,
 			`PR #7 не открыт: состояние "closed", слит`},
@@ -131,7 +149,9 @@ func TestAdmitAllowsTheMergeOnlyWhenEveryConditionHolds(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t, 0)
-			f.reviewedOn(headB, commentB, fixedOnB)
+			if result := f.reviewedOn(headB, commentB, fixedOnB); result.Stage != store.StageReviewed {
+				t.Fatalf("Step() = %+v; want reviewed на %s", result, headB)
+			}
 			tc.violate(f)
 			got := f.admit()
 			if got.Admitted || got.Expected != tc.head || joined(got) != tc.reason {
@@ -139,6 +159,36 @@ func TestAdmitAllowsTheMergeOnlyWhenEveryConditionHolds(t *testing.T) {
 			}
 		})
 	}
+
+	// base.sha ответа о PR справочен: расхождение с ним при прежней голове ветки не удерживает.
+	t.Run("stale base.sha with the branch unchanged", func(t *testing.T) {
+		f := newFixture(t, 0)
+		f.reviewedOn(headB, commentB, fixedOnB)
+		f.gh.pull.BaseSHA = head(9)
+		if got := f.admit(); !got.Admitted || got.Expected != headB {
+			t.Errorf("Admit() = %+v; want допустим: голова ветки не менялась, base.sha лишь справочен", got)
+		}
+	})
+
+	// Тело задачи обновляется при каждом подключении issue; критерии сверяются с телом на
+	// момент резервирования попытки.
+	t.Run("issue reconnected with the same body", func(t *testing.T) {
+		f := newFixture(t, 0)
+		f.reviewedOn(headB, commentB, fixedOnB)
+		if _, err := f.st.SaveTask(context.Background(), f.gh.issue); err != nil {
+			t.Fatalf("SaveTask() error = %v", err)
+		}
+		if got := f.admit(); !got.Admitted {
+			t.Errorf("Admit() после повторного подключения issue = %+v; want допустим: тело не менялось", got)
+		}
+		f.gh.issue.Body += "\n- [ ] новый критерий"
+		if _, err := f.st.SaveTask(context.Background(), f.gh.issue); err != nil {
+			t.Fatalf("SaveTask() error = %v", err)
+		}
+		if got := f.admit(); got.Admitted || joined(got) != "тело issue #11 изменилось с момента выдачи задачи: критерии приёмки нужно сверить заново" {
+			t.Errorf("Admit() после изменения тела issue = %+v; want удержан: задача и issue согласованы, но выдача была с другими критериями", got)
+		}
+	})
 
 	t.Run("base commit never saved", func(t *testing.T) {
 		f := newFixture(t, 0)
@@ -155,7 +205,7 @@ func TestAdmitAllowsTheMergeOnlyWhenEveryConditionHolds(t *testing.T) {
 		f.reviewedOn(headB, commentB, fixedOnB)
 		f.gh.files = append(f.gh.files, "Makefile", "cmd/other/x.go")
 		f.gh.issue.Body += "\n- [ ] новый критерий"
-		f.gh.pull.BaseSHA = head(9)
+		f.gh.branch = head(9)
 		f.setCI(headB, github.Check{Name: "check", State: github.CIPending, Status: "in_progress"})
 		got := f.admit()
 		if got.Admitted || len(got.Reasons) != 5 {
@@ -178,15 +228,19 @@ func TestAdmitHoldsTheMergeWithoutAnIndependentVerdict(t *testing.T) {
 		f.step()
 		f.step()
 		f.expectStage(store.StageReviewing, headA, "не подтверждён")
-		// В обсуждении PR есть комментарий PASS от учётной записи reviewer, но вызова с
-		// таким вердиктом нет: комментарий сам по себе не удостоверяет запуск.
+		// В обсуждении PR есть комментарий PASS от учётной записи reviewer, но вызова с таким
+		// вердиктом не было, и комментарий написан до вызова reviewer: он не подтверждается.
 		pass := verdictBlock(Pass, headA)
 		f.gh.pull.Comments = append(f.gh.pull.Comments, github.Comment{ID: "IC_pass", Author: reviewer, Body: pass,
-			URL: commentA, CreatedAt: time.Now()})
+			URL: commentA, CreatedAt: f.roles.calls[1].StartedAt.Add(-time.Hour)})
 		got := f.admit()
 		if got.Admitted || got.Expected != headA || len(got.Reasons) != 1 || got.Reasons[0] !=
 			"независимый PASS reviewer на "+headA+" отсутствует: комментарий с текстом PASS не считается" {
 			t.Errorf("Admit() = %+v; want удержан на %s: нет вердикта запущенного reviewer", got, headA)
+		}
+		// Запись вердикта не появилась.
+		if reviews, err := f.st.Reviews(context.Background(), f.attempt.ID); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("Reviews() после допуска = %+v, %v; want %v: неподтверждённый PASS не записывается", reviews, err, store.ErrNotFound)
 		}
 	})
 
@@ -231,31 +285,37 @@ func TestAdmitHoldsTheMergeWithoutAnIndependentVerdict(t *testing.T) {
 }
 
 func TestAdmitChecksTheEvidenceOfResolvedRemarks(t *testing.T) {
-	t.Run("FIXED without evidence", func(t *testing.T) {
-		f := newFixture(t, 0)
-		f.reviewedOn(headB, commentB, commentA+"#1 | FIXED | исправлено")
-		got := f.admit()
-		if got.Admitted || len(got.Reasons) != 1 || got.Reasons[0] !=
-			"FIXED по пункту "+commentA+"#1 без проверяемого свидетельства (тест или воспроизведение) на "+headB {
-			t.Errorf("Admit() = %+v; want удержан: FIXED без свидетельства не закрывает пункт", got)
-		}
-	})
+	// Тексты без свидетельства: ни имени теста, ни коммита, ни ссылки на требование. Каждый
+	// такой пункт запись не закрывает — reviewer оставил его открытым, и допуск это видит.
+	for _, tc := range []struct{ name, item, missing string }{
+		{"FIXED without evidence", commentA + "#1 | FIXED | исправлено", "reviewer назвал FIXED без проверяемого свидетельства"},
+		{"FIXED mentions a test", commentA + "#1 | FIXED | тест добавлен", "reviewer назвал FIXED без проверяемого свидетельства"},
+		{"DISMISSED says the check is not needed", commentA + "#1 | DISMISSED | проверка не нужна", "reviewer назвал DISMISSED без обоснования"},
+		{"DISMISSED says the test is not needed", commentA + "#1 | DISMISSED | тест не нужен", "reviewer назвал DISMISSED без обоснования"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, 0)
+			ctx := context.Background()
+			if result := f.reviewedOn(headB, commentB, tc.item); result.Stage != store.StageRework ||
+				!strings.Contains(result.Reason, "с открытым пунктом трактован как FAIL") {
+				t.Fatalf("Step() = %+v; want rework: решение без свидетельства не закрывает пункт", result)
+			}
+			got := f.admit()
+			if got.Admitted || got.Expected != headB || joined(got) != "открытый пункт "+commentA+"#1" {
+				t.Errorf("Admit() = %+v; want удержан открытым пунктом %s#1", got, commentA)
+			}
+			saved, err := f.st.Remarks(ctx, f.attempt.ID)
+			if err != nil || len(saved) != 1 || saved[0].Status != Open || !strings.Contains(saved[0].Scenario, tc.missing) {
+				t.Errorf("Remarks() = %+v, %v; want открытая запись с пометкой %q", saved, err, tc.missing)
+			}
+		})
+	}
 
 	t.Run("FIXED with the reproduction on the HEAD", func(t *testing.T) {
 		f := newFixture(t, 0)
 		f.reviewedOn(headB, commentB, commentA+"#1 | FIXED | воспроизведение сценария на "+headB+" прошло")
 		if got := f.admit(); !got.Admitted {
 			t.Errorf("Admit() = %+v; want допустим: FIXED называет коммит воспроизведения", got)
-		}
-	})
-
-	t.Run("DISMISSED without a reason", func(t *testing.T) {
-		f := newFixture(t, 0)
-		f.reviewedOn(headB, commentB, commentA+"#1 | DISMISSED | не считается замечанием")
-		got := f.admit()
-		if got.Admitted || len(got.Reasons) != 1 || got.Reasons[0] !=
-			"DISMISSED по пункту "+commentA+"#1 без обоснования (ссылка на требование или проверку)" {
-			t.Errorf("Admit() = %+v; want удержан: DISMISSED без обоснования не закрывает пункт", got)
 		}
 	})
 
@@ -388,9 +448,254 @@ func TestAdmitReportsUnavailableGitHub(t *testing.T) {
 	}
 }
 
+// manual is a comment of a verdict the step of the dispatcher has not recorded.
+const manual = prURL + "#issuecomment-31"
+
+// failItem is an open item of a verdict FAIL.
+const failItem = "новое | OPEN | повторный запуск нашёл непокрытый случай"
+
+// reviewingOnB leads the attempt from the first FAIL on A to the call of the reviewer on B
+// whose output carries no verdict: the attempt waits in the reviewing stage, and the store has
+// no verdict on B. The call is returned: a verdict published during it has no record yet.
+func (f *fixture) reviewingOnB() store.Call {
+	f.t.Helper()
+	f.openPull(headA)
+	f.step()
+	f.failOn(headA, commentA)
+	f.pushDuringRework(headB)
+	f.step()
+	f.expectStage(store.StageWaitingPRCI, headB, "")
+	f.roles.nextOutput = ""
+	f.step()
+	f.expectStage(store.StageReviewing, headB, "не подтверждён")
+	return f.roles.calls[len(f.roles.calls)-1]
+}
+
+// published adds a verdict comment of the discussion written by the reviewer's account at.
+func published(f *fixture, id, link, body string, at time.Time) {
+	f.gh.pull.Comments = append(f.gh.pull.Comments,
+		github.Comment{ID: id, Author: reviewer, Body: body, URL: link, CreatedAt: at})
+}
+
+func TestAdmitReconcilesTheDiscussionWithTheStoredVerdicts(t *testing.T) {
+	ctx := context.Background()
+	reviewsOf := func(t *testing.T, f *fixture) []store.Review {
+		t.Helper()
+		reviews, err := f.st.Reviews(ctx, f.attempt.ID)
+		if err != nil {
+			t.Fatalf("Reviews() error = %v", err)
+		}
+		return reviews
+	}
+	// reviewingOn returns the attempt reviewed on B with the stored PASS of its reviewer.
+	reviewingOn := func(t *testing.T) (*fixture, store.Call) {
+		t.Helper()
+		f := newFixture(t, 0)
+		if result := f.reviewedOn(headB, commentB, fixedOnB); result.Stage != store.StageReviewed {
+			t.Fatalf("Step() = %+v; want reviewed на %s", result, headB)
+		}
+		return f, f.roles.calls[len(f.roles.calls)-1]
+	}
+
+	t.Run("FAIL outside every call holds the merge", func(t *testing.T) {
+		f, last := reviewingOn(t)
+		published(f, "IC_manual", manual, verdictBlock(Fail, headB, failItem), last.FinishedAt.Add(time.Hour))
+		got := f.admit()
+		if got.Admitted || got.Expected != headB || len(got.Reasons) != 1 ||
+			!strings.HasPrefix(got.Reasons[0], "вердикт FAIL на "+headB+" в "+manual+" не подтверждён: комментарий создан ") ||
+			!strings.HasSuffix(got.Reasons[0], "вне интервалов вызовов reviewer попытки") {
+			t.Errorf("Admit() = %+v; want удержан несверенным FAIL на %s", got, headB)
+		}
+		// Ничего не записано: прежние вердикты и запись замечания на месте, попытка не тронута.
+		if reviews := reviewsOf(t, f); len(reviews) != 2 || reviews[1].Verdict != Pass || reviews[1].CommentID != "IC_BBBB" {
+			t.Errorf("Reviews() = %+v; want прежние FAIL на A и PASS на B", reviews)
+		}
+		if saved, err := f.st.Remarks(ctx, f.attempt.ID); err != nil || len(saved) != 1 || saved[0].Status != Fixed {
+			t.Errorf("Remarks() = %+v, %v; want одна закрытая запись", saved, err)
+		}
+		f.expectStage(store.StageReviewed, headB, "reviewer: PASS")
+	})
+
+	t.Run("FAIL from another account during a call", func(t *testing.T) {
+		f, last := reviewingOn(t)
+		f.gh.pull.Comments = append(f.gh.pull.Comments,
+			github.Comment{ID: "IC_other", Author: "owner", Body: verdictBlock(Fail, headB, failItem), URL: manual,
+				CreatedAt: last.StartedAt})
+		want := "вердикт FAIL на " + headB + " в " + manual + " не подтверждён: автор комментария owner, настроенная учётная запись reviewer " + reviewer
+		if got := f.admit(); got.Admitted || joined(got) != want {
+			t.Errorf("Admit() = %+v; want удержан с причиной:\n%s", got, want)
+		}
+	})
+
+	t.Run("FAIL on another HEAD", func(t *testing.T) {
+		f, last := reviewingOn(t)
+		published(f, "IC_old", manual, verdictBlock(Fail, headA, failItem), last.FinishedAt.Add(time.Hour))
+		want := "вердикт FAIL на " + headA + " в " + manual + " не подтверждён: HEAD вердикта " + headA +
+			" отличается от текущего HEAD " + headB
+		if got := f.admit(); got.Admitted || joined(got) != want {
+			t.Errorf("Admit() = %+v; want удержан с причиной:\n%s", got, want)
+		}
+	})
+
+	t.Run("FAIL disagreeing with the output of its call", func(t *testing.T) {
+		f, last := reviewingOn(t)
+		published(f, "IC_aloud", manual, verdictBlock(Fail, headB, failItem), last.StartedAt)
+		want := "вердикт FAIL на " + headB + " в " + manual + " не подтверждён: вывод вызова " +
+			strconv.FormatInt(last.ID, 10) + " называет вердикт PASS на " + headB + ", а не FAIL на " + headB
+		if got := f.admit(); got.Admitted || joined(got) != want {
+			t.Errorf("Admit() = %+v; want удержан с причиной:\n%s", got, want)
+		}
+	})
+
+	t.Run("confirmed FAIL is stored and holds the merge", func(t *testing.T) {
+		f := newFixture(t, 0)
+		call := f.reviewingOnB()
+		published(f, "IC_fail", manual, verdictBlock(Fail, headB, failItem), call.StartedAt)
+		got := f.admit()
+		// Открытое замечание раунда 1 остаётся открытым рядом с новым пунктом.
+		want := "независимый вердикт reviewer на " + headB + " — FAIL (" + manual + ")\nоткрытый пункт " + commentA +
+			"#1\nоткрытый пункт " + manual + "#1"
+		if got.Admitted || got.Expected != headB || joined(got) != want {
+			t.Errorf("Admit() = %+v; want удержан подтверждённым FAIL с причиной:\n%s", got, want)
+		}
+		reviews := reviewsOf(t, f)
+		if len(reviews) != 2 || reviews[1].Verdict != Fail || reviews[1].SHA != headB ||
+			reviews[1].CallID != call.ID || reviews[1].CommentID != "IC_fail" || reviews[1].Author != reviewer {
+			t.Errorf("Reviews() = %+v; want FAIL на %s от вызова %d с комментарием IC_fail", reviews, headB, call.ID)
+		}
+		saved, err := f.st.Remarks(ctx, f.attempt.ID)
+		if err != nil || len(saved) != 2 || saved[0].Status != Open || saved[1].Status != Open ||
+			saved[1].Key != manual+"#1" || saved[1].SHA != headB || saved[1].ReviewID != reviews[1].ID {
+			t.Errorf("Remarks() = %+v, %v; want открытое замечание раунда 1 и новый открытый пункт от FAIL", saved, err)
+		}
+		// Запись создана: повторный вызов читает её и ничего не меняет.
+		if again := f.admit(); !reflect.DeepEqual(again, got) {
+			t.Errorf("повторный Admit() = %+v; want то же решение", again)
+		}
+	})
+
+	t.Run("confirmed PASS is stored and judged by its remarks", func(t *testing.T) {
+		f := newFixture(t, 0)
+		call := f.reviewingOnB()
+		published(f, "IC_pass", manual, verdictBlock(Pass, headB, commentA+"#1 | FIXED | исправлено"), call.StartedAt)
+		got := f.admit()
+		if got.Admitted || joined(got) != "открытый пункт "+commentA+"#1" {
+			t.Errorf("Admit() = %+v; want удержан: записанный PASS назвал FIXED без свидетельства", got)
+		}
+		reviews := reviewsOf(t, f)
+		if len(reviews) != 2 || reviews[1].Verdict != Pass || reviews[1].SHA != headB ||
+			reviews[1].CallID != call.ID || reviews[1].CommentID != "IC_pass" {
+			t.Errorf("Reviews() = %+v; want записанный PASS на %s от вызова %d", reviews, headB, call.ID)
+		}
+		if saved, err := f.st.Remarks(ctx, f.attempt.ID); err != nil || len(saved) != 1 || saved[0].Status != Open ||
+			!strings.Contains(saved[0].Scenario, "reviewer назвал FIXED без проверяемого свидетельства") {
+			t.Errorf("Remarks() = %+v, %v; want запись %s#1 осталась открытой", saved, err, commentA)
+		}
+	})
+
+	t.Run("confirmed PASS with evidence admits the merge", func(t *testing.T) {
+		f := newFixture(t, 0)
+		call := f.reviewingOnB()
+		published(f, "IC_pass", manual, verdictBlock(Pass, headB, fixedOnB), call.StartedAt)
+		if got := f.admit(); !got.Admitted || got.Expected != headB {
+			t.Errorf("Admit() = %+v; want допустим после записи подтверждённого PASS", got)
+		}
+		if reviews := reviewsOf(t, f); len(reviews) != 2 || reviews[1].Verdict != Pass || reviews[1].CommentID != "IC_pass" {
+			t.Errorf("Reviews() = %+v; want FAIL на A и записанный PASS на B", reviews)
+		}
+	})
+
+	t.Run("two confirmed verdicts disagree on the commit", func(t *testing.T) {
+		f := newFixture(t, 0)
+		call := f.reviewingOnB()
+		published(f, "IC_pass", manual, verdictBlock(Pass, headB, fixedOnB), call.StartedAt)
+		if got := f.admit(); !got.Admitted {
+			t.Fatalf("Admit() = %+v; want допустим до второго вердикта", got)
+		}
+		const second = prURL + "#issuecomment-32"
+		published(f, "IC_again", second, verdictBlock(Fail, headB, failItem), call.StartedAt)
+		want := "на " + headB + " расходятся вердикты: PASS (" + manual + ") и FAIL (" + second + ")"
+		if got := f.admit(); got.Admitted || joined(got) != want {
+			t.Errorf("Admit() = %+v; want удержан с причиной:\n%s", got, want)
+		}
+		// Прежняя запись не заменена, новый пункт не применён.
+		if reviews := reviewsOf(t, f); len(reviews) != 2 || reviews[1].Verdict != Pass {
+			t.Errorf("Reviews() = %+v; want прежний PASS на %s", reviews, headB)
+		}
+		if saved, err := f.st.Remarks(ctx, f.attempt.ID); err != nil || len(saved) != 1 {
+			t.Errorf("Remarks() = %+v, %v; want одна запись", saved, err)
+		}
+	})
+}
+
+func TestAdmitCountsOnlyAVerdictOfAStoppedCallOfTheReviewer(t *testing.T) {
+	ctx := context.Background()
+	// replace хранит PASS на B за вызовом call: запись, какой её мог бы оставить не reviewer.
+	replace := func(t *testing.T, f *fixture, callID int64) {
+		t.Helper()
+		pass, err := f.st.Reviews(ctx, f.attempt.ID)
+		if err != nil || len(pass) != 2 {
+			t.Fatalf("Reviews() = %+v, %v; want FAIL на A и PASS на B", pass, err)
+		}
+		if _, err := f.st.SaveReview(ctx, store.Review{AttemptID: f.attempt.ID, CallID: callID, Number: 7, SHA: headB,
+			Verdict: Pass, CommentID: "IC_BBBB", CommentURL: commentB, Author: reviewer, CreatedAt: pass[1].CreatedAt}); err != nil {
+			t.Fatalf("SaveReview() error = %v", err)
+		}
+	}
+
+	t.Run("record of a developer call", func(t *testing.T) {
+		f := newFixture(t, 0)
+		f.reviewedOn(headB, commentB, fixedOnB)
+		developer := f.roles.calls[0]
+		replace(t, f, developer.ID)
+		want := "PASS на " + headB + " (" + commentB + ") принадлежит вызову " + strconv.FormatInt(developer.ID, 10) +
+			` роли "developer" в состоянии "stopped", а не остановленному вызову reviewer`
+		if got := f.admit(); got.Admitted || joined(got) != want {
+			t.Errorf("Admit() = %+v; want удержан с причиной:\n%s", got, want)
+		}
+	})
+
+	t.Run("record of an active call", func(t *testing.T) {
+		f := newFixture(t, 0)
+		f.reviewedOn(headB, commentB, fixedOnB)
+		active, err := f.st.StartCall(ctx, f.attempt.ID, runner.RoleReviewer, "mark-active")
+		if err != nil {
+			t.Fatalf("StartCall() error = %v", err)
+		}
+		replace(t, f, active.ID)
+		want := "PASS на " + headB + " (" + commentB + ") принадлежит вызову " + strconv.FormatInt(active.ID, 10) +
+			` роли "reviewer" в состоянии "active", а не остановленному вызову reviewer`
+		if got := f.admit(); got.Admitted || joined(got) != want {
+			t.Errorf("Admit() = %+v; want удержан с причиной:\n%s", got, want)
+		}
+	})
+}
+
+// Пример контракта issue: общий PASS на B при открытом замечании раунда 1 — PR остаётся
+// открытым.
+func TestAdmitHoldsTheMergeWhenThePassDoesNotNameTheOpenItem(t *testing.T) {
+	f := newFixture(t, 0)
+	f.openPull(headA)
+	f.step()
+	f.failOn(headA, commentA)
+	f.pushDuringRework(headB)
+	f.step()
+	f.expectStage(store.StageWaitingPRCI, headB, "")
+	result := f.verdictOn(headB, commentB, verdictBlock(Pass, headB))
+	f.expectStage(store.StageRework, headB, "с открытым пунктом")
+	if result.SHA != headB {
+		t.Fatalf("Step() = %+v; want rework на %s", result, headB)
+	}
+	got := f.admit()
+	if got.Admitted || got.Expected != headB || joined(got) != "открытый пункт "+commentA+"#1" {
+		t.Errorf("Admit() = %+v; want удержан открытым пунктом раунда 1", got)
+	}
+}
+
 func TestNewAdmissionRejectsInvalidConfig(t *testing.T) {
 	f := newFixture(t, 0)
-	valid := AdmissionConfig{Repo: repo, Base: base, Checks: []string{"check"}, Allowed: []string{"cmd/kilo-man/"}}
+	valid := AdmissionConfig{Repo: repo, Base: base, Checks: []string{"check"}, Allowed: []string{"cmd/kilo-man/"},
+		Reviewer: reviewer}
 	if _, err := NewAdmission(nil, f.gh, valid); !errors.Is(err, ErrInvalid) {
 		t.Errorf("NewAdmission() без хранилища error = %v; want %v", err, ErrInvalid)
 	}
@@ -401,6 +706,7 @@ func TestNewAdmissionRejectsInvalidConfig(t *testing.T) {
 		{"no repo", func(c *AdmissionConfig) { c.Repo = "" }},
 		{"no base", func(c *AdmissionConfig) { c.Base = "" }},
 		{"no checks", func(c *AdmissionConfig) { c.Checks = nil }},
+		{"no reviewer", func(c *AdmissionConfig) { c.Reviewer = "" }},
 		{"absolute path", func(c *AdmissionConfig) { c.Allowed = []string{"/etc"} }},
 		{"path above the project", func(c *AdmissionConfig) { c.Allowed = []string{"../other"} }},
 		{"blank path", func(c *AdmissionConfig) { c.Allowed = []string{"  "} }},
@@ -425,7 +731,8 @@ func TestNewAdmissionRejectsInvalidConfig(t *testing.T) {
 		reasons[0] != "файлы вне разрешённых путей: cmd/kilo-man-other/x.go, docs/dev/note.md" {
 		t.Errorf("paths() вне разрешённого = %q; want оба файла в одной причине", reasons)
 	}
-	none, err := NewAdmission(f.st, f.gh, AdmissionConfig{Repo: repo, Base: base, Checks: []string{"check"}})
+	none, err := NewAdmission(f.st, f.gh, AdmissionConfig{Repo: repo, Base: base, Checks: []string{"check"},
+		Reviewer: reviewer})
 	if err != nil {
 		t.Fatalf("NewAdmission() без разрешённых путей error = %v", err)
 	}

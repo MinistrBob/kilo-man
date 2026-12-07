@@ -199,7 +199,7 @@ func TestMergeHeldByTheAdmissionSendsNothing(t *testing.T) {
 		violate func(f *fixture)
 		reason  string
 	}{
-		{"advanced base", func(f *fixture) { f.gh.pull.BaseSHA = head(9) },
+		{"advanced base", func(f *fixture) { f.gh.branch = head(9) },
 			"база продвинулась, нужна интеграция и новые проверки"},
 		{"changed gate", func(f *fixture) { f.gh.files = append(f.gh.files, "Makefile") },
 			"изменение гейтов — решение владельца: Makefile"},
@@ -401,7 +401,7 @@ func TestTargetChecksCompleteTheTaskOnlyWhenTheyPass(t *testing.T) {
 
 		result := f.merge()
 		if result.Stage != store.StageTargetCI || result.Merge != mergeM || result.SHA != headB ||
-			result.Reason != targetWait+": обязательный CI идёт или ещё не запущен: check: отсутствует" {
+			result.Reason != targetWait+": обязательный CI идёт, ещё не запущен или отменён: check: отсутствует" {
 			t.Errorf("Merge() = %+v; want ожидание %s с причиной о незапущенных проверках",
 				result, store.StageTargetCI)
 		}
@@ -422,7 +422,7 @@ func TestTargetChecksCompleteTheTaskOnlyWhenTheyPass(t *testing.T) {
 		reads := len(f.gh.keys)
 
 		if got := f.step(); got.Stage != store.StageTargetCI || got.SHA != headB ||
-			got.Reason != targetWait+": обязательный CI идёт или ещё не запущен: check: не завершена (in_progress)" {
+			got.Reason != targetWait+": обязательный CI идёт, ещё не запущен или отменён: check: не завершена (in_progress)" {
 			t.Errorf("Step() = %+v; want %s с причиной о идущих проверках", got, store.StageTargetCI)
 		}
 		if asks := targetAsks(t, f, reads); asks != 1 || len(f.gh.keys)-reads != 1 {
@@ -466,6 +466,28 @@ func TestTargetChecksCompleteTheTaskOnlyWhenTheyPass(t *testing.T) {
 		}
 	})
 
+	t.Run("cancelled run keeps the wait", func(t *testing.T) {
+		f := newFixture(t, 0)
+		ctx := context.Background()
+		f.merged()
+		f.setCI(mergeM, github.Check{Name: "check", State: github.CIPending, Status: "completed", Conclusion: "cancelled", URL: jobURL})
+		count := len(events(t, f))
+
+		result := f.merge()
+		if result.Stage != store.StageTargetCI || result.Merge != mergeM || result.SHA != headB ||
+			result.Reason != targetWait+": обязательный CI идёт, ещё не запущен или отменён: check: запуск отменён" {
+			t.Errorf("Merge() = %+v; want ожидание %s с причиной об отменённом запуске", result, store.StageTargetCI)
+		}
+		// Отмена — не успех и не сбой: нового запуска ждут, к человеку не уходят.
+		if len(events(t, f)) != count || len(f.gh.labeled) != 0 || len(f.gh.merges) != 1 {
+			t.Errorf("записей %d (было %d), меток %d, запросов мержа %d; want без новых записей, меток и запросов",
+				len(events(t, f)), count, len(f.gh.labeled), len(f.gh.merges))
+		}
+		if confirmed, err := f.st.Confirmed(ctx, f.task.ID); err != nil || confirmed {
+			t.Errorf("Confirmed() после отмены запуска = %v, %v; want false: отменённый запуск не успех", confirmed, err)
+		}
+	})
+
 	for _, tc := range []struct {
 		name   string
 		check  github.Check
@@ -475,8 +497,6 @@ func TestTargetChecksCompleteTheTaskOnlyWhenTheyPass(t *testing.T) {
 			"check: failure " + jobURL},
 		{"timed out", github.Check{Name: "check", State: github.CIFailure, Status: "completed", Conclusion: "timed_out", URL: jobURL},
 			"check: failure (timed_out) " + jobURL},
-		{"cancelled run", github.Check{Name: "check", State: github.CIPending, Status: "completed", Conclusion: "cancelled", URL: jobURL},
-			"check: отменена " + jobURL},
 	} {
 		t.Run(tc.name+" ends in the human", func(t *testing.T) {
 			f := newFixture(t, 0)
@@ -598,7 +618,7 @@ func TestMergeMethodOfTheConfigIsValidated(t *testing.T) {
 	}
 
 	// Шаг мержа не нуждается в исполнителе: NewMerger собирает его из параметров допуска и метода.
-	if _, err := NewMerger(nil, f.gh, MergeConfig{Repo: repo, Base: base, Checks: []string{"check"}}); !errors.Is(err, ErrInvalid) {
+	if _, err := NewMerger(nil, f.gh, MergeConfig{Repo: repo, Base: base, Checks: []string{"check"}, Reviewer: reviewer}); !errors.Is(err, ErrInvalid) {
 		t.Errorf("NewMerger() без хранилища error = %v; want %v", err, ErrInvalid)
 	}
 	for _, tc := range []struct {
@@ -608,11 +628,13 @@ func TestMergeMethodOfTheConfigIsValidated(t *testing.T) {
 		{"no repo", func(c *MergeConfig) { c.Repo = "" }},
 		{"no base", func(c *MergeConfig) { c.Base = "" }},
 		{"no checks", func(c *MergeConfig) { c.Checks = nil }},
+		{"no reviewer", func(c *MergeConfig) { c.Reviewer = "" }},
 		{"absolute path", func(c *MergeConfig) { c.Allowed = []string{"/etc"} }},
 		{"unknown method", func(c *MergeConfig) { c.Method = "force" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			config := MergeConfig{Repo: repo, Base: base, Checks: []string{"check"}, Allowed: []string{"cmd/kilo-man/"}}
+			config := MergeConfig{Repo: repo, Base: base, Checks: []string{"check"}, Reviewer: reviewer,
+				Allowed: []string{"cmd/kilo-man/"}}
 			tc.change(&config)
 			if _, err := NewMerger(f.st, f.gh, config); !errors.Is(err, ErrInvalid) {
 				t.Errorf("NewMerger() error = %v; want %v", err, ErrInvalid)
@@ -621,7 +643,7 @@ func TestMergeMethodOfTheConfigIsValidated(t *testing.T) {
 	}
 	f.reviewedOn(headB, commentB, fixedOnB)
 	f.setCI(mergeM, notStarted)
-	merger, err := NewMerger(f.st, f.gh, MergeConfig{Repo: repo, Base: base, Checks: []string{"check"},
+	merger, err := NewMerger(f.st, f.gh, MergeConfig{Repo: repo, Base: base, Checks: []string{"check"}, Reviewer: reviewer,
 		Allowed: []string{"cmd/kilo-man/"}, Method: github.MergeRebase})
 	if err != nil {
 		t.Fatalf("NewMerger() error = %v", err)

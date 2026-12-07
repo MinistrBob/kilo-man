@@ -764,6 +764,8 @@ func TestAdmit(t *testing.T) {
 			io.WriteString(w, `{"id":456,"node_id":"I_11","number":11,"title":"Доработка в том же PR","body":"## Критерии приёмки\n\n- [ ] КМ сохраняет замечание","html_url":"https://github.com/example/tp/issues/11"}`)
 		case "/repos/example/tp/actions/runs":
 			io.WriteString(w, `{"total_count":0,"workflow_runs":[]}`)
+		case "/repos/example/tp/branches/develop":
+			io.WriteString(w, `{"name":"develop","commit":{"sha":"cccc0000"}}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			io.WriteString(w, `{"message":"Not Found"}`)
@@ -786,7 +788,8 @@ func TestAdmit(t *testing.T) {
 	}
 	task := strconv.Itoa(int(reserved.Task.ID))
 	st.Close()
-	full := []string{"--db", db, "--task", task, "--github", "example/tp", "--checks", "check", "--allow", "cmd/kilo-man/"}
+	full := []string{"--db", db, "--task", task, "--github", "example/tp", "--checks", "check", "--reviewer", "reviewer-bot",
+		"--allow", "cmd/kilo-man/"}
 	admit := func(args ...string) (int, dispatch.Decision, string, string) {
 		t.Helper()
 		var stdout, stderr bytes.Buffer
@@ -815,6 +818,7 @@ func TestAdmit(t *testing.T) {
 		without("--task"),
 		without("--github"),
 		without("--checks"),
+		without("--reviewer"),
 		append(append([]string{}, full...), "extra"),
 		append(append([]string{}, full...), "--task", "0"),
 		append(append([]string{}, full...), "--checks", " , "),
@@ -859,7 +863,7 @@ func TestAdmit(t *testing.T) {
 	}
 	requests := strings.Join(remote.paths, "\n")
 	for _, path := range []string{"GET /repos/example/tp/pulls/7", "GET /repos/example/tp/pulls/7/files?page=1&per_page=100",
-		"GET /repos/example/tp/issues/11",
+		"GET /repos/example/tp/issues/11", "GET /repos/example/tp/branches/develop",
 		"GET /repos/example/tp/actions/runs?branch=feature%2F11-rework-same-pr&event=pull_request&head_sha=bbbb0000&page=1&per_page=100"} {
 		if !strings.Contains(requests, path) {
 			t.Errorf("GitHub = %q; want обращение %q", remote.paths, path)
@@ -953,6 +957,8 @@ func TestMergeCommand(t *testing.T) {
 			io.WriteString(w, `[]`)
 		case r.URL.Path == "/repos/example/tp/pulls/7/files":
 			io.WriteString(w, `[{"filename":"cmd/kilo-man/main.go","status":"modified"}]`)
+		case r.URL.Path == "/repos/example/tp/branches/develop":
+			io.WriteString(w, `{"name":"develop","commit":{"sha":"`+baseHead+`"}}`)
 		case r.URL.Path == "/repos/example/tp/issues/11":
 			io.WriteString(w, `{"id":456,"node_id":"I_11","number":11,"title":"Мерж","body":`+strconv.Quote(issueBody)+
 				`,"html_url":"https://github.com/example/tp/issues/11"}`)
@@ -994,7 +1000,7 @@ func TestMergeCommand(t *testing.T) {
 		t.Fatalf("Reserve() error = %v", err)
 	}
 	task := strconv.FormatInt(reserved.Task.ID, 10)
-	full := []string{"--db", db, "--task", task, "--github", "example/tp", "--checks", "check",
+	full := []string{"--db", db, "--task", task, "--github", "example/tp", "--checks", "check", "--reviewer", "reviewer-bot",
 		"--allow", "cmd/kilo-man/", "--merge-method", "squash"}
 	merge := func(args ...string) (int, dispatch.MergeResult, string, string) {
 		t.Helper()
@@ -1019,7 +1025,7 @@ func TestMergeCommand(t *testing.T) {
 		}
 		return args
 	}
-	for _, args := range [][]string{nil, without("--task"), without("--github"), without("--checks"),
+	for _, args := range [][]string{nil, without("--task"), without("--github"), without("--checks"), without("--reviewer"),
 		append(append([]string{}, full...), "extra"), append(append([]string{}, full...), "--task", "0")} {
 		code, _, out, errs := merge(args...)
 		if code != 2 || out != "" || !strings.Contains(errs, "kilo-man merge") {
@@ -1093,6 +1099,7 @@ func TestMergeCommand(t *testing.T) {
 		t.Errorf("запросы мержа = %q; want %q", remote.merges, want)
 	}
 	for _, path := range []string{"PUT /repos/example/tp/pulls/7/merge", "GET /repos/example/tp/pulls/7/files?page=1&per_page=100",
+		"GET /repos/example/tp/branches/develop",
 		"GET /repos/example/tp/actions/runs?branch=develop&event=push&head_sha=" + mergeSHA + "&page=1&per_page=100"} {
 		if !strings.Contains(strings.Join(remote.paths, "\n"), path) {
 			t.Errorf("GitHub = %q; want обращение %q", remote.paths, path)

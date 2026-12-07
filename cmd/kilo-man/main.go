@@ -23,8 +23,8 @@ const checkSpecUsage = "kilo-man check-spec --repo <репозиторий> --pa
 const connectUsage = "kilo-man connect --repo <репозиторий> --path <путь в Git> --ref <ссылка> --accepted <SHA> --github <owner/name> --issue <номер>\n"
 const runUsage = "kilo-man run --db <база SQLite> --task <id> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --role <роль> --model <модель> --timeout <длительность> --message <текст>\n"
 const dispatchUsage = "kilo-man dispatch --db <база SQLite> --task <id> --github <owner/name> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --spec <ссылка> --checks <имена через запятую> --reviewer <учётная запись> --model <модель> [--base <ветка ТП>] [--timeout <длительность>] [--reworks <предел>] [--kilo <путь>] [--slots <предел>] [--recover | --recheck]\n"
-const admitUsage = "kilo-man admit --db <база SQLite> --task <id> --github <owner/name> --checks <имена через запятую> --allow <путь> [--base <ветка ТП>]\n"
-const mergeUsage = "kilo-man merge --db <база SQLite> --task <id> --github <owner/name> --checks <имена через запятую> --allow <путь> [--base <ветка ТП>] [--merge-method <merge|squash|rebase>]\n"
+const admitUsage = "kilo-man admit --db <база SQLite> --task <id> --github <owner/name> --checks <имена через запятую> --reviewer <учётная запись> --allow <путь> [--base <ветка ТП>]\n"
+const mergeUsage = "kilo-man merge --db <база SQLite> --task <id> --github <owner/name> --checks <имена через запятую> --reviewer <учётная запись> --allow <путь> [--base <ветка ТП>] [--merge-method <merge|squash|rebase>]\n"
 const usage = "kilo-man — координатор разработки\n\nkilo-man [--help]\n" + checkSpecUsage + connectUsage + runUsage + dispatchUsage + admitUsage + mergeUsage
 
 // githubAPIEnv overrides the GitHub REST API base URL.
@@ -335,8 +335,10 @@ func runDispatch(args []string, stdout, stderr io.Writer) int {
 
 // runAdmit checks the merge admission of the task for the current HEAD of its pull request.
 // The decision goes to stdout as JSON with the expected HEAD and the reasons of the hold; a
-// pull request that is held is a successful check. When GitHub is unavailable nothing is
-// decided: the cause names itself on stderr and no decision claims admission.
+// pull request that is held is a successful check. A verdict of the reviewer published in the
+// discussion and confirmed by the rules of the dispatcher is stored, as the step would store
+// it. When GitHub is unavailable nothing is decided: the cause names itself on stderr and no
+// decision claims admission.
 func runAdmit(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("admit", flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -346,6 +348,7 @@ func runAdmit(args []string, stdout, stderr io.Writer) int {
 	githubRepo := flags.String("github", "", "репозиторий GitHub ТП в виде owner/name")
 	base := flags.String("base", "origin/develop", "рабочая ветка ТП в виде origin/develop или develop")
 	checks := flags.String("checks", "", "имена обязательных проверок через запятую")
+	reviewer := flags.String("reviewer", "", "учётная запись GitHub роли reviewer")
 	var allowed []string
 	flags.Func("allow", "разрешённый путь ТП, файл или каталог; повторяется для каждого пути", func(path string) error {
 		allowed = append(allowed, path)
@@ -358,8 +361,8 @@ func runAdmit(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	names := checkNames(*checks)
-	if flags.NArg() != 0 || *db == "" || *task <= 0 || *githubRepo == "" || len(names) == 0 {
-		fmt.Fprintln(stderr, "Укажите --db, положительный --task, --github и --checks без позиционных аргументов.")
+	if flags.NArg() != 0 || *db == "" || *task <= 0 || *githubRepo == "" || *reviewer == "" || len(names) == 0 {
+		fmt.Fprintln(stderr, "Укажите --db, положительный --task, --github, --checks и --reviewer без позиционных аргументов.")
 		flags.Usage()
 		return 2
 	}
@@ -371,7 +374,7 @@ func runAdmit(args []string, stdout, stderr io.Writer) int {
 	}
 	defer st.Close()
 	admission, err := dispatch.NewAdmission(st, github.NewClient(githubAPIURL(), &http.Client{Timeout: 30 * time.Second}),
-		dispatch.AdmissionConfig{Repo: *githubRepo, Base: prBranch(*base), Checks: names, Allowed: allowed})
+		dispatch.AdmissionConfig{Repo: *githubRepo, Base: prBranch(*base), Checks: names, Allowed: allowed, Reviewer: *reviewer})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -402,6 +405,7 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 	githubRepo := flags.String("github", "", "репозиторий GitHub ТП в виде owner/name")
 	base := flags.String("base", "origin/develop", "рабочая ветка ТП в виде origin/develop или develop")
 	checks := flags.String("checks", "", "имена обязательных проверок через запятую")
+	reviewer := flags.String("reviewer", "", "учётная запись GitHub роли reviewer")
 	method := flags.String("merge-method", github.MergeCommit, "метод мержа: merge, squash или rebase")
 	var allowed []string
 	flags.Func("allow", "разрешённый путь ТП, файл или каталог; повторяется для каждого пути", func(path string) error {
@@ -415,8 +419,8 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	names := checkNames(*checks)
-	if flags.NArg() != 0 || *db == "" || *task <= 0 || *githubRepo == "" || len(names) == 0 {
-		fmt.Fprintln(stderr, "Укажите --db, положительный --task, --github и --checks без позиционных аргументов.")
+	if flags.NArg() != 0 || *db == "" || *task <= 0 || *githubRepo == "" || *reviewer == "" || len(names) == 0 {
+		fmt.Fprintln(stderr, "Укажите --db, положительный --task, --github, --checks и --reviewer без позиционных аргументов.")
 		flags.Usage()
 		return 2
 	}
@@ -428,7 +432,8 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 	}
 	defer st.Close()
 	merger, err := dispatch.NewMerger(st, github.NewClient(githubAPIURL(), &http.Client{Timeout: 30 * time.Second}),
-		dispatch.MergeConfig{Repo: *githubRepo, Base: prBranch(*base), Checks: names, Allowed: allowed, Method: *method})
+		dispatch.MergeConfig{Repo: *githubRepo, Base: prBranch(*base), Checks: names, Reviewer: *reviewer,
+			Allowed: allowed, Method: *method})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1

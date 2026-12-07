@@ -57,6 +57,10 @@ type fakeGitHub struct {
 	filesErr  error
 	issue     github.Issue
 	issueErr  error
+	// branch is the commit of the working branch as GitHub reports it now.
+	branch     string
+	branchErr  error
+	branchRead []string
 }
 
 func (f *fakeGitHub) PullRequest(ctx context.Context, repo string, number int) (github.PullRequest, error) {
@@ -84,6 +88,14 @@ func (f *fakeGitHub) PullRequestFiles(ctx context.Context, repo string, number i
 		return nil, f.filesErr
 	}
 	return f.files, nil
+}
+
+func (f *fakeGitHub) BranchHead(ctx context.Context, repo, branch string) (string, error) {
+	f.branchRead = append(f.branchRead, repo+" "+branch)
+	if f.branchErr != nil {
+		return "", f.branchErr
+	}
+	return f.branch, nil
 }
 
 func (f *fakeGitHub) Issue(ctx context.Context, repo string, number int) (github.Issue, error) {
@@ -272,7 +284,7 @@ func newFixture(t *testing.T, reworks int) *fixture {
 	}
 	// GitHub shows the issue as it was when the task was connected and a change inside the code.
 	f := &fixture{t: t, st: st, dbPath: dbPath, gh: &fakeGitHub{ci: map[string]github.CI{},
-		files: []string{"cmd/kilo-man/internal/store/history.go"},
+		files: []string{"cmd/kilo-man/internal/store/history.go"}, branch: baseHead,
 		issue: github.Issue{RepoID: "R_kgDOB", IssueID: "I_kwD", Number: 11, Title: reserved.Task.Title,
 			Body: issueBody, URL: "https://github.com/example/tp/issues/11"}},
 		roles: &fakeRoles{st: st, dir: t.TempDir()}, task: reserved.Task, attempt: reserved.Attempt}

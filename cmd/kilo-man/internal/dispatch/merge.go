@@ -52,9 +52,9 @@ type MergeResult struct {
 // as such, and the next step reads the pull request before anything is asked again: a merged
 // one gives M without a second request, an open one is admitted and asked again. An attempt in
 // target-ci only observes the checks: a success completes the task with the stage done, a
-// failure or a cancellation sends it to the human. The stages needs-human and done return the
-// saved state; any other stage is ErrNotReviewed. A step that fails leaves the attempt where
-// it stood.
+// failure sends it to the human, a cancelled run keeps the wait. The stages needs-human and
+// done return the saved state; any other stage is ErrNotReviewed. A step that fails leaves
+// the attempt where it stood.
 func (d *Dispatcher) Merge(ctx context.Context, taskID int64) (MergeResult, error) {
 	attempt, err := d.store.ActiveAttempt(ctx, taskID)
 	if err != nil {
@@ -74,11 +74,12 @@ func (d *Dispatcher) Merge(ctx context.Context, taskID int64) (MergeResult, erro
 
 // MergeConfig is what the merge steps of the tasks read from the target project.
 type MergeConfig struct {
-	Repo    string   // GitHub owner/name of the target project
-	Base    string   // working branch of the target project, the base of the pull request
-	Checks  []string // names of the required checks
-	Allowed []string // paths a pull request may change: a file or a directory with its content
-	Method  string   // merge, squash or rebase; the merge commit by default
+	Repo     string   // GitHub owner/name of the target project
+	Base     string   // working branch of the target project, the base of the pull request
+	Checks   []string // names of the required checks
+	Reviewer string   // GitHub account that publishes the verdicts of the reviewer
+	Allowed  []string // paths a pull request may change: a file or a directory with its content
+	Method   string   // merge, squash or rebase; the merge commit by default
 }
 
 // NewMerger returns the dispatcher for the merge steps of the tasks of the store: the admission
@@ -87,7 +88,7 @@ type MergeConfig struct {
 // and Recheck are not for the dispatcher it returns.
 func NewMerger(st *store.Store, gh GitHub, config MergeConfig) (*Dispatcher, error) {
 	admit, err := NewAdmission(st, gh, AdmissionConfig{Repo: config.Repo, Base: config.Base,
-		Checks: config.Checks, Allowed: config.Allowed})
+		Checks: config.Checks, Allowed: config.Allowed, Reviewer: config.Reviewer})
 	if err != nil {
 		return nil, err
 	}
@@ -188,9 +189,9 @@ func (d *Dispatcher) mergeHeld(ctx context.Context, attempt store.Attempt, decis
 }
 
 // targetCI observes the required checks of the push to the working branch on the commit of the
-// merge M. Checks that are missing, queued or running keep the wait; a success completes the
-// task with the stage done; a failure or a cancellation sends the attempt to the human, since
-// the next issue waits for the result of this one in the working branch.
+// merge M. Checks that are missing, queued, running or cancelled keep the wait, since a new
+// run decides; a success completes the task with the stage done; a failure sends the attempt
+// to the human, since the next issue waits for the result of this one in the working branch.
 func (d *Dispatcher) targetCI(ctx context.Context, attempt store.Attempt, decision *Decision) (MergeResult, error) {
 	pull, err := d.store.PullRequest(ctx, attempt.ID)
 	if err != nil {
@@ -212,7 +213,7 @@ func (d *Dispatcher) targetCI(ctx context.Context, attempt store.Attempt, decisi
 	}
 	done := MergeResult{Result: Result{Stage: attempt.Stage, Reason: attempt.Reason, SHA: attempt.SHA},
 		Merge: attempt.MergeSHA, Admission: decision}
-	if failed := notPassed(ci); len(failed) > 0 {
+	if failed := failedChecks(ci); len(failed) > 0 {
 		reason := fmt.Sprintf("%s%s не прошёл: %s", TargetCIFailed, attempt.MergeSHA, strings.Join(failed, "; "))
 		done.Result, err = d.needsHuman(ctx, attempt, store.Call{}, reason)
 		return done, err
@@ -227,23 +228,16 @@ func (d *Dispatcher) targetCI(ctx context.Context, attempt store.Attempt, decisi
 	}
 	var open []string
 	for _, check := range ci.Checks {
-		if check.State != github.CISuccess {
+		switch {
+		case check.State == github.CISuccess:
+		case check.Conclusion == github.ConclusionCancelled:
+			// A cancelled run neither passed nor failed: a new run decides, the wait is kept.
+			open = append(open, check.Name+": запуск отменён")
+		default:
 			open = append(open, check.Name+": "+checkDetail(check))
 		}
 	}
-	done.Reason = fmt.Sprintf("%s%s на %s: обязательный CI идёт или ещё не запущен: %s",
+	done.Reason = fmt.Sprintf("%s%s на %s: обязательный CI идёт, ещё не запущен или отменён: %s",
 		TargetCIWait, d.config.Base, attempt.MergeSHA, strings.Join(open, "; "))
 	return done, nil
-}
-
-// notPassed names the checks of the observation that did not pass on the commit: the failed
-// ones as failedChecks describes them, and the cancelled ones, which are no success either.
-func notPassed(ci github.CI) []string {
-	failed := failedChecks(ci)
-	for _, check := range ci.Checks {
-		if check.Conclusion == github.ConclusionCancelled {
-			failed = append(failed, strings.TrimSpace(check.Name+": отменена "+check.URL))
-		}
-	}
-	return failed
 }

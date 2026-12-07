@@ -31,6 +31,7 @@ type GitHub interface {
 	PullRequest(ctx context.Context, repo string, number int) (github.PullRequest, error)
 	PullRequestByHead(ctx context.Context, repo, head, base string) (github.PullRequest, error)
 	PullRequestFiles(ctx context.Context, repo string, number int) ([]string, error)
+	BranchHead(ctx context.Context, repo, branch string) (string, error)
 	Issue(ctx context.Context, repo string, number int) (github.Issue, error)
 	RequiredChecks(ctx context.Context, key github.CIKey, required []string) (github.CI, error)
 	Merge(ctx context.Context, repo string, number int, expectedHead, method string) (string, error)
@@ -115,7 +116,7 @@ func New(st *store.Store, gh GitHub, roles Roles, config Config) (*Dispatcher, e
 	}
 	config.MergeMethod = method
 	admit, err := NewAdmission(st, gh, AdmissionConfig{Repo: config.Repo, Base: config.Base,
-		Checks: config.Checks, Allowed: config.Allowed})
+		Checks: config.Checks, Allowed: config.Allowed, Reviewer: config.Reviewer})
 	if err != nil {
 		return nil, err
 	}
@@ -284,10 +285,12 @@ func (d *Dispatcher) waitCI(ctx context.Context, attempt store.Attempt) (Result,
 // of the pull request is read before the call and with the verdict: a HEAD that moved from
 // the issued one starts the checks of the new cycle, and the verdict of the call is not used.
 // A confirmed PASS ends the work on the commit unless an open item is stored, from this
-// verdict or an earlier one: such a PASS counts as FAIL. A confirmed FAIL saves its remarks and
-// sends the attempt to the rework. A remark with a question for the owner, an item that cannot
-// be tied to its record, a FAIL without a single item and a FAIL without a single open item
-// send the attempt to the human; a verdict that is not confirmed changes nothing.
+// verdict or an earlier one: such a PASS counts as FAIL. An item whose FIXED names no
+// checkable evidence, or whose DISMISSED names no reason, is stored open. A confirmed FAIL
+// saves its remarks and sends the attempt to the rework. A remark with a question for the
+// owner, an item that cannot be tied to its record, a FAIL without a single item and a FAIL
+// without a single open item send the attempt to the human; a verdict that is not confirmed
+// changes nothing.
 func (d *Dispatcher) review(ctx context.Context, attempt store.Attempt) (Result, error) {
 	pull, err := d.store.PullRequest(ctx, attempt.ID)
 	if err != nil {
@@ -343,35 +346,22 @@ func (d *Dispatcher) review(ctx context.Context, attempt store.Attempt) (Result,
 // sure that the HEAD of the pull request is still the issued one.
 func (d *Dispatcher) applyVerdict(ctx context.Context, attempt store.Attempt, pull store.PullRequest,
 	call store.Call, check confirmation) (Result, error) {
-	review, err := d.store.SaveReview(ctx, store.Review{AttemptID: attempt.ID, CallID: call.ID, Number: pull.Number,
-		SHA: check.verdict.Head, Verdict: check.verdict.Kind, CommentID: check.comment.ID,
-		CommentURL: check.comment.URL, Author: check.comment.Author, CreatedAt: check.comment.CreatedAt})
-	if err != nil {
-		return Result{}, err
-	}
 	stored, err := d.store.Remarks(ctx, attempt.ID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return Result{}, err
 	}
-	keys, ambiguous := remarkKeys(check.verdict.Remarks, check.comment.URL, stored)
-	if len(ambiguous) > 0 {
+	saved, err := recordVerdict(ctx, d.store, attempt.ID, pull.Number, call, check.verdict, check.comment, stored)
+	if err != nil {
+		return Result{}, err
+	}
+	if len(saved.ambiguous) > 0 {
 		// The verdict is confirmed, but its items cannot be placed: nothing is applied to remarks.
 		var items []string
-		for _, remark := range ambiguous {
+		for _, remark := range saved.ambiguous {
 			items = append(items, fmt.Sprintf("пункт %d (%s)", remark.Number, remark.Source))
 		}
 		return d.needsHuman(ctx, attempt, call, "reviewer: неоднозначные пункты вердикта, ключ не построен: "+
 			strings.Join(items, "; ")+" ("+check.comment.URL+")")
-	}
-	remarks := make([]store.Remark, 0, len(keys))
-	for i, remark := range check.verdict.Remarks {
-		remarks = append(remarks, store.Remark{Key: keys[i], Scenario: remark.Scenario, Status: remark.Status,
-			SHA: check.verdict.Head, ReviewID: review.ID})
-	}
-	if len(remarks) > 0 {
-		if err := d.store.SaveRemarks(ctx, attempt.ID, remarks); err != nil {
-			return Result{}, err
-		}
 	}
 	// The outcome is decided by every stored remark of the attempt, not only by the items of
 	// this verdict: an item of an earlier round that the verdict does not name keeps its status.
@@ -394,7 +384,7 @@ func (d *Dispatcher) applyVerdict(ctx context.Context, attempt store.Attempt, pu
 		return d.needsHuman(ctx, attempt, call, "reviewer: вопрос к владельцу на "+check.verdict.Head+" ("+
 			check.comment.URL+"): "+strings.Join(questions, "; "))
 	}
-	if check.verdict.Kind == Fail && len(remarks) == 0 {
+	if check.verdict.Kind == Fail && len(saved.remarks) == 0 {
 		return d.needsHuman(ctx, attempt, call, "reviewer: FAIL на "+check.verdict.Head+
 			" без разобранного пункта ("+check.comment.URL+")")
 	}
@@ -419,7 +409,7 @@ func (d *Dispatcher) applyVerdict(ctx context.Context, attempt store.Attempt, pu
 		// records disagree, which is the human's to settle.
 		return d.needsHuman(ctx, attempt, call, "reviewer: FAIL без открытого пункта на "+check.verdict.Head+" ("+check.comment.URL+")")
 	}
-	reason := fmt.Sprintf("reviewer: FAIL на %s, замечаний %d (%s)", check.verdict.Head, len(remarks), check.comment.URL)
+	reason := fmt.Sprintf("reviewer: FAIL на %s, замечаний %d (%s)", check.verdict.Head, len(saved.remarks), check.comment.URL)
 	if _, err := d.setStage(ctx, attempt, store.StageRework, reason, call); err != nil {
 		return Result{}, err
 	}
@@ -689,9 +679,15 @@ func (d *Dispatcher) setStage(ctx context.Context, attempt store.Attempt, stage,
 	return d.store.SetStage(ctx, attempt.ID, stage, reason, attempt.SHA, call.ID, call.Role)
 }
 
+// savePull stores the pull request of the attempt with the commit the working branch of the
+// target project stands on, read as GitHub reports it now.
 func (d *Dispatcher) savePull(ctx context.Context, attemptID int64, pull github.PullRequest) error {
+	branch, err := d.github.BranchHead(ctx, d.config.Repo, d.config.Base)
+	if err != nil {
+		return err
+	}
 	return d.store.SavePullRequest(ctx, store.PullRequest{AttemptID: attemptID, Number: pull.Number, Repo: d.config.Repo,
-		HeadBranch: pull.HeadBranch, BaseBranch: pull.BaseBranch, HeadSHA: pull.HeadSHA, BaseSHA: pull.BaseSHA, URL: pull.URL})
+		HeadBranch: pull.HeadBranch, BaseBranch: pull.BaseBranch, HeadSHA: pull.HeadSHA, BaseSHA: branch, URL: pull.URL})
 }
 
 // failedChecks names the checks of the observation that completed with a failure: the name,

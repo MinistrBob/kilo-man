@@ -383,6 +383,32 @@ func (s *Store) IssuedCalls(ctx context.Context, attemptID int64, stage, role st
 	return count, nil
 }
 
+// Calls returns the calls of the role the attempt has, oldest first, or ErrNotFound when it
+// has none.
+func (s *Store) Calls(ctx context.Context, attemptID int64, role string) ([]Call, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at
+		FROM calls WHERE attempt_id = ? AND role = ? ORDER BY id`, attemptID, role)
+	if err != nil {
+		return nil, fmt.Errorf("чтение вызовов роли %s попытки %d: %w", role, attemptID, err)
+	}
+	defer rows.Close()
+	var calls []Call
+	for rows.Next() {
+		call, err := scanCall(rows)
+		if err != nil {
+			return nil, fmt.Errorf("чтение вызовов роли %s попытки %d: %w", role, attemptID, err)
+		}
+		calls = append(calls, call)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("чтение вызовов роли %s попытки %d: %w", role, attemptID, err)
+	}
+	if len(calls) == 0 {
+		return nil, fmt.Errorf("попытка %d, роль %s: %w", attemptID, role, ErrNotFound)
+	}
+	return calls, nil
+}
+
 // SavePullRequest stores the pull request of the attempt or updates it with the HEAD GitHub
 // reported last. Observing the same pull request again updates its record.
 func (s *Store) SavePullRequest(ctx context.Context, pull PullRequest) error {
@@ -587,16 +613,23 @@ func (s *Store) Remarks(ctx context.Context, attemptID int64) ([]Remark, error) 
 }
 
 // migrate brings a database created by a former schema to the current one: the attempts get
-// their stage and the commit of the merge, an attempt that has no stage starts in the
-// developing stage, the journal gets the kind of its entries and the pull requests get the
-// commit of the base branch.
+// their stage, the body of their issue and the commit of the merge, an attempt that has no stage
+// starts in the developing stage, the pull requests get the commit of the base branch, and the
+// journal gets the kind of its entries.
 func migrate(db *sql.DB) error {
 	for _, column := range []struct{ table, name string }{
-		{"attempts", "stage"}, {"attempts", "reason"}, {"attempts", "sha"}, {"attempts", "merge_sha"},
-		{"events", "kind"}, {"pull_requests", "base_sha"},
+		{"attempts", "stage"}, {"attempts", "reason"}, {"attempts", "sha"}, {"attempts", "issue_body"},
+		{"attempts", "merge_sha"}, {"pull_requests", "base_sha"}, {"events", "kind"},
 	} {
-		if _, err := addColumn(db, column.table, column.name, "TEXT NOT NULL DEFAULT ''"); err != nil {
+		present, err := hasColumn(db, column.table, column.name)
+		if err != nil {
 			return err
+		}
+		if present {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE ` + column.table + ` ADD COLUMN ` + column.name + ` TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("добавление столбца %s.%s: %w", column.table, column.name, err)
 		}
 	}
 	if _, err := db.Exec(`UPDATE attempts SET stage = ? WHERE stage = ''`, StageDeveloping); err != nil {
@@ -610,33 +643,28 @@ func migrate(db *sql.DB) error {
 	return nil
 }
 
-// addColumn adds the column to the table when the table lacks it and reports whether it did.
-func addColumn(db *sql.DB, table, column, definition string) (bool, error) {
+// hasColumn reports whether the table has the column.
+func hasColumn(db *sql.DB, table, column string) (bool, error) {
 	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
 	if err != nil {
 		return false, fmt.Errorf("состояние схемы: %w", err)
 	}
-	columns := map[string]bool{}
+	defer rows.Close()
 	for rows.Next() {
 		var cid, notNull, primaryKey int
 		var name string
 		var kind, value sql.NullString
 		if err := rows.Scan(&cid, &name, &kind, &notNull, &value, &primaryKey); err != nil {
-			rows.Close()
 			return false, fmt.Errorf("состояние схемы: %w", err)
 		}
-		columns[name] = true
+		if name == column {
+			return true, nil
+		}
 	}
-	if err := rows.Close(); err != nil {
+	if err := rows.Err(); err != nil {
 		return false, fmt.Errorf("состояние схемы: %w", err)
 	}
-	if columns[column] {
-		return false, nil
-	}
-	if _, err := db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + definition); err != nil {
-		return false, fmt.Errorf("добавление столбца %s.%s: %w", table, column, err)
-	}
-	return true, nil
+	return false, nil
 }
 
 // scanner is what a row and a row set have in common for Scan.

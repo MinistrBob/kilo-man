@@ -69,14 +69,15 @@ CREATE TABLE IF NOT EXISTS tasks (
 	UNIQUE (repo_id, issue_id)
 );
 CREATE TABLE IF NOT EXISTS attempts (
-	id         INTEGER PRIMARY KEY,
-	task_id    INTEGER NOT NULL REFERENCES tasks(id),
-	state      TEXT NOT NULL,
-	created_at TEXT NOT NULL,
-	stage      TEXT NOT NULL DEFAULT '',
-	reason     TEXT NOT NULL DEFAULT '',
-	sha        TEXT NOT NULL DEFAULT '',
-	merge_sha  TEXT NOT NULL DEFAULT ''
+	id          INTEGER PRIMARY KEY,
+	task_id     INTEGER NOT NULL REFERENCES tasks(id),
+	state       TEXT NOT NULL,
+	created_at  TEXT NOT NULL,
+	stage       TEXT NOT NULL DEFAULT '',
+	reason      TEXT NOT NULL DEFAULT '',
+	sha         TEXT NOT NULL DEFAULT '',
+	issue_body  TEXT NOT NULL DEFAULT '',
+	merge_sha   TEXT NOT NULL DEFAULT ''
 );
 CREATE UNIQUE INDEX IF NOT EXISTS attempts_active ON attempts(task_id) WHERE state = 'active';
 CREATE TABLE IF NOT EXISTS slots (
@@ -124,9 +125,11 @@ type Task struct {
 }
 
 // Attempt is one reservation of a task by the coordinator. Stage is where the attempt stands,
-// Reason why it reached the stage and SHA the commit the stage belongs to. MergeSHA is the
-// commit GitHub named as the result of the merge of the pull request of the attempt: it is kept
-// apart from the HEAD and stays empty until the merge is confirmed.
+// Reason why it reached the stage and SHA the commit the stage belongs to. IssueBody is the body
+// of the issue as it was when the attempt was reserved: the acceptance criteria the task was
+// assigned with; the body of the task is refreshed by every connection of the issue. MergeSHA
+// is the commit GitHub named as the result of the merge of the pull request of the attempt: it
+// is kept apart from the HEAD and stays empty until the merge is confirmed.
 type Attempt struct {
 	ID        int64
 	TaskID    int64
@@ -136,6 +139,7 @@ type Attempt struct {
 	Reason    string
 	SHA       string
 	MergeSHA  string
+	IssueBody string
 }
 
 // Slot is one place from the common limit of simultaneously running agents.
@@ -254,8 +258,8 @@ func (s *Store) Task(ctx context.Context, repoID, issueID string) (Task, error) 
 // ActiveAttempt returns the active attempt of the task with its stage, or ErrNotFound when it
 // has none.
 func (s *Store) ActiveAttempt(ctx context.Context, taskID int64) (Attempt, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT id, task_id, state, created_at, stage, reason, sha, merge_sha FROM attempts
-		WHERE task_id = ? AND state = ?`, taskID, StateActive)
+	row := s.db.QueryRowContext(ctx, `SELECT id, task_id, state, created_at, stage, reason, sha, issue_body, merge_sha
+		FROM attempts WHERE task_id = ? AND state = ?`, taskID, StateActive)
 	attempt, err := scanAttempt(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Attempt{}, fmt.Errorf("задача %d: %w", taskID, ErrNotFound)
@@ -302,8 +306,8 @@ func (s *Store) Reserve(ctx context.Context, issue github.Issue, slotLimit int) 
 	if active > 0 {
 		return Reservation{}, fmt.Errorf("issue %s: %w", issue.IssueID, ErrAttemptActive)
 	}
-	attempt, err := tx.ExecContext(ctx, `INSERT INTO attempts (task_id, state, created_at, stage) VALUES (?, ?, ?, ?)`,
-		task.ID, StateActive, formatTime(now), StageDeveloping)
+	attempt, err := tx.ExecContext(ctx, `INSERT INTO attempts (task_id, state, created_at, stage, issue_body)
+		VALUES (?, ?, ?, ?, ?)`, task.ID, StateActive, formatTime(now), StageDeveloping, task.Body)
 	if err != nil {
 		return Reservation{}, fmt.Errorf("резервирование задачи %d: %w", task.ID, err)
 	}
@@ -319,9 +323,10 @@ func (s *Store) Reserve(ctx context.Context, issue github.Issue, slotLimit int) 
 		return Reservation{}, fmt.Errorf("резервирование задачи %d: %w", task.ID, err)
 	}
 	return Reservation{
-		Task:    task,
-		Attempt: Attempt{ID: attemptID, TaskID: task.ID, State: StateActive, CreatedAt: now, Stage: StageDeveloping},
-		Slot:    slot,
+		Task: task,
+		Attempt: Attempt{ID: attemptID, TaskID: task.ID, State: StateActive, CreatedAt: now, Stage: StageDeveloping,
+			IssueBody: task.Body},
+		Slot: slot,
 	}, nil
 }
 
@@ -673,8 +678,8 @@ func scanTask(row *sql.Row) (Task, error) {
 func scanAttempt(row *sql.Row) (Attempt, error) {
 	var attempt Attempt
 	var created string
-	err := row.Scan(&attempt.ID, &attempt.TaskID, &attempt.State, &created, &attempt.Stage, &attempt.Reason,
-		&attempt.SHA, &attempt.MergeSHA)
+	err := row.Scan(&attempt.ID, &attempt.TaskID, &attempt.State, &created, &attempt.Stage, &attempt.Reason, &attempt.SHA,
+		&attempt.IssueBody, &attempt.MergeSHA)
 	if err != nil {
 		return Attempt{}, err
 	}
@@ -708,7 +713,7 @@ func scanSlot(row *sql.Row) (Slot, error) {
 	return slot, err
 }
 
-func scanCall(row *sql.Row) (Call, error) {
+func scanCall(row scanner) (Call, error) {
 	var call Call
 	var started, finished string
 	err := row.Scan(&call.ID, &call.AttemptID, &call.Role, &call.Mark, &call.State, &call.Session, &call.Output,

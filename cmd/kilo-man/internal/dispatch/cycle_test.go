@@ -478,11 +478,12 @@ func TestHistoryLinksBothCommitsRolesAndStagesOfOneAttempt(t *testing.T) {
 		t.Errorf("порядок ролей = %q", roles)
 	}
 
-	// Проверяемый сценарий: замечание с ключом на A от ревью FAIL, закрытое ревью PASS на B.
+	// Проверяемый сценарий: замечание с ключом на A от ревью FAIL; ревью PASS на B закрыло его
+	// со свидетельством — запись хранит текст решения reviewer, а не исходный сценарий.
 	remarks, err := f.st.Remarks(ctx, f.attempt.ID)
 	if err != nil || len(remarks) != 1 || remarks[0].Key != commentA+"#1" || remarks[0].Status != Fixed ||
-		remarks[0].SHA != headB {
-		t.Fatalf("Remarks() = %+v, %v; want запись %s#1 со статусом FIXED на %s", remarks, err, commentA, headB)
+		remarks[0].SHA != headB || remarks[0].Scenario != "тест TestHistory проходит на "+headB {
+		t.Fatalf("Remarks() = %+v, %v; want запись %s#1 со статусом FIXED на %s и текстом решения", remarks, err, commentA, headB)
 	}
 	reviews, err := f.st.Reviews(ctx, f.attempt.ID)
 	if err != nil || len(reviews) != 2 {
@@ -559,22 +560,24 @@ func TestFollowUpRemarkLandsOnTheOriginalItem(t *testing.T) {
 		return byKey, reviews
 	}
 
+	// FIXED называет тест: решение без свидетельства запись не закрывает.
+	const fixY = "FIXED | тест TestY проходит на " + headB
 	t.Run("in another order", func(t *testing.T) {
 		f := start(t)
-		followUp(f, c21+"#2 | FIXED | сценарий Y", c21+"#1 | OPEN | сценарий X")
+		followUp(f, c21+"#2 | "+fixY, c21+"#1 | OPEN | сценарий X")
 		f.expectStage(store.StageRework, headB, "FAIL")
 		byKey, reviews := records(t, f)
 		// Нумерация раунда 2 обратная исходной: статус каждого пункта пришёл в его запись.
 		if x, y := byKey[c21+"#1"], byKey[c21+"#2"]; x.Status != Open || x.Scenario != "сценарий X" ||
-			y.Status != Fixed || y.Scenario != "сценарий Y" || x.ReviewID != reviews[1].ID || y.ReviewID != reviews[1].ID ||
-			y.SHA != headB {
+			y.Status != Fixed || y.Scenario != "тест TestY проходит на "+headB || x.ReviewID != reviews[1].ID ||
+			y.ReviewID != reviews[1].ID || y.SHA != headB {
 			t.Errorf("X = %+v, Y = %+v; want FIXED у Y (запись #2), OPEN у X (запись #1), оба от раунда 2", x, y)
 		}
 	})
 
 	t.Run("with one item", func(t *testing.T) {
 		f := start(t)
-		followUp(f, c21+" п. 2 | FIXED | сценарий Y")
+		followUp(f, c21+" п. 2 | "+fixY)
 		byKey, reviews := records(t, f)
 		if x, y := byKey[c21+"#1"], byKey[c21+"#2"]; x.Status != Open || x.Scenario != "пункт X: при повторном запуске создаётся вторая запись" ||
 			x.ReviewID != reviews[0].ID || y.Status != Fixed || y.ReviewID != reviews[1].ID {
@@ -901,6 +904,45 @@ func TestPassThatNamesNoOpenItemKeepsTheRework(t *testing.T) {
 		if !strings.Contains(message, want) {
 			t.Errorf("сообщение доработки не содержит %q:\n%s", want, message)
 		}
+	}
+}
+
+func TestPassWithAnUnprovenDecisionKeepsTheItemOpen(t *testing.T) {
+	// Тот же суд, что у допуска к мержу: FIXED без свидетельства и DISMISSED без обоснования
+	// запись не закрывают. Пункт хранится открытым с пометкой о недостающем, доработка получает
+	// его, а попытка не попадает в reviewed, откуда автоматического пути нет.
+	for _, tc := range []struct{ item, scenario, missing string }{
+		{"новое | FIXED | тест добавлен", "тест добавлен",
+			"reviewer назвал FIXED без проверяемого свидетельства: нужен тест или воспроизведение на " + headA},
+		{"новое | DISMISSED | проверка не нужна", "проверка не нужна",
+			"reviewer назвал DISMISSED без обоснования: нужна ссылка на требование или проверку"},
+	} {
+		t.Run(tc.item, func(t *testing.T) {
+			f := newFixture(t, 0)
+			ctx := context.Background()
+			pass := verdictBlock(Pass, headA, tc.item)
+			result := f.reviewing(reviewerOutput(pass, commentA), func() {
+				f.publishComment(commentA, "IC_AAAA", reviewer, pass, func(call store.Call) time.Time { return call.StartedAt })
+			})
+			if result.Stage != store.StageRework || result.SHA != headA ||
+				!strings.Contains(result.Reason, "с открытым пунктом трактован как FAIL") {
+				t.Errorf("Step() = %+v; want rework на %s: решение без свидетельства не закрывает пункт", result, headA)
+			}
+			saved, err := f.st.Remarks(ctx, f.attempt.ID)
+			want := tc.scenario + " (" + tc.missing + ")"
+			if err != nil || len(saved) != 1 || saved[0].Status != Open || saved[0].Key != commentA+"#1" ||
+				saved[0].Scenario != want || saved[0].SHA != headA {
+				t.Errorf("Remarks() = %+v, %v; want открытая запись %s#1 с текстом %q", saved, err, commentA, want)
+			}
+			f.pushDuringRework(headB)
+			f.step()
+			message := f.roles.commands[len(f.roles.commands)-1].Message
+			for _, want := range []string{"статус: " + Open, tc.missing} {
+				if !strings.Contains(message, want) {
+					t.Errorf("сообщение доработки не содержит %q:\n%s", want, message)
+				}
+			}
+		})
 	}
 }
 
