@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -103,6 +104,9 @@ func (f *fakeExecutor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		answer(w, http.StatusOK, f.final)
 	case action == "stop" && r.Method == http.MethodPost && number == f.known && f.known != 0:
+		if f.onGet != nil && !f.onGet() {
+			return // the executor that does not answer does not stop either
+		}
 		f.stops++
 		f.ended = true
 		answer(w, http.StatusOK, f.final)
@@ -421,8 +425,8 @@ func TestContainerCallRunsThroughExecutorAndRemovesContainer(t *testing.T) {
 	}
 	f.slotFree()
 	f.ranByNobody()
-	want := []string{"create kilo-man-call-1", "start kilo-man-call-1", "kill kilo-man-call-1",
-		"inspect kilo-man-call-1", "remove kilo-man-call-1"}
+	want := []string{"create kilo-man-call-1", "start kilo-man-call-1", "inspect kilo-man-call-1",
+		"kill kilo-man-call-1", "inspect kilo-man-call-1", "remove kilo-man-call-1"}
 	if got := f.containers.asked(); strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Errorf("обращения к Docker =\n%s\n; want\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
@@ -616,6 +620,16 @@ func TestContainerCallStaysUnknownOnForeignLabel(t *testing.T) {
 		t.Fatalf("Call() = %+v, %v; want неизвестное состояние с чужой меткой", call, err)
 	}
 	f.slotHeld()
+	// The foreign container is not ours to stop: the label was checked first, so it keeps
+	// running and no kill was ever sent to it.
+	if !f.containers.running("kilo-man-call-1") {
+		t.Errorf("чужой контейнер остановлен: остановка отправлена до сверки метки")
+	}
+	for _, event := range f.containers.asked() {
+		if strings.HasPrefix(event, "kill ") {
+			t.Errorf("kill отправлен чужому контейнеру: %q", event)
+		}
+	}
 	f.rejects(f.calls, call)
 
 	// The right container is back under the name: the inspection confirms the stop.
@@ -689,8 +703,9 @@ func TestRecheckLeavesActiveCallAloneWhileRoleRuns(t *testing.T) {
 		t.Errorf("Session(developer) = %+v, %v; want ses_late", saved, err)
 	}
 	f.slotFree()
-	if got := f.containers.asked(); strings.Join(got, "|") != "kill kilo-man-call-1|inspect kilo-man-call-1|remove kilo-man-call-1" {
-		t.Errorf("обращения к Docker = %q; want контейнер остановлен и убран", got)
+	if got := f.containers.asked(); strings.Join(got, "|") !=
+		"inspect kilo-man-call-1|kill kilo-man-call-1|inspect kilo-man-call-1|remove kilo-man-call-1" {
+		t.Errorf("обращения к Docker = %q; want осмотр метки, остановка, осмотр и уборка", got)
 	}
 	f.ranByNobody()
 }
@@ -702,58 +717,17 @@ func clockOf(calls *Calls, call store.Call, after time.Duration) {
 }
 
 func TestRecheckLeavesStartingCallAloneUntilTheStartWindowPasses(t *testing.T) {
-	f := newContainerFixture(t)
-	ctx := context.Background()
-	// The one-shot run recorded the call and started its container; the periodic check of the
-	// service comes before the run posted the call, so the executor does not know it yet.
-	f.containers.set("kilo-man-call-1", true)
-	call, err := f.calls.startCall(ctx, f.reserved.Attempt.ID, RoleDeveloper, "mark-1")
-	if err != nil {
-		t.Fatalf("startCall() error = %v", err)
-	}
-	window := f.calls.pace.ready + f.calls.pace.grace
-
-	clockOf(f.calls, call, window-time.Second)
-	after, err := f.calls.Recheck(ctx, call)
-	if !errors.Is(err, ErrExecutorNotReady) || after.State != store.CallActive || after.Err != "" ||
-		!strings.Contains(err.Error(), "исполнитель ещё не принял вызов") {
-		t.Errorf("Recheck() внутри срока запуска = %+v, %v; want активный вызов без решения и %v",
-			after, err, ErrExecutorNotReady)
-	}
-	if got := f.containers.asked(); len(got) != 0 {
-		t.Errorf("контейнер тронут внутри срока запуска: %q", got)
-	}
-	if stored, err := f.store.Call(ctx, call.ID); err != nil || stored.State != store.CallActive || stored.Err != "" {
-		t.Errorf("Call() = %+v, %v; want активный вызов без причины: сверка ничего не записывает", stored, err)
-	}
-	f.slotHeld()
-
-	// The window has run out and the executor still does not know the call: the run will not
-	// post it, the container goes and the inspection confirms the stop.
-	clockOf(f.calls, call, window)
-	after, err = f.calls.Recheck(ctx, call)
-	if err != nil || after.State != store.CallStopped {
-		t.Fatalf("Recheck() после срока запуска = %+v, %v; want остановленный вызов", after, err)
-	}
-	if !strings.Contains(after.Err, "исполнитель не знает вызова") || !strings.Contains(after.Err, "остановка подтверждена") {
-		t.Errorf("причина = %q; want незнание исполнителя и подтверждение осмотром", after.Err)
-	}
-	if f.containers.running("kilo-man-call-1") {
-		t.Errorf("контейнер работает после срока запуска")
-	}
-	f.slotFree()
-}
-
-func TestRecheckStopsContainerOfInterruptedCallWhenExecutorIsGone(t *testing.T) {
+	// The one-shot run recorded the call and started its container. The periodic check of the
+	// service comes before the run posted the call or before the executor listens: inside the
+	// window of the start neither the ignorance nor the silence of the executor counts against
+	// the container; past the window the container goes.
 	for _, tc := range []struct {
-		name, note string
-		aged       bool // the window of the start has run out
-		prepare    func(f *containerFixture)
+		name   string
+		silent bool // the executor does not answer at all
+		note   string
 	}{
-		{name: "executor does not know the call past the window", note: "исполнитель не знает вызова", aged: true,
-			prepare: func(f *containerFixture) {}},
-		{name: "executor is unreachable inside the window", note: "исполнитель недоступен",
-			prepare: func(f *containerFixture) { f.executor.server.Close(); f.containers.set("kilo-man-call-1", false) }},
+		{name: "executor does not know the call", note: "исполнитель не знает вызова"},
+		{name: "executor does not answer", silent: true, note: "исполнитель недоступен"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newContainerFixture(t)
@@ -763,25 +737,126 @@ func TestRecheckStopsContainerOfInterruptedCallWhenExecutorIsGone(t *testing.T) 
 			if err != nil {
 				t.Fatalf("startCall() error = %v", err)
 			}
-			// An unreachable executor is not the start of the call: the window does not protect it.
-			clockOf(f.calls, call, time.Second)
-			if tc.aged {
-				clockOf(f.calls, call, f.calls.pace.ready+f.calls.pace.grace)
+			window := f.calls.pace.ready + f.calls.pace.grace
+			if tc.silent {
+				f.executor.server.Close()
 			}
-			tc.prepare(f)
 
+			clockOf(f.calls, call, window-time.Second)
 			after, err := f.calls.Recheck(ctx, call)
+			if !errors.Is(err, ErrExecutorNotReady) || after.State != store.CallActive || after.Err != "" ||
+				!strings.Contains(err.Error(), "исполнитель ещё не ответил в окне запуска") {
+				t.Errorf("Recheck() внутри срока запуска = %+v, %v; want активный вызов без решения и %v",
+					after, err, ErrExecutorNotReady)
+			}
+			if got := f.containers.asked(); len(got) != 0 {
+				t.Errorf("контейнер тронут внутри срока запуска: %q", got)
+			}
+			if stored, err := f.store.Call(ctx, call.ID); err != nil || stored.State != store.CallActive ||
+				stored.Err != "" {
+				t.Errorf("Call() = %+v, %v; want активный вызов без причины: сверка ничего не записывает", stored, err)
+			}
+			f.slotHeld()
+
+			// The window has run out and the executor still neither knows nor answers: the run
+			// will not post the call, the container goes and the inspection confirms the stop.
+			clockOf(f.calls, call, window)
+			after, err = f.calls.Recheck(ctx, call)
 			if err != nil || after.State != store.CallStopped || !strings.Contains(after.Err, tc.note) ||
 				!strings.Contains(after.Err, "остановка подтверждена") {
-				t.Errorf("Recheck() = %+v, %v; want остановленный вызов с причиной %q", after, err, tc.note)
+				t.Fatalf("Recheck() после срока запуска = %+v, %v; want остановленный вызов с причиной %q",
+					after, err, tc.note)
+			}
+			if f.containers.running("kilo-man-call-1") {
+				t.Errorf("контейнер работает после срока запуска")
 			}
 			f.slotFree()
-			if f.containers.running("kilo-man-call-1") {
-				t.Errorf("контейнер прерванного вызова работает после сверки")
-			}
-			f.ranByNobody()
 		})
 	}
+}
+
+func TestContainerCallEndsAtOnceWhenTheContainerVanishesDuringThePoll(t *testing.T) {
+	// The role works when the container of the executor is killed or dies: the next question of
+	// the poll fails with a transport error, the container tells that the executor is gone, and
+	// the call ends at once instead of polling to the timeout of the command.
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	f.command.Timeout = 2 * time.Second
+	f.executor.script(CallState{ID: 1, State: store.CallStopped, Session: "ses_lost"}, true)
+	var asked atomic.Int32
+	f.executor.onGet = func() bool {
+		asked.Add(1)
+		f.containers.set("kilo-man-call-1", false)
+		return false // the executor is gone: no answer
+	}
+
+	began := time.Now()
+	call, err := f.calls.Call(ctx, f.reserved.Task.ID, f.command)
+	if passed := time.Since(began); passed >= f.command.Timeout {
+		t.Fatalf("Call() шёл %s до конца опроса; want сразу после исчезновения контейнера", passed)
+	}
+	if err != nil || call.State != store.CallStopped || !strings.Contains(call.Err, "исполнитель исчез до конца вызова") ||
+		!strings.Contains(call.Err, "остановка подтверждена") {
+		t.Fatalf("Call() = %+v, %v; want остановленный вызов с причиной исчезновения исполнителя", call, err)
+	}
+	if got := asked.Load(); got != 1 {
+		t.Errorf("опрос сделан %d раз; want 1: контейнер исчез при первом же вопросе", got)
+	}
+	f.slotFree()
+	f.ranByNobody()
+}
+
+func TestContainerCallEndsAfterBoundedSilenceOfTheExecutor(t *testing.T) {
+	// The container runs but the executor stopped answering: the poll goes on no longer than
+	// the readiness wait, then the call is stopped and confirmed by the inspection.
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	f.command.Timeout = 2 * time.Second
+	f.calls.pace.ready = 200 * time.Millisecond
+	f.executor.script(CallState{ID: 1, State: store.CallStopped, Session: "ses_lost"}, true)
+	f.executor.onGet = func() bool { return false }
+
+	began := time.Now()
+	call, err := f.calls.Call(ctx, f.reserved.Task.ID, f.command)
+	if passed := time.Since(began); passed >= f.command.Timeout {
+		t.Fatalf("Call() шёл %s; want не дольше готовности при молчащем исполнителе", passed)
+	}
+	if err != nil || call.State != store.CallStopped ||
+		!strings.Contains(call.Err, "исполнитель не отвечает "+f.calls.pace.ready.String()) {
+		t.Fatalf("Call() = %+v, %v; want остановленный вызов с причиной молчания исполнителя", call, err)
+	}
+	f.slotFree()
+	f.ranByNobody()
+}
+
+func TestContainerCallReturnsTheRecordWhenARecheckFreedTheSlotEarlier(t *testing.T) {
+	// The service or confirm confirmed the stop of the call a moment before the one-shot run
+	// came to release the slot: the release finds nothing, and that is the same outcome.
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	f.executor.onStart = func() { // what a recheck does once the inspection confirmed the stop
+		parallel := context.Background()
+		call, err := f.store.Call(parallel, 1)
+		if err != nil {
+			t.Errorf("Call() параллельной сверкой error = %v", err)
+			return
+		}
+		call.State = store.CallStopped
+		if err := f.store.FinishCall(parallel, call); err != nil {
+			t.Errorf("FinishCall() параллельной сверкой error = %v", err)
+			return
+		}
+		if err := f.store.ReleaseSlot(parallel, f.reserved.Attempt.ID); err != nil {
+			t.Errorf("ReleaseSlot() параллельной сверкой error = %v", err)
+		}
+	}
+
+	call, err := f.calls.Call(ctx, f.reserved.Task.ID, f.command)
+	if err != nil || call.State != store.CallStopped || call.Err != "" || call.ID == 0 {
+		t.Fatalf("Call() = %+v, %v; want сохранённый остановленный вызов без ошибки", call, err)
+	}
+	f.slotFree()
+	f.ranByNobody()
 }
 
 func TestRecheckStopsUnknownCallTheExecutorDoesNotKnowAtOnce(t *testing.T) {

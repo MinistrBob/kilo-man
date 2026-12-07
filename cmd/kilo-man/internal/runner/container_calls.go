@@ -17,14 +17,14 @@ var ErrNoContainer = errors.New("у вызова нет контейнера")
 // ErrRoleRunning means the executor reports the call as active: its role still works.
 var ErrRoleRunning = errors.New("роль вызова ещё работает у исполнителя")
 
-// ErrExecutorNotReady means the executor does not know the active call yet and the time of its
-// start has not run out: the container of the call stays until it does.
-var ErrExecutorNotReady = errors.New("исполнитель ещё не принял вызов")
+// ErrExecutorNotReady means the executor of the active call neither knows it nor answers yet and
+// the time of its start has not run out: the container of the call stays until it does.
+var ErrExecutorNotReady = errors.New("исполнитель ещё не ответил в окне запуска")
 
 // starting tells whether the call is still inside the window of its start, counted from the
 // moment the call was recorded: the executor gets the time to come up and to take the call, the
-// readiness wait and the grace of the pace, before its ignorance of the call counts against
-// the container.
+// readiness wait and the grace of the pace, before not knowing the call or not answering
+// counts against the container.
 func (c *Calls) starting(call store.Call) bool {
 	return c.now().Before(call.StartedAt.Add(c.pace.ready + c.pace.grace))
 }
@@ -83,11 +83,13 @@ func (c *Calls) callsInContainer(ctx context.Context, taskID, attemptID int64, c
 		}
 		session = "" // the new call of the same role gets the former worktree and the same message
 	}
-	// The slot stayed with the attempt through every call of the role.
-	if err := c.store.ReleaseSlot(ctx, attemptID); err != nil {
+	// The slot stayed with the attempt through every call of the role. A recheck of the service
+	// or of confirm may have released it a moment earlier: that is the same outcome, not a failure.
+	if err := c.store.ReleaseSlot(ctx, attemptID); err != nil && !errors.Is(err, store.ErrNotFound) {
 		return call, err
 	}
-	return call, nil
+	// The record decides what the caller prints: another check may have written it in the meantime.
+	return c.store.Call(ctx, call.ID)
 }
 
 // callInContainer runs one call through the executor in the container of the call and records
@@ -159,8 +161,10 @@ func (c *Calls) runInContainer(ctx context.Context, callID int64, mark string, a
 
 // askExecutor waits for the executor of the started container, posts the call, asks its state
 // until the end within the timeout of the command and the grace, and stops the call in the
-// executor whatever came of it. It returns what the executor last reported and a note about a
-// step that failed.
+// executor whatever came of it. A transport error of the poll is checked against the container
+// of the call: a container that does not run or is gone ends the poll at once, and a running one
+// lets the poll go on no longer than the readiness wait of such errors in a row. It returns what
+// the executor last reported and a note about a step that failed.
 func (c *Calls) askExecutor(ctx context.Context, callID int64, request CallRequest) (CallState, string) {
 	executor := c.executorOf(callID)
 	reported, err := c.awaitExecutor(ctx, executor, callID)
@@ -171,26 +175,37 @@ func (c *Calls) askExecutor(ctx context.Context, callID int64, request CallReque
 		return reported, "исполнитель не принял вызов: " + err.Error()
 	}
 	var notes []string
-	var last error
+	var unanswered time.Time // when the series of the transport errors began
+	silent := false          // the series ended the poll before the timeout
 	deadline := time.Now().Add(request.Command.Timeout + c.pace.grace)
+poll:
 	for reported.State == store.CallActive && time.Now().Before(deadline) {
 		time.Sleep(c.pace.poll)
 		current, err := executor.State(ctx, callID)
 		switch {
 		case err == nil:
-			reported, last = current, nil
+			reported, unanswered = current, time.Time{}
 		case errors.Is(err, ErrNoCall):
 			// The executor lost the call, as after its restart: nothing more can be learned.
 			notes = append(notes, "исполнитель не знает вызова до его конца")
 			reported = CallState{ID: callID}
 		default:
-			last = err // the executor may answer the next question
+			// A transport error says nothing by itself: the container of the call tells whether
+			// the executor is still there to answer.
+			if note, gone := c.vanished(ctx, callID, err); gone {
+				return CallState{ID: callID}, text(append(notes, note)...)
+			}
+			if unanswered.IsZero() {
+				unanswered = time.Now()
+			}
+			if time.Since(unanswered) >= c.pace.ready {
+				notes = append(notes, "исполнитель не отвечает "+c.pace.ready.String()+": "+err.Error())
+				silent = true
+				break poll
+			}
 		}
 	}
-	if last != nil {
-		notes = append(notes, "ответ исполнителя не получен: "+last.Error())
-	}
-	if reported.State == store.CallActive {
+	if reported.State == store.CallActive && !silent {
 		notes = append(notes, "исполнитель не сообщил конец вызова в пределах таймаута")
 	}
 	final, err := executor.Stop(ctx, callID)
@@ -198,6 +213,24 @@ func (c *Calls) askExecutor(ctx context.Context, callID int64, request CallReque
 		return reported, text(append(notes, "остановка в исполнителе не подтверждена: "+err.Error())...)
 	}
 	return final, text(notes...)
+}
+
+// vanished tells whether the container of the call does not run or is gone, so that its executor
+// cannot answer anymore, and names what was seen with the error of the last question. An
+// inspection that cannot be made tells nothing.
+func (c *Calls) vanished(ctx context.Context, callID int64, ask error) (note string, gone bool) {
+	name := ContainerName(callID)
+	state, err := c.containers.Inspect(ctx, name)
+	last := "последний ответ: " + ask.Error()
+	switch {
+	case errors.Is(err, ErrContainerMissing):
+		return text("контейнера вызова "+name+" нет в Docker: исполнитель исчез до конца вызова", last), true
+	case err != nil:
+		return "", false
+	case state.Running:
+		return "", false
+	}
+	return text("контейнер вызова "+name+" не работает: исполнитель исчез до конца вызова", last), true
 }
 
 // awaitExecutor waits until the executor of the started container answers: it reports the call
@@ -222,18 +255,32 @@ func (c *Calls) executorOf(callID int64) *ExecutorClient {
 	return NewExecutorClient(c.address(callID), c.pace.request)
 }
 
-// haltContainer kills the container of the call, waits within the bound for its end and
-// inspects it. The stop is confirmed only when the inspection succeeded and the container does
-// not run and carries the number of the call, or when Docker has no container of the call:
-// nothing of the call ran. Every other outcome leaves the stop unconfirmed. The verdict names
-// the outcome.
+// haltContainer stops the container of the call and inspects it. The label of the container is
+// checked before anything is killed: a container of another call under the name of this one is
+// not ours to stop, and a container Docker cannot describe is not killed blindly. The stop is
+// confirmed only when the inspection succeeded and the container does not run and carries the
+// number of the call, or when Docker has no container of the call: nothing of the call ran.
+// Every other outcome leaves the stop unconfirmed. The verdict names the outcome.
 func (c *Calls) haltContainer(ctx context.Context, callID int64) (confirmed bool, verdict string) {
 	name := ContainerName(callID)
+	number := strconv.FormatInt(callID, 10)
+	state, err := c.containers.Inspect(ctx, name)
+	switch {
+	case errors.Is(err, ErrContainerMissing):
+		return true, "контейнера вызова " + name + " нет в Docker"
+	case err == nil && state.Call != number:
+		return false, "контейнер " + name + " помечен kilo-man.call=" + state.Call + " вместо номера вызова"
+	case err != nil:
+		return false, "осмотр контейнера вызова не удался: " + err.Error()
+	}
+	if !state.Running {
+		return true, "контейнер вызова " + name + " не работает"
+	}
 	killErr := c.containers.Kill(ctx, name)
 	if errors.Is(killErr, ErrContainerMissing) {
 		killErr = nil // the container is gone: the inspection tells the same
 	}
-	state, err := c.awaitStopped(ctx, name)
+	state, err = c.awaitStopped(ctx, name)
 	unkilled := ""
 	if killErr != nil {
 		unkilled = "остановить контейнер не удалось: " + killErr.Error()
@@ -245,7 +292,7 @@ func (c *Calls) haltContainer(ctx context.Context, callID int64) (confirmed bool
 		return false, text("осмотр контейнера вызова не удался: "+err.Error(), unkilled)
 	case state.Running:
 		return false, text("контейнер вызова "+name+" работает", unkilled)
-	case state.Call != strconv.FormatInt(callID, 10):
+	case state.Call != number:
 		return false, "контейнер " + name + " помечен kilo-man.call=" + state.Call + " вместо номера вызова"
 	}
 	return true, "контейнер вызова " + name + " не работает"
@@ -299,18 +346,17 @@ func (c *Calls) Recheck(ctx context.Context, call store.Call) (store.Call, error
 		case err == nil:
 			// The executor ended the call before the coordinator went away: take what it reported.
 			call.Session, call.Output, call.Err = reported.Session, reported.Output, reported.Error
-		case errors.Is(err, ErrNoCall):
-			// The executor does not know the call. Inside the window of its start that proves
-			// nothing: the container may be up before the coordinator posted the call, and the
-			// container stays. Past the window the call will not be posted: the container goes.
-			if c.starting(call) {
-				return call, fmt.Errorf("%w: контейнер вызова %s не тронут до истечения срока запуска",
-					ErrExecutorNotReady, ContainerName(call.ID))
-			}
-			notes = append(notes, "исполнитель не знает вызова")
 		case ctx.Err() != nil:
 			// The coordinator was stopped while asking: nothing is decided and the container stays.
 			return call, ctx.Err()
+		case c.starting(call):
+			// Inside the window of its start the call may not have been posted yet and its
+			// executor may not be listening yet: not knowing the call and not answering prove
+			// nothing, and the container stays. Past the window the container goes.
+			return call, fmt.Errorf("%w: контейнер вызова %s не тронут до истечения срока запуска",
+				ErrExecutorNotReady, ContainerName(call.ID))
+		case errors.Is(err, ErrNoCall):
+			notes = append(notes, "исполнитель не знает вызова")
 		default:
 			notes = append(notes, "исполнитель недоступен: "+err.Error())
 		}
