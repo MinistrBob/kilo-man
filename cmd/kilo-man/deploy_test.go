@@ -231,6 +231,8 @@ func TestRunInContainerHandsTheCallToTheExecutor(t *testing.T) {
 		HostConfig struct {
 			Binds       []string
 			NetworkMode string
+			CapDrop     []string
+			SecurityOpt []string
 		}
 	}
 	if err := json.Unmarshal([]byte(body), &created); err != nil {
@@ -241,6 +243,10 @@ func TestRunInContainerHandsTheCallToTheExecutor(t *testing.T) {
 		strings.Join(created.HostConfig.Binds, "|") != "/srv/work:/work|/srv/logs:/var/log/kilo-man:ro" ||
 		strings.Join(created.Env, "|") != "GITHUB_TOKEN=secret-example|KILO_MAN_KILO=/opt/kilo/bin/kilo|EMPTY=" {
 		t.Errorf("контейнер = %s; want образ, пользователь, сеть, метка, монтирования и окружение из флагов", body)
+	}
+	if strings.Join(created.HostConfig.CapDrop, ",") != "ALL" ||
+		strings.Join(created.HostConfig.SecurityOpt, ",") != "no-new-privileges:true" {
+		t.Errorf("контейнер = %s; want без capabilities и с no-new-privileges, как шаблон исполнителя", body)
 	}
 	slotReleased(t, db, reserved.Attempt.ID)
 }

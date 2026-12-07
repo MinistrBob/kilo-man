@@ -130,6 +130,8 @@ func TestDockerRunsTheContainerOfTheCallByTheEngineAPI(t *testing.T) {
 			RestartPolicy struct {
 				Name string
 			}
+			CapDrop     []string
+			SecurityOpt []string
 		}
 		NetworkingConfig struct {
 			EndpointsConfig map[string]map[string]any
@@ -155,6 +157,13 @@ func TestDockerRunsTheContainerOfTheCallByTheEngineAPI(t *testing.T) {
 	if strings.Join(created.HostConfig.Binds, "|") != strings.Join(spec.Executor.Binds, "|") ||
 		created.HostConfig.NetworkMode != "kilo-man_internal" || created.HostConfig.RestartPolicy.Name != "no" {
 		t.Errorf("HostConfig = %+v; want монтирования, сеть %s и RestartPolicy no", created.HostConfig, spec.Executor.Network)
+	}
+	// The roles work in these containers: they get no capabilities at all and no way to gain
+	// them, as the executor template of compose.yml.
+	if strings.Join(created.HostConfig.CapDrop, ",") != "ALL" ||
+		strings.Join(created.HostConfig.SecurityOpt, ",") != "no-new-privileges:true" {
+		t.Errorf("CapDrop = %q, SecurityOpt = %q; want [ALL] и [no-new-privileges:true]",
+			created.HostConfig.CapDrop, created.HostConfig.SecurityOpt)
 	}
 	if _, found := created.NetworkingConfig.EndpointsConfig["kilo-man_internal"]; !found {
 		t.Errorf("NetworkingConfig = %+v; want конечная точка kilo-man_internal", created.NetworkingConfig)
@@ -229,9 +238,13 @@ func TestDockerTellsRefusalsApart(t *testing.T) {
 		{name: "start of missing container", op: "start", path: "/containers/" + name + "/start",
 			status: http.StatusNotFound, body: `{"message":"No such container"}`,
 			want: ErrContainerMissing},
+		{name: "start of container that runs already", op: "start", path: "/containers/" + name + "/start",
+			status: http.StatusNotModified},
 		{name: "inspection of missing container", op: "inspect", path: "/containers/" + name + "/json",
 			status: http.StatusNotFound, body: `{"message":"No such container"}`,
 			want: ErrContainerMissing},
+		{name: "inspection answers a foreign 404", op: "inspect", path: "/containers/" + name + "/json",
+			status: http.StatusNotFound, body: `<html><body>Not Found</body></html>`, engine: true},
 		{name: "daemon failed on inspection", op: "inspect", path: "/containers/" + name + "/json",
 			status: http.StatusInternalServerError, body: `{"message":"plugin failed"}`, engine: true},
 		{name: "inspection answers HTML", op: "inspect", path: "/containers/" + name + "/json",

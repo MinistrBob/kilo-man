@@ -45,10 +45,14 @@ func ContainerName(callID int64) string {
 }
 
 // The image contract of the executor: ENTRYPOINT kilo-man executor with CMD --listen :8080
-// --logs /var/log/kilo-man and the workdir /work.
+// --logs /var/log/kilo-man and the workdir /work. The container of a call runs with the
+// hardening of the executor template of compose.yml: no capabilities at all and no way to
+// gain them.
 var (
 	executorEntrypoint = []string{"kilo-man", "executor"}
 	executorCommand    = []string{"--listen", fmt.Sprintf(":%d", executorPort), "--logs", executorLogs}
+	executorCapDrop    = []string{"ALL"}
+	executorSecurity   = []string{"no-new-privileges:true"}
 )
 
 const (
@@ -138,6 +142,8 @@ func (d *Docker) Create(ctx context.Context, spec ContainerSpec) (string, error)
 			Binds:         spec.Executor.Binds,
 			NetworkMode:   spec.Executor.Network,
 			RestartPolicy: restartPolicy{Name: "no"},
+			CapDrop:       executorCapDrop,
+			SecurityOpt:   executorSecurity,
 		},
 	}
 	if spec.Executor.Network != "" {
@@ -168,6 +174,9 @@ func (d *Docker) Start(ctx context.Context, name string) error {
 	status, data, err := d.do(ctx, http.MethodPost, "/containers/"+url.PathEscape(name)+"/start", nil)
 	if err != nil {
 		return err
+	}
+	if status == http.StatusNotModified {
+		return nil // the container runs already
 	}
 	return refused(status, data, true)
 }
@@ -263,27 +272,36 @@ func (d *Docker) do(ctx context.Context, method, path string, body any) (int, []
 	return response.StatusCode, data, nil
 }
 
-// refused turns the status of the Engine API into an error; missing tells whether a 404 means
-// that the container is gone rather than that the image is unknown.
+// refused turns the status of the Engine API into an error; missing tells whether a 404 may
+// mean that the container is gone. It means so only when the daemon itself says it: a 404 with
+// another body, as from a proxy in front of Docker, is a refusal and never a confirmation.
 func refused(status int, data []byte, missing bool) error {
+	message, engine := engineRefusal(data)
 	switch {
 	case status >= 200 && status <= 299:
 		return nil
-	case status == http.StatusNotFound && missing:
-		return fmt.Errorf("%w: %s", ErrContainerMissing, engineMessage(data))
+	case status == http.StatusNotFound && missing && engine:
+		return fmt.Errorf("%w: %s", ErrContainerMissing, message)
 	}
-	return &EngineError{Status: status, Message: engineMessage(data)}
+	return &EngineError{Status: status, Message: message}
+}
+
+// engineRefusal reads the error of the Engine API in the body of an answer. engine tells whether
+// the body is such an error at all; another body comes as it is.
+func engineRefusal(data []byte) (message string, engine bool) {
+	var reported struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(data, &reported) != nil || reported.Message == "" {
+		return strings.TrimSpace(string(data)), false
+	}
+	return reported.Message, true
 }
 
 // engineMessage reads the message of an error of the Engine API; another body comes as it is.
 func engineMessage(data []byte) string {
-	var reported struct {
-		Message string `json:"message"`
-	}
-	if json.Unmarshal(data, &reported) == nil && reported.Message != "" {
-		return reported.Message
-	}
-	return strings.TrimSpace(string(data))
+	message, _ := engineRefusal(data)
+	return message
 }
 
 // createBody is the body of POST /containers/create.
@@ -303,6 +321,8 @@ type hostConfig struct {
 	Binds         []string      `json:"Binds,omitempty"`
 	NetworkMode   string        `json:"NetworkMode,omitempty"`
 	RestartPolicy restartPolicy `json:"RestartPolicy"`
+	CapDrop       []string      `json:"CapDrop,omitempty"`
+	SecurityOpt   []string      `json:"SecurityOpt,omitempty"`
 }
 
 type restartPolicy struct {
