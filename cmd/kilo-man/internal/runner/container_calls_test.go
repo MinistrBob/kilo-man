@@ -1,0 +1,757 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
+)
+
+// errDaemon is a daemon that was not reached.
+var errDaemon = errors.New("Docker недоступен: соединение отклонено")
+
+// fakeExecutor stands in for the executor inside the container of the call: it answers the three
+// paths of the interface for one call from its script.
+type fakeExecutor struct {
+	mu       sync.Mutex
+	requests []CallRequest // every POST /v1/calls
+	stops    int
+	refusal  int       // status of POST /v1/calls when set
+	known    int64     // the call it answers for, 0 when it knows none
+	ended    bool      // the call has ended and final is its state
+	holds    bool      // a posted call ends only when Stop comes
+	final    CallState // the state after the end
+	onStart  func()    // runs when the call is posted
+	server   *httptest.Server
+}
+
+func newFakeExecutor(t *testing.T) *fakeExecutor {
+	t.Helper()
+	executor := &fakeExecutor{}
+	executor.server = httptest.NewServer(executor)
+	t.Cleanup(executor.server.Close)
+	return executor
+}
+
+// script sets the state the posted call ends with; hold keeps it active until Stop.
+func (f *fakeExecutor) script(state CallState, hold bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.final, f.holds = state, hold
+}
+
+// know makes the executor answer for the call as running, without a POST: the coordinator was
+// interrupted while the role worked.
+func (f *fakeExecutor) know(callID int64, state CallState, ended bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.known, f.final, f.ended = callID, state, ended
+}
+
+// started returns the calls posted to the executor.
+func (f *fakeExecutor) started() []CallRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]CallRequest(nil), f.requests...)
+}
+
+func (f *fakeExecutor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	id, action, _ := route(r.URL.Path)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	number, _ := strconv.ParseInt(id, 10, 64)
+	switch {
+	case id == "" && r.Method == http.MethodPost:
+		var request CallRequest
+		_ = json.NewDecoder(r.Body).Decode(&request)
+		f.requests = append(f.requests, request)
+		if f.refusal != 0 {
+			fail(w, f.refusal, "отказ стенда")
+			return
+		}
+		f.known = request.ID
+		if f.final.State == "" {
+			f.final = CallState{ID: request.ID, State: store.CallStopped, Session: "ses_executor",
+				Output: fmt.Sprintf("/var/log/kilo-man/call-%d.log", request.ID)}
+		}
+		f.ended = !f.holds
+		if f.onStart != nil {
+			f.onStart()
+		}
+		answer(w, http.StatusAccepted, CallState{ID: request.ID, State: store.CallActive})
+	case action == "" && r.Method == http.MethodGet && number == f.known && f.known != 0:
+		if !f.ended {
+			answer(w, http.StatusOK, CallState{ID: number, State: store.CallActive})
+			return
+		}
+		answer(w, http.StatusOK, f.final)
+	case action == "stop" && r.Method == http.MethodPost && number == f.known && f.known != 0:
+		f.stops++
+		f.ended = true
+		answer(w, http.StatusOK, f.final)
+	default:
+		fail(w, http.StatusNotFound, "вызов "+id+" неизвестен исполнителю")
+	}
+}
+
+// fakeContainer is one container the stand-in of Docker keeps.
+type fakeContainer struct {
+	id      string
+	number  int64
+	running bool
+	gone    bool
+}
+
+// fakeContainers keeps the containers of the calls in memory and records what was done to them.
+type fakeContainers struct {
+	mu         sync.Mutex
+	containers map[string]*fakeContainer
+	events     []string // what was done, in order
+	specs      []ContainerSpec
+	survives   bool   // a killed container runs on
+	down       bool   // the daemon is not reached
+	blind      bool   // the daemon does not answer an inspection
+	vanish     bool   // the container disappears when killed
+	foreign    string // the label kilo-man.call the inspection reports instead of the number
+}
+
+func newFakeContainers() *fakeContainers {
+	return &fakeContainers{containers: map[string]*fakeContainer{}}
+}
+
+func (f *fakeContainers) record(event string) {
+	f.events = append(f.events, event)
+}
+
+func (f *fakeContainers) set(name string, running bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.containers[name] = &fakeContainer{id: "id-" + name, number: callNumber(name), running: running}
+}
+
+func (f *fakeContainers) running(name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.containers[name] != nil && f.containers[name].running
+}
+
+func (f *fakeContainers) asked() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.events...)
+}
+
+func (f *fakeContainers) setDown(down bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.down = down
+}
+
+func callNumber(name string) int64 {
+	number, _ := strconv.ParseInt(strings.TrimPrefix(name, "kilo-man-call-"), 10, 64)
+	return number
+}
+
+func (f *fakeContainers) Create(_ context.Context, spec ContainerSpec) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	name := ContainerName(spec.Call)
+	f.record("create " + name)
+	f.specs = append(f.specs, spec)
+	if f.down {
+		return "", errDaemon
+	}
+	if container, found := f.containers[name]; found && !container.gone {
+		return "", fmt.Errorf("%w %s: %w", ErrNameTaken, name, &EngineError{Status: http.StatusConflict, Message: "name is already in use"})
+	}
+	f.containers[name] = &fakeContainer{id: "id-" + name, number: spec.Call}
+	return "id-" + name, nil
+}
+
+func (f *fakeContainers) Start(_ context.Context, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("start " + name)
+	if f.down {
+		return errDaemon
+	}
+	container, found := f.containers[name]
+	if !found || container.gone {
+		return fmt.Errorf("%w: %s", ErrContainerMissing, name)
+	}
+	container.running = true
+	return nil
+}
+
+func (f *fakeContainers) Inspect(_ context.Context, name string) (ContainerState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("inspect " + name)
+	if f.down {
+		return ContainerState{}, errDaemon
+	}
+	if f.blind {
+		return ContainerState{}, &EngineError{Status: http.StatusInternalServerError, Message: "inspect failed"}
+	}
+	container, found := f.containers[name]
+	if !found || container.gone {
+		return ContainerState{}, fmt.Errorf("%w: %s", ErrContainerMissing, name)
+	}
+	state := ContainerState{ID: container.id, Running: container.running, Call: strconv.FormatInt(container.number, 10),
+		Status: "exited"}
+	if container.running {
+		state.Status = "running"
+	}
+	if f.foreign != "" {
+		state.Call = f.foreign
+	}
+	return state, nil
+}
+
+func (f *fakeContainers) Kill(_ context.Context, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("kill " + name)
+	if f.down {
+		return errDaemon
+	}
+	container, found := f.containers[name]
+	if !found || container.gone {
+		return fmt.Errorf("%w: %s", ErrContainerMissing, name)
+	}
+	switch {
+	case f.vanish:
+		container.gone = true
+	case !f.survives:
+		container.running = false
+	}
+	return nil
+}
+
+func (f *fakeContainers) Remove(_ context.Context, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("remove " + name)
+	if f.down {
+		return errDaemon
+	}
+	container, found := f.containers[name]
+	if !found || container.gone {
+		return fmt.Errorf("%w: %s", ErrContainerMissing, name)
+	}
+	if container.running {
+		return &EngineError{Status: http.StatusConflict, Message: "You cannot remove a running container"}
+	}
+	container.gone = true
+	return nil
+}
+
+type containerFixture struct {
+	t          *testing.T
+	path       string
+	store      *store.Store
+	calls      *Calls
+	dir        string // scenario directory of the stand-in the coordinator must never call
+	spec       ExecutorSpec
+	workspace  Workspace
+	containers *fakeContainers
+	executor   *fakeExecutor
+	worktree   string // the path the executor prepares in its container
+	reserved   store.Reservation
+	command    Command
+}
+
+// newContainerFixture prepares the calls of the coordinator that reaches the executor only
+// through its container, with a reserved task and no local worktree.
+func newContainerFixture(t *testing.T) *containerFixture {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "kilo-man.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	dir := fakeKilo(t)
+	containers := newFakeContainers()
+	executor := newFakeExecutor(t)
+	spec := ExecutorSpec{Image: "kilo-man-executor:test", User: "1000:1000", Network: "kilo-man_internal",
+		Binds: []string{"/srv/work:/work"}, Env: []string{"GITHUB_TOKEN=secret"}}
+	workspace := Workspace{Repo: "/work/tp", Base: "origin/develop"}
+	calls := wireContainers(t, st, containers, executor, spec, workspace)
+	calls.kilo = NewKilo(filepath.Join(dir, "kilo")) // a process started by the coordinator would show here
+	reserved, err := st.Reserve(context.Background(), github.Issue{RepoID: "R", IssueID: "I_9", Number: 9,
+		Title: "Один слот", Body: "Тело", URL: "https://github.com/example/tp/issues/9"}, 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	worktree := filepath.Join(t.TempDir(), "issue-9")
+	if _, err := calls.Assign(context.Background(), reserved.Task.ID, worktree, branch); err != nil {
+		t.Fatalf("Assign() error = %v", err)
+	}
+	if _, err := os.Stat(worktree); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Assign() подготовил worktree локально в контейнерном режиме: %v", err)
+	}
+	if got := invocations(t, dir); len(got) != 0 {
+		t.Fatalf("Assign() обратился к CLI в контейнерном режиме: %q", got)
+	}
+	return &containerFixture{t: t, path: path, store: st, calls: calls, dir: dir, spec: spec, workspace: workspace,
+		containers: containers, executor: executor, worktree: worktree, reserved: reserved,
+		command: Command{Role: RoleDeveloper, Model: "provider/model", Reasoning: "high", Timeout: time.Minute,
+			Worktree: worktree, Branch: branch, Message: "Выполни issue #9"}}
+}
+
+// wireContainers returns the container calls of the coordinator with short waits for the stand.
+func wireContainers(t *testing.T, st *store.Store, containers *fakeContainers, executor *fakeExecutor,
+	spec ExecutorSpec, workspace Workspace) *Calls {
+	t.Helper()
+	calls, err := NewContainerCalls(st, containers, spec, workspace, 1)
+	if err != nil {
+		t.Fatalf("NewContainerCalls() error = %v", err)
+	}
+	calls.address = func(int64) string { return executor.server.URL }
+	calls.pace = pace{ready: 2 * time.Second, grace: time.Second, stop: 300 * time.Millisecond,
+		poll: 20 * time.Millisecond, request: 5 * time.Second}
+	return calls
+}
+
+// reopen returns the calls of a restarted coordinator over the same stand.
+func (f *containerFixture) reopen() *Calls {
+	f.t.Helper()
+	st, err := store.Open(f.path)
+	if err != nil {
+		f.t.Fatalf("store.Open() после перезапуска error = %v", err)
+	}
+	f.t.Cleanup(func() { st.Close() })
+	return wireContainers(f.t, st, f.containers, f.executor, f.spec, f.workspace)
+}
+
+// ranByNobody checks that the coordinator started no process of a role.
+func (f *containerFixture) ranByNobody() {
+	f.t.Helper()
+	if got := invocations(f.t, f.dir); len(got) != 0 {
+		f.t.Errorf("координатор сам запустил CLI: %q", got)
+	}
+}
+
+// slotHeld checks that the attempt still holds its slot.
+func (f *containerFixture) slotHeld() {
+	f.t.Helper()
+	if slot, err := f.store.Slot(context.Background(), f.reserved.Attempt.ID); err != nil || slot.Number != f.reserved.Slot.Number {
+		f.t.Errorf("слот = %+v, %v; want удержанный %d", slot, err, f.reserved.Slot.Number)
+	}
+}
+
+// slotFree checks that the attempt holds no slot.
+func (f *containerFixture) slotFree() {
+	f.t.Helper()
+	if _, err := f.store.Slot(context.Background(), f.reserved.Attempt.ID); !errors.Is(err, store.ErrNotFound) {
+		f.t.Errorf("слот не освобождён после подтверждённой остановки: %v", err)
+	}
+}
+
+// rejects checks that the next call is refused while the call stays unconfirmed and nothing starts.
+func (f *containerFixture) rejects(calls *Calls, call store.Call) {
+	f.t.Helper()
+	events, requests := len(f.containers.asked()), len(f.executor.started())
+	next, err := calls.Call(context.Background(), f.reserved.Task.ID, f.command)
+	if !errors.Is(err, store.ErrCallActive) || !strings.Contains(err.Error(), fmt.Sprintf("вызова %d", call.ID)) {
+		f.t.Errorf("Call() при неподтверждённой остановке = %+v, error = %v; want %v с номером вызова %d",
+			next, err, store.ErrCallActive, call.ID)
+	}
+	if got := len(f.containers.asked()); got != events {
+		f.t.Errorf("при неподтверждённой остановке обращений к Docker %d, было %d; want без новых", got, events)
+	}
+	if got := len(f.executor.started()); got != requests {
+		f.t.Errorf("при неподтверждённой остановке исполнитель получил %d вызовов, было %d; want без новых", got, requests)
+	}
+	f.ranByNobody()
+}
+
+func TestContainerCallRunsThroughExecutorAndRemovesContainer(t *testing.T) {
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	task, attempt := f.reserved.Task.ID, f.reserved.Attempt.ID
+
+	call, err := f.calls.Call(ctx, task, f.command)
+	if err != nil || call.State != store.CallStopped || call.Err != "" || call.Session != "ses_executor" ||
+		call.Output != "/var/log/kilo-man/call-1.log" {
+		t.Fatalf("Call() = %+v, %v; want остановленный вызов с сессией и путём лога исполнителя", call, err)
+	}
+	if saved, err := f.store.Session(ctx, task, RoleDeveloper); err != nil || saved.ID != "ses_executor" {
+		t.Errorf("Session(developer) = %+v, %v; want ses_executor", saved, err)
+	}
+	f.slotFree()
+	f.ranByNobody()
+	want := []string{"create kilo-man-call-1", "start kilo-man-call-1", "kill kilo-man-call-1",
+		"inspect kilo-man-call-1", "remove kilo-man-call-1"}
+	if got := f.containers.asked(); strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("обращения к Docker =\n%s\n; want\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	wantSpec := ContainerSpec{Executor: f.spec, Call: call.ID, Mark: call.Mark, Attempt: attempt}
+	if got := f.containers.specs; len(got) != 1 || got[0].Call != wantSpec.Call || got[0].Mark != wantSpec.Mark ||
+		got[0].Attempt != wantSpec.Attempt || fmt.Sprint(got[0].Executor) != fmt.Sprint(wantSpec.Executor) {
+		t.Errorf("спецификация контейнера = %+v; want %+v", got, wantSpec)
+	}
+	wantCommand := f.command
+	wantCommand.Session = ""
+	requests := f.executor.started()
+	if len(requests) != 1 || requests[0].ID != call.ID || requests[0].Mark != call.Mark ||
+		requests[0].Repo != "/work/tp" || requests[0].Base != "origin/develop" ||
+		fmt.Sprint(requests[0].Command) != fmt.Sprint(wantCommand) {
+		t.Errorf("запрос к исполнителю = %+v; want вызов %d с командой %+v", requests, call.ID, wantCommand)
+	}
+	if f.executor.stops != 1 {
+		t.Errorf("Stop() вызван %d раз; want 1: остановка в исполнителе идёт всегда", f.executor.stops)
+	}
+
+	// The next call of the developer continues the session the executor reported.
+	rework := f.command
+	rework.Message = "Доработка"
+	second, err := f.calls.Call(ctx, task, rework)
+	if err != nil || second.State != store.CallStopped || second.ID != call.ID+1 {
+		t.Fatalf("повторный Call() = %+v, %v; want второй остановленный вызов", second, err)
+	}
+	if requests := f.executor.started(); len(requests) != 2 || requests[1].Command.Session != "ses_executor" ||
+		requests[1].Command.Message != "Доработка" {
+		t.Errorf("второй запрос к исполнителю = %+v; want продолжение сессии ses_executor", requests)
+	}
+	f.slotFree()
+	f.ranByNobody()
+}
+
+func TestContainerCallConfirmsStopByContainerWhenExecutorReportsUnknown(t *testing.T) {
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	task := f.reserved.Task.ID
+	const leftover = "превышен таймаут вызова, остановка процесса и его потомков не подтверждена: " +
+		"остались процессы вызова pid 7 (потомок вне группы процессов)"
+	f.executor.script(CallState{State: store.CallUnknown, Session: "ses_executor", Error: leftover + waiting}, false)
+
+	call, err := f.calls.Call(ctx, task, f.command)
+	if err != nil || call.State != store.CallStopped {
+		t.Fatalf("Call() = %+v, %v; want остановленный вызов: контейнер подтверждает остановку", call, err)
+	}
+	if !strings.Contains(call.Err, leftover) || !strings.Contains(call.Err, "остановка подтверждена: контейнер вызова kilo-man-call-1 не работает") ||
+		strings.Contains(call.Err, waiting) {
+		t.Errorf("причина = %q; want прежняя причина и подтверждение контейнером без ожидания человека", call.Err)
+	}
+	if call.Session != "ses_executor" {
+		t.Errorf("Session = %q; want ses_executor", call.Session)
+	}
+	if saved, err := f.store.Session(ctx, task, RoleDeveloper); err != nil || saved.ID != "ses_executor" {
+		t.Errorf("Session(developer) = %+v, %v; want ses_executor", saved, err)
+	}
+	f.slotFree()
+	f.ranByNobody()
+	if got := f.containers.asked(); got[len(got)-3] != "kill kilo-man-call-1" || got[len(got)-1] != "remove kilo-man-call-1" {
+		t.Errorf("обращения к Docker = %q; want контейнер остановлен и убран", got)
+	}
+}
+
+func TestContainerCallStaysUnknownWhileContainerRuns(t *testing.T) {
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	task := f.reserved.Task.ID
+	const leftover = "остались процессы вызова pid 7 (потомок вне группы процессов)"
+	f.containers.survives = true
+	f.executor.script(CallState{State: store.CallUnknown, Error: leftover + waiting}, false)
+
+	call, err := f.calls.Call(ctx, task, f.command)
+	if err != nil || call.State != store.CallUnknown {
+		t.Fatalf("Call() = %+v, %v; want неизвестное состояние", call, err)
+	}
+	if !strings.Contains(call.Err, "контейнер вызова kilo-man-call-1 работает") || !strings.Contains(call.Err, leftover) ||
+		!strings.HasSuffix(call.Err, waiting) {
+		t.Errorf("причина = %q; want работающий контейнер, прежняя причина и ожидание человека", call.Err)
+	}
+	f.slotHeld()
+	f.ranByNobody()
+	for _, event := range f.containers.asked() {
+		if strings.HasPrefix(event, "remove") {
+			t.Errorf("работающий контейнер убран: %q", event)
+		}
+	}
+	// While the container runs the next call gets neither the slot nor the worktree.
+	f.rejects(f.calls, call)
+
+	// The coordinator restarts: the same decisions, and the repeats do not add a record.
+	restarted := f.reopen()
+	for round := 0; round < 2; round++ {
+		after, err := restarted.Recheck(ctx, call)
+		if !errors.Is(err, store.ErrCallActive) || after.State != store.CallUnknown || after.Err != call.Err {
+			t.Errorf("Recheck() при работающем контейнере = %+v, %v; want неизвестное состояние с прежней причиной", after, err)
+		}
+		f.slotHeld()
+		if stored, err := f.store.Call(ctx, call.ID); err != nil || stored.State != store.CallUnknown || stored.Err != call.Err {
+			t.Errorf("Call() = %+v, %v; want неизвестный вызов с прежней причиной", stored, err)
+		}
+	}
+	if _, err := f.store.Call(ctx, call.ID+1); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("повторная сверка добавила запись: %v", err)
+	}
+	f.rejects(restarted, call)
+
+	// The operator stopped the container: the next recheck confirms the stop.
+	f.containers.set("kilo-man-call-1", false)
+	after, err := restarted.Recheck(ctx, call)
+	if err != nil || after.State != store.CallStopped {
+		t.Fatalf("Recheck() после остановки контейнера = %+v, %v; want остановленный вызов", after, err)
+	}
+	if !strings.HasPrefix(after.Err, leftover) || !strings.Contains(after.Err, "остановка подтверждена") ||
+		strings.Contains(after.Err, waiting) {
+		t.Errorf("причина = %q; want прежняя причина с подтверждением", after.Err)
+	}
+	f.slotFree()
+	if pending, err := f.store.UnconfirmedCalls(ctx); err != nil || len(pending) != 0 {
+		t.Errorf("UnconfirmedCalls() после подтверждения = %+v, %v; want пусто", pending, err)
+	}
+	// A repeated recheck of the settled call changes nothing.
+	if again, err := restarted.Recheck(ctx, call); err != nil || again.Err != after.Err || again.State != store.CallStopped {
+		t.Errorf("повторный Recheck() = %+v, %v; want тот же остановленный вызов", again, err)
+	}
+	if _, err := f.store.Call(ctx, call.ID+1); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("повторная сверка добавила запись: %v", err)
+	}
+	f.slotFree()
+	f.ranByNobody()
+}
+
+func TestContainerCallStaysUnknownWhenDockerCannotConfirm(t *testing.T) {
+	for _, tc := range []struct {
+		name, note string
+		downAt     func(f *containerFixture)
+	}{
+		{name: "daemon fails at the confirmation", note: "осмотр контейнера вызова не удался",
+			downAt: func(f *containerFixture) { f.executor.onStart = func() { f.containers.setDown(true) } }},
+		{name: "daemon is down from the start", note: "контейнер вызова не создан",
+			downAt: func(f *containerFixture) { f.containers.setDown(true) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newContainerFixture(t)
+			ctx := context.Background()
+			tc.downAt(f)
+
+			call, err := f.calls.Call(ctx, f.reserved.Task.ID, f.command)
+			if err != nil || call.State != store.CallUnknown || !strings.Contains(call.Err, tc.note) ||
+				!strings.Contains(call.Err, "Docker") || !strings.HasSuffix(call.Err, waiting) {
+				t.Fatalf("Call() = %+v, %v; want неизвестное состояние с причиной %q", call, err, tc.note)
+			}
+			f.slotHeld()
+			f.ranByNobody()
+			f.rejects(f.calls, call)
+
+			// Docker is back: the recheck decides by the inspection alone.
+			f.containers.setDown(false)
+			after, err := f.calls.Recheck(ctx, call)
+			if err != nil || after.State != store.CallStopped || !strings.Contains(after.Err, tc.note) ||
+				!strings.Contains(after.Err, "остановка подтверждена") || strings.Contains(after.Err, waiting) {
+				t.Errorf("Recheck() = %+v, %v; want остановленный вызов с прежней причиной и подтверждением", after, err)
+			}
+			f.slotFree()
+			f.ranByNobody()
+		})
+	}
+}
+
+func TestContainerCallConfirmsWhenContainerIsGone(t *testing.T) {
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	f.containers.vanish = true // the killed container leaves Docker before the inspection
+
+	call, err := f.calls.Call(ctx, f.reserved.Task.ID, f.command)
+	if err != nil || call.State != store.CallStopped || call.Err != "" || call.Session != "ses_executor" {
+		t.Fatalf("Call() = %+v, %v; want остановленный вызов: контейнера нет, значит процесс не работает", call, err)
+	}
+	f.slotFree()
+	f.ranByNobody()
+}
+
+func TestContainerCallStaysUnknownOnForeignLabel(t *testing.T) {
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	f.containers.foreign = "99" // the container of the name belongs to another call
+
+	call, err := f.calls.Call(ctx, f.reserved.Task.ID, f.command)
+	if err != nil || call.State != store.CallUnknown || !strings.Contains(call.Err, "kilo-man.call=99") ||
+		!strings.HasSuffix(call.Err, waiting) {
+		t.Fatalf("Call() = %+v, %v; want неизвестное состояние с чужой меткой", call, err)
+	}
+	f.slotHeld()
+	f.rejects(f.calls, call)
+
+	// The right container is back under the name: the inspection confirms the stop.
+	f.containers.foreign = ""
+	if after, err := f.calls.Recheck(ctx, call); err != nil || after.State != store.CallStopped {
+		t.Errorf("Recheck() = %+v, %v; want остановленный вызов", after, err)
+	}
+	f.slotFree()
+}
+
+func TestContainerCallEndsWhenExecutorRefusesOrVanishes(t *testing.T) {
+	for _, tc := range []struct {
+		name, note string
+		refusal    int
+		down       bool
+	}{
+		{name: "executor refuses the call", note: "исполнитель не принял вызов", refusal: http.StatusConflict},
+		{name: "executor never answers", note: "исполнитель не ответил", down: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newContainerFixture(t)
+			f.executor.refusal = tc.refusal
+			if tc.down {
+				f.executor.server.Close()
+				f.calls.pace.ready = 100 * time.Millisecond
+			}
+			call, err := f.calls.Call(context.Background(), f.reserved.Task.ID, f.command)
+			if err != nil || call.State != store.CallStopped || !strings.Contains(call.Err, tc.note) ||
+				!strings.Contains(call.Err, "остановка подтверждена") || call.Session != "" {
+				t.Errorf("Call() = %+v, %v; want остановленный вызов с причиной %q: контейнер остановлен", call, err, tc.note)
+			}
+			f.slotFree()
+			f.ranByNobody()
+		})
+	}
+}
+
+func TestRecheckLeavesActiveCallAloneWhileRoleRuns(t *testing.T) {
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	task := f.reserved.Task.ID
+	// The coordinator was interrupted while the role worked.
+	f.executor.know(1, CallState{}, false)
+	f.containers.set("kilo-man-call-1", true)
+	call, err := f.calls.startCall(ctx, f.reserved.Attempt.ID, RoleDeveloper, "mark-1")
+	if err != nil {
+		t.Fatalf("startCall() error = %v", err)
+	}
+
+	after, err := f.calls.Recheck(ctx, call)
+	if !errors.Is(err, ErrRoleRunning) || after.State != store.CallActive {
+		t.Errorf("Recheck() при работающей роли = %+v, %v; want активный вызов с %v", after, err, ErrRoleRunning)
+	}
+	if got := f.containers.asked(); len(got) != 0 {
+		t.Errorf("контейнер тронут при работающей роли: %q", got)
+	}
+	if stored, err := f.store.Call(ctx, call.ID); err != nil || stored.State != store.CallActive {
+		t.Errorf("Call() = %+v, %v; want активный вызов", stored, err)
+	}
+	f.slotHeld()
+
+	// The role ended: the next recheck stops the container and takes what the executor reported.
+	f.executor.know(1, CallState{ID: 1, State: store.CallStopped, Session: "ses_late",
+		Output: "/var/log/kilo-man/call-1.log"}, true)
+	after, err = f.calls.Recheck(ctx, call)
+	if err != nil || after.State != store.CallStopped || after.Err != "" || after.Session != "ses_late" ||
+		after.Output != "/var/log/kilo-man/call-1.log" {
+		t.Fatalf("Recheck() после конца роли = %+v, %v; want остановленный вызов с отчётом исполнителя", after, err)
+	}
+	if saved, err := f.store.Session(ctx, task, RoleDeveloper); err != nil || saved.ID != "ses_late" {
+		t.Errorf("Session(developer) = %+v, %v; want ses_late", saved, err)
+	}
+	f.slotFree()
+	if got := f.containers.asked(); strings.Join(got, "|") != "kill kilo-man-call-1|inspect kilo-man-call-1|remove kilo-man-call-1" {
+		t.Errorf("обращения к Docker = %q; want контейнер остановлен и убран", got)
+	}
+	f.ranByNobody()
+}
+
+func TestRecheckStopsContainerOfInterruptedCallWhenExecutorIsGone(t *testing.T) {
+	for _, tc := range []struct {
+		name, note string
+		prepare    func(f *containerFixture)
+	}{
+		{name: "executor does not know the call", note: "исполнитель не знает вызова",
+			prepare: func(f *containerFixture) {}},
+		{name: "executor is unreachable and container exited", note: "исполнитель недоступен",
+			prepare: func(f *containerFixture) { f.executor.server.Close(); f.containers.set("kilo-man-call-1", false) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newContainerFixture(t)
+			ctx := context.Background()
+			f.containers.set("kilo-man-call-1", true)
+			call, err := f.calls.startCall(ctx, f.reserved.Attempt.ID, RoleDeveloper, "mark-1")
+			if err != nil {
+				t.Fatalf("startCall() error = %v", err)
+			}
+			tc.prepare(f)
+
+			after, err := f.calls.Recheck(ctx, call)
+			if err != nil || after.State != store.CallStopped || !strings.Contains(after.Err, tc.note) ||
+				!strings.Contains(after.Err, "остановка подтверждена") {
+				t.Errorf("Recheck() = %+v, %v; want остановленный вызов с причиной %q", after, err, tc.note)
+			}
+			f.slotFree()
+			if f.containers.running("kilo-man-call-1") {
+				t.Errorf("контейнер прерванного вызова работает после сверки")
+			}
+			f.ranByNobody()
+		})
+	}
+}
+
+func TestRecheckKeepsUnknownWhenInspectionCannotBeMade(t *testing.T) {
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	f.containers.blind = true // Docker answers an inspection with a failure
+
+	call, err := f.calls.Call(ctx, f.reserved.Task.ID, f.command)
+	if err != nil || call.State != store.CallUnknown || !strings.Contains(call.Err, "осмотр контейнера вызова не удался") {
+		t.Fatalf("Call() = %+v, %v; want неизвестное состояние с причиной осмотра", call, err)
+	}
+	f.slotHeld()
+	if after, err := f.calls.Recheck(ctx, call); !errors.Is(err, store.ErrCallActive) || after.State != store.CallUnknown ||
+		!strings.Contains(after.Err, "осмотр контейнера вызова не удался") {
+		t.Errorf("Recheck() = %+v, %v; want неизвестное состояние: осмотр не удался", after, err)
+	}
+	f.slotHeld()
+	f.containers.blind = false
+	if after, err := f.calls.Recheck(ctx, call); err != nil || after.State != store.CallStopped {
+		t.Errorf("Recheck() после восстановления Docker = %+v, %v; want остановленный вызов", after, err)
+	}
+	f.slotFree()
+}
+
+func TestRecheckConfirmsNothingWithoutContainer(t *testing.T) {
+	f := newFixture(t, 1)
+	ctx := context.Background()
+	timed, pid := f.vanished(t, "vanish")
+
+	// Local mode: neither the search nor a reopened database confirms the stop, even after the
+	// human stopped the descendant.
+	for _, calls := range []*Calls{f.calls, f.reopen()} {
+		after, err := calls.Recheck(ctx, timed)
+		if !errors.Is(err, ErrNoContainer) || after.State != store.CallUnknown {
+			t.Errorf("Recheck() в локальном режиме = %+v, %v; want неизвестное состояние с %v", after, err, ErrNoContainer)
+		}
+	}
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	gone(t, pid)
+	for _, calls := range []*Calls{f.calls, f.reopen()} {
+		after, err := calls.Recheck(ctx, timed)
+		if !errors.Is(err, ErrNoContainer) || after.State != store.CallUnknown {
+			t.Errorf("Recheck() после остановки потомка = %+v, %v; want неизвестное состояние с %v", after, err, ErrNoContainer)
+		}
+		if stored, err := f.store.Call(ctx, timed.ID); err != nil || stored.State != store.CallUnknown || stored.Err != timed.Err {
+			t.Errorf("Call() = %+v, %v; want неизвестный вызов с прежней причиной", stored, err)
+		}
+	}
+	if slot, err := f.store.Slot(ctx, f.reserved.Attempt.ID); err != nil || slot.Number != f.reserved.Slot.Number {
+		t.Errorf("слот = %+v, %v; want удержанный %d", slot, err, f.reserved.Slot.Number)
+	}
+}
