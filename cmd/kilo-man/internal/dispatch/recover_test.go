@@ -359,6 +359,64 @@ func TestRecoverContinuesTheReworkWhenTheHeadDidNotMove(t *testing.T) {
 	}
 }
 
+func TestPassedChecksWaitForAFreeSlotBeforeTheReviewer(t *testing.T) {
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	f.openPull(headA)
+	f.step()
+	f.failOn(headA, commentA)
+	f.interrupt(runner.RoleDeveloper)
+	f.openPull(headB)
+	// Другая задача того же предела слотов держит единственный слот своей резервацией.
+	other, err := f.st.Reserve(ctx, github.Issue{RepoID: "R_kgDOB", IssueID: "I_kwDOther", Number: 12,
+		Title: "Другая задача", Body: issueBody, URL: "https://github.com/example/tp/issues/12"}, 1)
+	if err != nil {
+		t.Fatalf("Reserve() другой задачи error = %v", err)
+	}
+	f.setCI(headB, github.Check{Name: "check", State: github.CIPending, Status: "in_progress"})
+
+	if result, err := f.d.Recover(ctx, f.task.ID); err != nil || result.Stage != store.StageWaitingPRCI ||
+		result.SHA != headB {
+		t.Fatalf("Recover() = %+v, %v; want %s на %s", result, err, store.StageWaitingPRCI, headB)
+	}
+	if got := f.step(); got.Stage != store.StageWaitingPRCI || len(f.roles.commands) != 2 {
+		t.Fatalf("Step() при идущем CI на B = %+v, команд %d; want ожидание без выдачи", got, len(f.roles.commands))
+	}
+
+	// Обязательный CI на B прошёл, слот занят: ожидание ревью, доработка повторно не выдаётся.
+	delete(f.gh.ci, headB)
+	result := f.step()
+	if result.Stage != store.StageWaitingReview || result.SHA != headB || result.Reason != NoSlot {
+		t.Errorf("Step() = %+v; want %s на %s с причиной %q", result, store.StageWaitingReview, headB, NoSlot)
+	}
+	f.expectStage(store.StageWaitingReview, headB, NoSlot)
+	if again := f.step(); again != result || len(f.roles.commands) != 2 || len(f.gh.labeled) != 0 {
+		t.Errorf("повторный Step() = %+v, команд %d, меток %d; want то же ожидание без выдачи",
+			again, len(f.roles.commands), len(f.gh.labeled))
+	}
+	if issued, err := f.st.IssuedCalls(ctx, f.attempt.ID, store.StageRework, runner.RoleDeveloper); err != nil || issued != 1 {
+		t.Errorf("IssuedCalls(rework, developer) = %d, %v; want 1: доработка не выдаётся повторно", issued, err)
+	}
+
+	// Чужая резервация снята: следующий шаг запускает reviewer на B, и стадия становится reviewing.
+	if err := f.st.ReleaseSlot(ctx, other.Attempt.ID); err != nil {
+		t.Fatalf("ReleaseSlot() другой попытки error = %v", err)
+	}
+	started := f.step()
+	if started.Stage != store.StageReviewing || started.SHA != headB || len(f.roles.commands) != 3 ||
+		f.roles.commands[2].Role != runner.RoleReviewer || !strings.Contains(f.roles.commands[2].Message, "HEAD: "+headB) {
+		t.Errorf("Step() после освобождения слота = %+v, команды %q; want запуск reviewer на %s",
+			started, f.rolesOfCommands(), headB)
+	}
+	f.expectStage(store.StageReviewing, headB, "не подтверждён")
+	last := journal(t, f)
+	if len(last) < 2 || last[len(last)-2].Stage != store.StageReviewing ||
+		last[len(last)-2].Reason != "обязательный CI успешен" || last[len(last)-2].CallID != 0 ||
+		last[len(last)-1].CallID != f.roles.calls[2].ID || last[len(last)-1].Role != runner.RoleReviewer {
+		t.Errorf("журнал в конце = %+v; want переход в reviewing без вызова перед записью вызова reviewer", last)
+	}
+}
+
 func TestRecoverKeepsTheStateWhileTheExecutorOrGitHubFails(t *testing.T) {
 	t.Run("github unavailable", func(t *testing.T) {
 		f := newFixture(t, 0)
