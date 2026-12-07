@@ -293,3 +293,336 @@ func TestOpenRejectsEmptyPath(t *testing.T) {
 		t.Errorf("Open(\"\") error = %v; want %v", err, ErrInvalid)
 	}
 }
+
+func TestWorkspaceAssignedOnce(t *testing.T) {
+	store, _ := open(t)
+	ctx := context.Background()
+	reserved, err := store.Reserve(ctx, issue("R", "I_1", 1, "Первая"), 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	worktree := filepath.Join(t.TempDir(), "issue-1")
+
+	if _, err := store.Workspace(ctx, reserved.Task.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Workspace() до назначения error = %v; want %v", err, ErrNotFound)
+	}
+	for _, tc := range []struct{ name, path, branch string }{
+		{"relative path", "worktrees/issue-1", "feature/1-slug"},
+		{"empty branch", worktree, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := store.SetWorkspace(ctx, reserved.Task.ID, tc.path, tc.branch); !errors.Is(err, ErrInvalid) {
+				t.Errorf("SetWorkspace(%q, %q) error = %v; want %v", tc.path, tc.branch, err, ErrInvalid)
+			}
+		})
+	}
+	if _, err := store.SetWorkspace(ctx, reserved.Task.ID+1, worktree, "feature/1-slug"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("SetWorkspace() неизвестной задачи error = %v; want %v", err, ErrNotFound)
+	}
+
+	assigned, err := store.SetWorkspace(ctx, reserved.Task.ID, worktree+string(filepath.Separator)+".", "feature/1-slug")
+	if err != nil {
+		t.Fatalf("SetWorkspace() error = %v", err)
+	}
+	if want := (Workspace{TaskID: reserved.Task.ID, Path: worktree, Branch: "feature/1-slug"}); assigned != want {
+		t.Errorf("SetWorkspace() = %+v; want %+v", assigned, want)
+	}
+	if _, err := store.SetWorkspace(ctx, reserved.Task.ID, filepath.Join(t.TempDir(), "other"), "feature/1-other"); !errors.Is(err, ErrWorkspaceAssigned) {
+		t.Errorf("повторное SetWorkspace() error = %v; want %v", err, ErrWorkspaceAssigned)
+	}
+	if got, err := store.Workspace(ctx, reserved.Task.ID); err != nil || got != assigned {
+		t.Errorf("Workspace() после повторного назначения = %+v, %v; want %+v", got, err, assigned)
+	}
+}
+
+func TestSessionSavedPerTaskAndRole(t *testing.T) {
+	store, _ := open(t)
+	ctx := context.Background()
+	reserved, err := store.Reserve(ctx, issue("R", "I_1", 1, "Первая"), 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	task := reserved.Task.ID
+
+	if _, err := store.Session(ctx, task, "developer"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Session() до вызова error = %v; want %v", err, ErrNotFound)
+	}
+	if err := store.SaveSession(ctx, task, "", "ses_1"); !errors.Is(err, ErrInvalid) {
+		t.Errorf("SaveSession() с пустой ролью error = %v; want %v", err, ErrInvalid)
+	}
+	if err := store.SaveSession(ctx, task, "developer", ""); !errors.Is(err, ErrInvalid) {
+		t.Errorf("SaveSession() с пустой сессией error = %v; want %v", err, ErrInvalid)
+	}
+	for _, saved := range []Session{
+		{TaskID: task, Role: "developer", ID: "ses_1"},
+		{TaskID: task, Role: "reviewer", ID: "ses_2"},
+		{TaskID: task, Role: "developer", ID: "ses_3"},
+	} {
+		if err := store.SaveSession(ctx, saved.TaskID, saved.Role, saved.ID); err != nil {
+			t.Fatalf("SaveSession(%+v) error = %v", saved, err)
+		}
+		want := Session{TaskID: task, Role: saved.Role, ID: saved.ID}
+		if saved.Role == "reviewer" {
+			want.ID = "ses_2"
+		}
+		got, err := store.Session(ctx, task, saved.Role)
+		if err != nil || got.ID != want.ID || got.TaskID != task || got.Role != saved.Role || got.UpdatedAt.IsZero() {
+			t.Errorf("Session(%s) после сохранения %+v = %+v, %v; want сессия %s", saved.Role, saved, got, err, want.ID)
+		}
+	}
+}
+
+func TestTakeSlotKeepsAndReusesTheSlot(t *testing.T) {
+	store, _ := open(t)
+	ctx := context.Background()
+	first, err := store.Reserve(ctx, issue("R", "I_1", 1, "Первая"), 2)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	kept, err := store.TakeSlot(ctx, first.Attempt.ID, 2)
+	if err != nil {
+		t.Fatalf("TakeSlot() для попытки со слотом error = %v", err)
+	}
+	if kept != first.Slot {
+		t.Errorf("TakeSlot() = %+v; want прежний слот %+v", kept, first.Slot)
+	}
+
+	if err := store.ReleaseSlot(ctx, first.Attempt.ID); err != nil {
+		t.Fatalf("ReleaseSlot() error = %v", err)
+	}
+	if _, err := store.Slot(ctx, first.Attempt.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Slot() после освобождения error = %v; want %v", err, ErrNotFound)
+	}
+	if err := store.ReleaseSlot(ctx, first.Attempt.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("повторное ReleaseSlot() error = %v; want %v", err, ErrNotFound)
+	}
+	again, err := store.TakeSlot(ctx, first.Attempt.ID, 2)
+	if err != nil {
+		t.Fatalf("TakeSlot() после освобождения error = %v", err)
+	}
+	if again.Number != 1 || again.AttemptID != first.Attempt.ID || again.ReservedAt.IsZero() {
+		t.Errorf("TakeSlot() = %+v; want слот 1 для попытки %d", again, first.Attempt.ID)
+	}
+	if _, err := store.TakeSlot(ctx, first.Attempt.ID+99, 2); !errors.Is(err, ErrNotFound) {
+		t.Errorf("TakeSlot() неизвестной попытки error = %v; want %v", err, ErrNotFound)
+	}
+	for _, tc := range []struct {
+		name    string
+		attempt int64
+		limit   int
+	}{{"zero attempt", 0, 2}, {"zero limit", first.Attempt.ID, 0}} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := store.TakeSlot(ctx, tc.attempt, tc.limit); !errors.Is(err, ErrInvalid) {
+				t.Errorf("TakeSlot(%d, %d) error = %v; want %v", tc.attempt, tc.limit, err, ErrInvalid)
+			}
+		})
+	}
+
+	second, err := store.Reserve(ctx, issue("R", "I_2", 2, "Вторая"), 3)
+	if err != nil {
+		t.Fatalf("Reserve() второй задачи error = %v", err)
+	}
+	if err := store.ReleaseSlot(ctx, second.Attempt.ID); err != nil {
+		t.Fatalf("ReleaseSlot() второй попытки error = %v", err)
+	}
+	if _, err := store.TakeSlot(ctx, second.Attempt.ID, 1); !errors.Is(err, ErrSlotBusy) {
+		t.Errorf("TakeSlot() при занятом слоте error = %v; want %v", err, ErrSlotBusy)
+	}
+	if _, err := store.Slot(ctx, second.Attempt.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("после отказа у второй попытки остался слот: %v; want %v", err, ErrNotFound)
+	}
+	if _, _, _, slots := counts(t, store); slots != 1 {
+		t.Errorf("после отказа в базе %d слотов; want 1", slots)
+	}
+	if taken, err := store.TakeSlot(ctx, second.Attempt.ID, 2); err != nil || taken.Number != 2 {
+		t.Errorf("TakeSlot() со свободным слотом 2 = %+v, %v; want слот 2", taken, err)
+	}
+}
+
+func callCount(t *testing.T, store *Store) int {
+	t.Helper()
+	var calls int
+	if err := store.db.QueryRow(`SELECT count(*) FROM calls`).Scan(&calls); err != nil {
+		t.Fatalf("callCount: %v", err)
+	}
+	return calls
+}
+
+func TestSlotIsReleasedOnlyAfterConfirmedStop(t *testing.T) {
+	store, _ := open(t)
+	ctx := context.Background()
+	reserved, err := store.Reserve(ctx, issue("R", "I_1", 1, "Первая"), 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	attempt := reserved.Attempt.ID
+
+	call, err := store.StartCall(ctx, attempt, "developer", "mark-1")
+	if err != nil {
+		t.Fatalf("StartCall() error = %v", err)
+	}
+	if call.ID == 0 || call.AttemptID != attempt || call.Role != "developer" || call.Mark != "mark-1" ||
+		call.State != CallActive || call.StartedAt.IsZero() || !call.FinishedAt.IsZero() {
+		t.Errorf("StartCall() = %+v; want активный вызов developer с меткой для попытки %d", call, attempt)
+	}
+	if err := store.ReleaseSlot(ctx, attempt); !errors.Is(err, ErrCallActive) {
+		t.Errorf("ReleaseSlot() при активном вызове error = %v; want %v", err, ErrCallActive)
+	}
+	if _, err := store.Slot(ctx, attempt); err != nil {
+		t.Errorf("слот не удержан при активном вызове: %v", err)
+	}
+
+	call.State, call.Session, call.Output, call.Err = CallUnknown, "ses_1", "/logs/1.log", "не удалось подтвердить остановку"
+	if err := store.FinishCall(ctx, call); err != nil {
+		t.Fatalf("FinishCall(%s) error = %v", CallUnknown, err)
+	}
+	if err := store.ReleaseSlot(ctx, attempt); !errors.Is(err, ErrCallActive) {
+		t.Errorf("ReleaseSlot() при неизвестном состоянии error = %v; want %v", err, ErrCallActive)
+	}
+	if pending, err := store.UnconfirmedCall(ctx, attempt); err != nil || pending.ID != call.ID {
+		t.Errorf("UnconfirmedCall() = %+v, %v; want вызов %d", pending, err, call.ID)
+	}
+
+	call.State, call.Err = CallStopped, ""
+	if err := store.FinishCall(ctx, call); err != nil {
+		t.Fatalf("FinishCall(%s) error = %v", CallStopped, err)
+	}
+	if _, err := store.UnconfirmedCall(ctx, attempt); !errors.Is(err, ErrNotFound) {
+		t.Errorf("UnconfirmedCall() после подтверждения error = %v; want %v", err, ErrNotFound)
+	}
+	if err := store.ReleaseSlot(ctx, attempt); err != nil {
+		t.Fatalf("ReleaseSlot() после подтверждения error = %v", err)
+	}
+	if _, err := store.Slot(ctx, attempt); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Slot() после освобождения error = %v; want %v", err, ErrNotFound)
+	}
+
+	got, err := store.Call(ctx, call.ID)
+	if err != nil || got.State != CallStopped || got.Session != "ses_1" || got.Output != "/logs/1.log" || got.Err != "" ||
+		got.FinishedAt.IsZero() || !got.StartedAt.Equal(call.StartedAt) || !got.FinishedAt.After(got.StartedAt) {
+		t.Errorf("Call() = %+v, %v; want остановленный вызов с сессией и выводом", got, err)
+	}
+	if _, err := store.Call(ctx, call.ID+1); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Call() неизвестного вызова error = %v; want %v", err, ErrNotFound)
+	}
+}
+
+func TestOneUnconfirmedCallPerAttemptAcrossReopen(t *testing.T) {
+	store, path := open(t)
+	ctx := context.Background()
+	reserved, err := store.Reserve(ctx, issue("R", "I_1", 1, "Первая"), 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	attempt, task := reserved.Attempt.ID, reserved.Task.ID
+
+	if _, err := store.StartCall(ctx, attempt, "", "mark-1"); !errors.Is(err, ErrInvalid) {
+		t.Errorf("StartCall() с пустой ролью error = %v; want %v", err, ErrInvalid)
+	}
+	if _, err := store.StartCall(ctx, attempt, "developer", ""); !errors.Is(err, ErrInvalid) {
+		t.Errorf("StartCall() с пустой меткой error = %v; want %v", err, ErrInvalid)
+	}
+	if _, err := store.StartCall(ctx, attempt+1, "developer", "mark-1"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("StartCall() неизвестной попытки error = %v; want %v", err, ErrNotFound)
+	}
+	developer, err := store.StartCall(ctx, attempt, "developer", "mark-1")
+	if err != nil {
+		t.Fatalf("StartCall() error = %v", err)
+	}
+	if _, err := store.StartCall(ctx, attempt, "reviewer", "mark-2"); !errors.Is(err, ErrCallActive) {
+		t.Errorf("StartCall() при активном вызове error = %v; want %v", err, ErrCallActive)
+	}
+	if calls := callCount(t, store); calls != 1 {
+		t.Errorf("после отказа в базе %d вызовов; want 1", calls)
+	}
+
+	developer.State = CallActive
+	if err := store.FinishCall(ctx, developer); !errors.Is(err, ErrInvalid) {
+		t.Errorf("FinishCall(%s) error = %v; want %v", CallActive, err, ErrInvalid)
+	}
+	if calls := callCount(t, store); calls != 1 {
+		t.Errorf("после отказа в базе %d вызовов; want 1", calls)
+	}
+	developer.State, developer.Session, developer.Err = CallUnknown, "", "процесс остаётся неизвестным"
+	if err := store.FinishCall(ctx, developer); err != nil {
+		t.Fatalf("FinishCall() error = %v", err)
+	}
+	if err := store.FinishCall(ctx, Call{ID: developer.ID + 1, State: CallStopped}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("FinishCall() неизвестного вызова error = %v; want %v", err, ErrNotFound)
+	}
+	worktree := filepath.Join(t.TempDir(), "issue-1")
+	if _, err := store.SetWorkspace(ctx, task, worktree, "feature/1-slug"); err != nil {
+		t.Fatalf("SetWorkspace() error = %v", err)
+	}
+
+	// После рестарта КМ прежний вызов остаётся неизвестным: слот удержан, новый вызов не начинается.
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	store, err = Open(path)
+	if err != nil {
+		t.Fatalf("повторный Open() error = %v", err)
+	}
+	defer store.Close()
+	if _, err := store.StartCall(ctx, attempt, "developer", "mark-2"); !errors.Is(err, ErrCallActive) {
+		t.Errorf("StartCall() после открытия error = %v; want %v", err, ErrCallActive)
+	}
+	if err := store.ReleaseSlot(ctx, attempt); !errors.Is(err, ErrCallActive) {
+		t.Errorf("ReleaseSlot() после открытия error = %v; want %v", err, ErrCallActive)
+	}
+	if _, err := store.Slot(ctx, attempt); err != nil {
+		t.Errorf("слот не удержан после открытия: %v", err)
+	}
+
+	// Хранилище не подтверждает остановку само: вызов остаётся неизвестным, пока в него не
+	// запишут решение человека. Тот же вызов обновляется, слот освобождается.
+	confirmed, err := store.UnconfirmedCall(ctx, attempt)
+	if err != nil || confirmed.ID != developer.ID || confirmed.Mark != "mark-1" {
+		t.Fatalf("UnconfirmedCall() после открытия = %+v, %v; want вызов %d с меткой mark-1", confirmed, err, developer.ID)
+	}
+	confirmed.State = CallStopped
+	if err := store.FinishCall(ctx, confirmed); err != nil {
+		t.Fatalf("FinishCall() после решения error = %v", err)
+	}
+	if err := store.ReleaseSlot(ctx, attempt); err != nil {
+		t.Fatalf("ReleaseSlot() после решения error = %v", err)
+	}
+	if calls := callCount(t, store); calls != 1 {
+		t.Errorf("после решения в базе %d вызовов; want 1", calls)
+	}
+
+	// Reviewer идёт через тот же слот той же попытки после developer.
+	reviewer, err := store.StartCall(ctx, attempt, "reviewer", "mark-2")
+	if err != nil {
+		t.Fatalf("StartCall(reviewer) error = %v", err)
+	}
+	reviewer.State, reviewer.Session = CallStopped, "ses_2"
+	if err := store.FinishCall(ctx, reviewer); err != nil {
+		t.Fatalf("FinishCall(reviewer) error = %v", err)
+	}
+	if err := store.SaveSession(ctx, task, "developer", "ses_1"); err != nil {
+		t.Fatalf("SaveSession() error = %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close() перед повторным открытием error = %v", err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatalf("повторный Open() error = %v", err)
+	}
+	defer reopened.Close()
+	for _, id := range []int64{developer.ID, reviewer.ID} {
+		if got, err := reopened.Call(ctx, id); err != nil || got.State != CallStopped {
+			t.Errorf("Call(%d) после открытия = %+v, %v; want остановленный вызов", id, got, err)
+		}
+	}
+	if session, err := reopened.Session(ctx, task, "developer"); err != nil || session.ID != "ses_1" {
+		t.Errorf("Session(developer) после открытия = %+v, %v; want ses_1", session, err)
+	}
+	if workspace, err := reopened.Workspace(ctx, task); err != nil || workspace.Path != worktree || workspace.Branch != "feature/1-slug" {
+		t.Errorf("Workspace() после открытия = %+v, %v; want %s на feature/1-slug", workspace, err, worktree)
+	}
+	if slot, err := reopened.TakeSlot(ctx, attempt, 1); err != nil || slot.Number != reserved.Slot.Number {
+		t.Errorf("TakeSlot() после открытия = %+v, %v; want прежний слот %d", slot, err, reserved.Slot.Number)
+	}
+}

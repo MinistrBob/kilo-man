@@ -48,11 +48,10 @@ func (c *Client) Issue(ctx context.Context, repo string, number int) (Issue, err
 	if number <= 0 {
 		return Issue{}, fmt.Errorf("%w: номер issue должен быть положительным, получен %d", ErrNotFound, number)
 	}
-	owner, name, ok := strings.Cut(repo, "/")
-	if !ok || owner == "" || name == "" {
-		return Issue{}, fmt.Errorf("%w: ожидался репозиторий в виде owner/name, получен %q", ErrNotFound, repo)
+	prefix, err := repoPath(repo)
+	if err != nil {
+		return Issue{}, err
 	}
-	prefix := "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(name)
 
 	var repository struct {
 		ID string `json:"node_id"`
@@ -116,6 +115,64 @@ func (c *Client) get(ctx context.Context, path string, target any) error {
 		return fmt.Errorf("%w: не удалось разобрать ответ: %v", ErrUnavailable, err)
 	}
 	return nil
+}
+
+// repoPath returns the escaped API path of the repository owner/name.
+func repoPath(repo string) (string, error) {
+	owner, name, ok := strings.Cut(repo, "/")
+	if !ok || owner == "" || name == "" {
+		return "", fmt.Errorf("%w: ожидался репозиторий в виде owner/name, получен %q", ErrNotFound, repo)
+	}
+	return "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(name), nil
+}
+
+// forEachPage reads the list at path, query being its fixed parameters, page by page
+// of pageSize items and hands every item to fn in order. wrapper names the field that keeps
+// the list in the answer, or is empty when the answer is the list itself. It stops at the
+// first short page.
+func (c *Client) forEachPage(ctx context.Context, path string, query url.Values, wrapper string, fn func(json.RawMessage) error) error {
+	const pageSize = 100
+	parameters := url.Values{}
+	for name, values := range query {
+		parameters[name] = values
+	}
+	parameters.Set("per_page", strconv.Itoa(pageSize))
+	for page := 1; ; page++ {
+		parameters.Set("page", strconv.Itoa(page))
+		var answer json.RawMessage
+		if err := c.get(ctx, path+"?"+parameters.Encode(), &answer); err != nil {
+			return err
+		}
+		items, err := listItems(answer, wrapper)
+		if err != nil {
+			return fmt.Errorf("%w: не удалось разобрать ответ: %v", ErrUnavailable, err)
+		}
+		for _, item := range items {
+			if err := fn(item); err != nil {
+				return err
+			}
+		}
+		if len(items) < pageSize {
+			return nil
+		}
+	}
+}
+
+// listItems returns the list of one page of a list answer. The comments and reviews of a
+// pull request are answered by the array itself. The Actions lists wrap the array into an
+// object with its count, where the array sits under wrapper, workflow_runs or jobs.
+func listItems(answer json.RawMessage, wrapper string) ([]json.RawMessage, error) {
+	if wrapper != "" {
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal(answer, &object); err != nil {
+			return nil, err
+		}
+		if answer = object[wrapper]; answer == nil {
+			return nil, fmt.Errorf("в ответе нет поля %q", wrapper)
+		}
+	}
+	var items []json.RawMessage
+	return items, json.Unmarshal(answer, &items)
 }
 
 // rateLimited reports an exhausted GitHub limit, which GitHub signals with 403.

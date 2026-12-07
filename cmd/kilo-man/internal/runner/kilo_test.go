@@ -1,0 +1,746 @@
+package runner
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// testMark names the call of every stand-in run of the package: no other process carries it.
+const testMark = "runner-test-call"
+
+// TestKiloCLI is the Kilo CLI stand-in: fakeKilo runs this test binary through a wrapper script,
+// the scenario is set by files in KILO_TEST_CLI.
+func TestKiloCLI(t *testing.T) {
+	if dir := os.Getenv("KILO_TEST_CLI"); dir != "" {
+		os.Exit(fakeKiloMain(dir))
+	}
+}
+
+// fakeKilo writes the wrapper script named kilo into a new directory and returns the directory.
+func fakeKilo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	script := "#!/bin/sh\nexec \"" + os.Args[0] + "\" -test.run=^TestKiloCLI$ -- \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "kilo"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KILO_TEST_CLI", dir)
+	return dir
+}
+
+// scenario stores a stand-in setting.
+func scenario(t *testing.T, dir, name, value string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// invocations returns every CLI call of the scenario directory as one line of arguments.
+func invocations(t *testing.T, dir string) []string {
+	t.Helper()
+	content, err := os.ReadFile(filepath.Join(dir, "args"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls []string
+	for _, line := range strings.Split(strings.TrimSpace(string(content)), "\n") {
+		calls = append(calls, strings.ReplaceAll(line, "\x1f", " "))
+	}
+	return calls
+}
+
+func fakeKiloMain(dir string) int {
+	args := fakeArgs()
+	if args[0] == "heartbeat" || args[0] == "escape" {
+		if args[0] == "escape" {
+			// Leave the process group and the worktree: the mark of the call stays in the environment.
+			if _, err := syscall.Setsid(); err != nil {
+				return 96
+			}
+			if err := os.Chdir("/"); err != nil {
+				return 96
+			}
+		}
+		for start := time.Now(); time.Since(start) < 2*time.Minute; {
+			os.WriteFile(filepath.Join(dir, "heartbeat"), []byte(strconv.FormatInt(time.Now().UnixNano(), 10)), 0644)
+			time.Sleep(20 * time.Millisecond)
+		}
+		return 0
+	}
+	if args[0] == "middle" {
+		// A member of the group of the role that leads to a descendant outside the group and
+		// lives on until the group is killed.
+		child := exec.Command(os.Args[0], "-test.run=^TestKiloCLI$", "--", "escape")
+		child.Env = []string{"KILO_TEST_CLI=" + dir}
+		if err := child.Start(); err != nil {
+			return 98
+		}
+		os.WriteFile(filepath.Join(dir, "pids"), []byte(strconv.Itoa(child.Process.Pid)), 0644)
+		for start := time.Now(); time.Since(start) < 2*time.Minute; {
+			time.Sleep(time.Minute)
+		}
+		return 0
+	}
+	log, err := os.OpenFile(filepath.Join(dir, "args"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return 97
+	}
+	fmt.Fprintln(log, strings.Join(args, "\x1f"))
+	log.Close()
+	if cwd, err := os.Getwd(); err == nil {
+		os.WriteFile(filepath.Join(dir, "cwd"), []byte(cwd), 0644)
+	}
+	if setting(dir, "broken") != "" {
+		fmt.Fprintln(os.Stderr, "kilo: node: not found")
+		return 127
+	}
+	switch args[0] {
+	case "--version":
+		if setting(dir, "version") != "" {
+			fmt.Println(setting(dir, "version"))
+		} else {
+			fmt.Println("7.8.32-test")
+		}
+		return 0
+	case "agent":
+		// A project profile is found from the working directory: agents-dir names the one with roles.
+		if profile := setting(dir, "agents-dir"); profile != "" {
+			cwd, _ := os.Getwd()
+			if real, err := filepath.EvalSymlinks(cwd); err != nil || real != profile {
+				fmt.Println("code (primary)\n  {}")
+				return 0
+			}
+		}
+		if agents := setting(dir, "agents"); agents != "" {
+			fmt.Println(agents)
+		} else {
+			fmt.Println("code (primary)\n  {}\ndeveloper (primary)\n  {}\nreviewer (all)\n  {}")
+		}
+		return 0
+	case "run":
+		return fakeRun(dir, args)
+	}
+	return 64
+}
+
+// fakeArgs returns the arguments of the stand-in: the ones after --.
+func fakeArgs() []string {
+	for i, arg := range os.Args {
+		if arg == "--" {
+			return os.Args[i+1:]
+		}
+	}
+	return nil
+}
+
+func setting(dir, name string) string {
+	content, _ := os.ReadFile(filepath.Join(dir, name))
+	return strings.TrimSpace(string(content))
+}
+
+func fakeRun(dir string, args []string) int {
+	session := fmt.Sprintf("ses_%d", os.Getpid())
+	for i, arg := range args {
+		if arg == "--session" {
+			session = args[i+1]
+			if setting(dir, "lost") != "" {
+				fmt.Fprintln(os.Stderr, "Session not found")
+				return 1
+			}
+		}
+	}
+	event := func(kind, extra string) {
+		fmt.Printf(`{"type":%q,"timestamp":1,"sessionID":%q%s}`+"\n", kind, session, extra)
+	}
+	fmt.Println(`! agent "nobody" not found. Falling back to default agent`)
+	event("text", `,"part":{"type":"text","text":"готово"}`)
+	if mode := setting(dir, "mode"); mode != "" {
+		name := "heartbeat"
+		var env []string
+		var stdio bool
+		switch mode {
+		case "setsid":
+			name = "escape"
+		case "hold":
+			// Escape and keep the output of the stand-in: the pipe stays open.
+			name, stdio = "escape", true
+		case "vanish":
+			// Escape and drop the environment: no mark of the call remains.
+			name, env = "escape", []string{"KILO_TEST_CLI=" + dir}
+		case "vanish-hold":
+			name, env, stdio = "escape", []string{"KILO_TEST_CLI=" + dir}, true
+		case "vanish-leave":
+			// As vanish, and the role ends by itself: the descendant is orphaned before the look.
+			name, env = "escape", []string{"KILO_TEST_CLI=" + dir}
+		case "vanish-through":
+			// A member of the group leads to the vanished descendant; the role ends by itself.
+			name = "middle"
+		}
+		child := exec.Command(os.Args[0], "-test.run=^TestKiloCLI$", "--", name)
+		child.Env = env
+		if stdio {
+			child.Stdout, child.Stderr = os.Stdout, os.Stderr
+		}
+		if err := child.Start(); err != nil {
+			return 98
+		}
+		os.WriteFile(filepath.Join(dir, "pids"), []byte(strconv.Itoa(child.Process.Pid)), 0644)
+		// The descendant must be running before the process ends or the timeout starts to count.
+		for start := time.Now(); ; time.Sleep(5 * time.Millisecond) {
+			if _, err := os.Stat(filepath.Join(dir, "heartbeat")); err == nil || time.Since(start) > 5*time.Second {
+				break
+			}
+		}
+		// The role ends by itself in the modes that leave the descendant behind; in the others it
+		// waits for the timeout.
+		if mode != "leave" && mode != "vanish-leave" && mode != "vanish-through" {
+			time.Sleep(time.Minute)
+		}
+	}
+	if failure := setting(dir, "error"); failure != "" {
+		event("error", `,"error":`+failure)
+	}
+	// The last event has no newline, as it may happen at the end of a stream.
+	fmt.Print(`{"type":"step_finish","timestamp":2,"sessionID":"` + session + `"}`)
+	if setting(dir, "error") != "" {
+		return 1
+	}
+	if code, err := strconv.Atoi(setting(dir, "exit")); err == nil {
+		return code
+	}
+	return 0
+}
+
+func TestRunArgsPassEveryValueSeparately(t *testing.T) {
+	const message = "Выполни issue #9: роль, модель и каталог передаются отдельно"
+	dir := t.TempDir()
+	cmd := Command{Role: RoleDeveloper, Model: "provider/model", Reasoning: "high", Timeout: time.Minute,
+		Worktree: dir, Branch: "feature/9-single-slot", Message: message}
+	want := []string{"run", "--format", "json", "--agent", "developer", "--model", "provider/model",
+		"--variant", "high", "--session", "ses_1", "--dir", dir, message}
+	if got := runArgs(cmd, "ses_1"); strings.Join(got, "\x1f") != strings.Join(want, "\x1f") {
+		t.Errorf("runArgs() = %q; want %q", got, want)
+	}
+
+	reviewer := Command{Role: RoleReviewer, Model: "provider/model", Worktree: dir, Message: message}
+	want = []string{"run", "--format", "json", "--agent", "reviewer", "--model", "provider/model", "--dir", dir, message}
+	if got := runArgs(reviewer, ""); strings.Join(got, "\x1f") != strings.Join(want, "\x1f") {
+		t.Errorf("runArgs() без уровня рассуждения и сессии = %q; want %q", got, want)
+	}
+}
+
+func TestRunReadsSessionAndFailureFromEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name, session, failure, exit, wantSession, wantErr string
+		newSession                                         bool
+	}{
+		{name: "role finished", session: "ses_1", wantSession: "ses_1"},
+		{name: "fresh session", newSession: true},
+		{name: "error text", failure: `"сбой модели"`, newSession: true, wantErr: "сбой модели"},
+		{name: "error object", failure: `{"name":"ProviderError","data":{"message":"квота исчерпана"}}`,
+			newSession: true, wantErr: "квота исчерпана"},
+		{name: "exit code only", exit: "3", newSession: true, wantErr: "kilo run завершился с кодом возврата 3 без подробностей"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := fakeKilo(t)
+			for name, value := range map[string]string{"error": tc.failure, "exit": tc.exit} {
+				if value != "" {
+					scenario(t, dir, name, value)
+				}
+			}
+			args := []string{"run", "--format", "json"}
+			if tc.session != "" {
+				args = append(args, "--session", tc.session)
+			}
+			var output bytes.Buffer
+			outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(context.Background(), testMark, dir, args, &output)
+			if err != nil {
+				t.Fatalf("Run() error = %v", err)
+			}
+			if tc.newSession && !strings.HasPrefix(outcome.Session, "ses_") {
+				t.Errorf("Session = %q; want новый идентификатор ses_…", outcome.Session)
+			}
+			if !tc.newSession && outcome.Session != tc.wantSession {
+				t.Errorf("Session = %q; want %q", outcome.Session, tc.wantSession)
+			}
+			if outcome.Err != tc.wantErr || !outcome.Stopped || outcome.TimedOut {
+				t.Errorf("Run() = %+v; want Err %q, Stopped, без таймаута", outcome, tc.wantErr)
+			}
+			if full := output.String(); !strings.Contains(full, `"sessionID":"`+outcome.Session+`"`) ||
+				!strings.Contains(full, "Falling back to default agent") {
+				t.Errorf("полный вывод (%d байт) не сохранил события и предупреждение CLI: %q", len(full), full)
+			}
+		})
+	}
+}
+
+func TestCheckRunsBeforeTheCall(t *testing.T) {
+	for _, tc := range []struct {
+		name, role, agents, broken, want string
+	}{
+		{name: "primary role", role: "developer"},
+		{name: "role for every mode", role: "reviewer"},
+		{name: "subagent only", role: "planner", agents: "planner (subagent)\n  {}", want: "не предоставляет роль \"planner\""},
+		{name: "role missing", role: "reviewer", agents: "code (primary)\n  {}", want: "не предоставляет роль \"reviewer\""},
+		{name: "cli does not run", role: "developer", broken: "yes", want: "не ответил на --version"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := fakeKilo(t)
+			for name, value := range map[string]string{"agents": tc.agents, "broken": tc.broken} {
+				if value != "" {
+					scenario(t, dir, name, value)
+				}
+			}
+			kilo := NewKilo(filepath.Join(dir, "kilo"))
+			err := kilo.Check(context.Background(), dir, tc.role)
+			if tc.want != "" {
+				if !errors.Is(err, ErrIncompatible) || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("Check() error = %v; want %v с текстом %q", err, ErrIncompatible, tc.want)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Check() error = %v", err)
+			}
+			var output bytes.Buffer
+			if _, err := kilo.Run(context.Background(), testMark, dir, []string{"run", "--format", "json"}, &output); err != nil {
+				t.Fatalf("Run() error = %v", err)
+			}
+			want := []string{"--version", "agent list", "run --format json"}
+			if got := invocations(t, dir); strings.Join(got, "|") != strings.Join(want, "|") {
+				t.Errorf("вызовы CLI = %q; want %q: проверка до первого запуска", got, want)
+			}
+		})
+	}
+}
+
+func TestCheckReadsProfileOfTheWorktree(t *testing.T) {
+	dir := fakeKilo(t)
+	worktree := t.TempDir()
+	scenario(t, dir, "agents", "developer (primary)\n  {}")
+	kilo := NewKilo(filepath.Join(dir, "kilo"))
+	ctx := context.Background()
+
+	// The role is defined by the project profile of the worktree only.
+	scenario(t, dir, "agents-dir", worktree)
+	if err := kilo.Check(ctx, worktree, "developer"); err != nil {
+		t.Errorf("Check() в worktree с ролью error = %v; want допуск", err)
+	}
+	scenario(t, dir, "agents-dir", dir)
+	if err := kilo.Check(ctx, worktree, "developer"); !errors.Is(err, ErrIncompatible) {
+		t.Errorf("Check() в worktree без роли error = %v; want %v", err, ErrIncompatible)
+	}
+	scenario(t, dir, "agents-dir", worktree)
+	if err := kilo.Check(ctx, worktree, "developer"); err != nil {
+		t.Errorf("Check() после возврата роли error = %v; want допуск", err)
+	}
+	if cwd, err := os.ReadFile(filepath.Join(dir, "cwd")); err != nil || string(cwd) != worktree {
+		t.Errorf("последний запрос шёл в каталоге %q, %v; want %s", cwd, err, worktree)
+	}
+}
+
+func TestRunStopsProcessGroupOnTimeout(t *testing.T) {
+	dir := fakeKilo(t)
+	scenario(t, dir, "mode", "sleep")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	var output bytes.Buffer
+	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(ctx, testMark, dir, []string{"run", "--format", "json"}, &output)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if !outcome.TimedOut || !outcome.Stopped || outcome.Err != "превышен таймаут вызова: процесс и его потомки остановлены" {
+		t.Errorf("Run() = %+v; want таймаут с подтверждённой остановкой", outcome)
+	}
+	if outcome.Session == "" {
+		t.Errorf("Session пуста; want идентификатор из событий до таймаута")
+	}
+	assertStopped(t, dir)
+}
+
+func TestRunStopsDescendantsLeftBehind(t *testing.T) {
+	dir := fakeKilo(t)
+	scenario(t, dir, "mode", "leave")
+
+	var output bytes.Buffer
+	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(context.Background(), testMark, dir, []string{"run", "--format", "json"}, &output)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if outcome.Err != "" || !outcome.Stopped || outcome.TimedOut {
+		t.Errorf("Run() = %+v; want завершённая роль без ошибки", outcome)
+	}
+	assertStopped(t, dir)
+}
+
+func TestRunKeepsCallUnconfirmedWhileDescendantLeftTheGroup(t *testing.T) {
+	dir := fakeKilo(t)
+	scenario(t, dir, "mode", "setsid")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	var output bytes.Buffer
+	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(ctx, testMark, dir, []string{"run", "--format", "json"}, &output)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if !outcome.TimedOut || outcome.Stopped || !strings.Contains(outcome.Err, "не подтверждена") ||
+		!strings.Contains(outcome.Err, "метка вызова") || !strings.Contains(outcome.Err, "ждёт решения человека") {
+		t.Errorf("Run() = %+v; want таймаут без подтверждения остановки из-за процесса с меткой вызова", outcome)
+	}
+	pid := escaped(t, dir)
+	assertRunning(t, dir)
+	if found, err := leftovers(testMark, dir); err != nil || len(found) != 1 || found[0].pid != pid {
+		t.Errorf("leftovers() = %v, %v; want потомок %d", found, err, pid)
+	}
+
+	// Without the process of the call the search by the mark and the directory finds nothing.
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	gone(t, pid)
+	if found, err := remaining(testMark, dir); err != nil || len(found) != 0 {
+		t.Errorf("remaining() = %v, %v; want ни одного процесса вызова", found, err)
+	}
+}
+
+func TestRunStaysUnconfirmedWhileVanishedDescendantRuns(t *testing.T) {
+	dir := fakeKilo(t)
+	scenario(t, dir, "mode", "vanish")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	var output bytes.Buffer
+	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(ctx, testMark, dir, []string{"run", "--format", "json"}, &output)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	// The descendant left the group, the worktree and its environment: no search by the mark or
+	// the directory sees it. It is seen by its parent while the tree of the call is intact, and
+	// the call stays unconfirmed while it runs.
+	pid := escaped(t, dir)
+	assertRunning(t, dir)
+	if !outcome.TimedOut || outcome.Stopped || !strings.Contains(outcome.Err, "не подтверждена") ||
+		!strings.Contains(outcome.Err, "ждёт решения человека") || !strings.Contains(outcome.Err, fmt.Sprintf("pid %d", pid)) {
+		t.Errorf("Run() = %+v; want таймаут без подтверждения остановки из-за потомка %d вне группы", outcome, pid)
+	}
+	if found, err := leftovers(testMark, dir); err != nil || len(found) != 0 {
+		t.Errorf("leftovers() = %v, %v; want потомок не виден ни по метке, ни по каталогу", found, err)
+	}
+}
+
+func TestRunStaysUnconfirmedWhileVanishedDescendantOutlivesTheRole(t *testing.T) {
+	dir := fakeKilo(t)
+	scenario(t, dir, "mode", "vanish-leave")
+
+	var output bytes.Buffer
+	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(context.Background(), testMark, dir, []string{"run", "--format", "json"}, &output)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	// The role ended by itself and its descendant was orphaned before any look: it left the group,
+	// the worktree and its environment, and no search by the mark or the directory sees it. The
+	// executor adopts the orphan, and the call stays unconfirmed while it runs.
+	pid := escaped(t, dir)
+	assertRunning(t, dir)
+	if outcome.TimedOut || outcome.Stopped || !strings.Contains(outcome.Err, "не подтверждена") ||
+		!strings.Contains(outcome.Err, "ждёт решения человека") || !strings.Contains(outcome.Err, fmt.Sprintf("pid %d", pid)) {
+		t.Errorf("Run() = %+v; want роль без таймаута и без подтверждения остановки из-за потомка %d вне группы", outcome, pid)
+	}
+	if found, err := leftovers(testMark, dir); err != nil || len(found) != 0 {
+		t.Errorf("leftovers() = %v, %v; want потомок не виден ни по метке, ни по каталогу", found, err)
+	}
+}
+
+func TestRunStaysUnconfirmedWhileVanishedDescendantSitsBehindAMember(t *testing.T) {
+	dir := fakeKilo(t)
+	scenario(t, dir, "mode", "vanish-through")
+
+	var output bytes.Buffer
+	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(context.Background(), testMark, dir, []string{"run", "--format", "json"}, &output)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	// The role ended by itself and left a member of its group behind; the member leads to a
+	// descendant outside the group that dropped its mark. The member dies with the group, the
+	// descendant does not: the call stays unconfirmed while it runs.
+	pid := escaped(t, dir)
+	assertRunning(t, dir)
+	if outcome.TimedOut || outcome.Stopped || !strings.Contains(outcome.Err, "не подтверждена") ||
+		!strings.Contains(outcome.Err, "ждёт решения человека") || !strings.Contains(outcome.Err, fmt.Sprintf("pid %d", pid)) {
+		t.Errorf("Run() = %+v; want роль без таймаута и без подтверждения остановки из-за потомка %d вне группы", outcome, pid)
+	}
+}
+
+func TestRunReturnsWhileDescendantKeepsTheOutputPipes(t *testing.T) {
+	dir := fakeKilo(t)
+	scenario(t, dir, "mode", "hold")
+	stopEscaped(t, dir)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	var output bytes.Buffer
+	got := bounded(t, 15*time.Second, func() outcomeOf {
+		outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(ctx, testMark, dir, []string{"run", "--format", "json"}, &output)
+		return outcomeOf{outcome: outcome, err: err}
+	})
+	if got.err != nil {
+		t.Fatalf("Run() error = %v", got.err)
+	}
+	pid := escaped(t, dir)
+	if !got.outcome.TimedOut || got.outcome.Stopped || !strings.Contains(got.outcome.Err, "не подтверждена") ||
+		!strings.Contains(got.outcome.Err, fmt.Sprintf("pid %d", pid)) {
+		t.Errorf("Run() = %+v; want таймаут без подтверждения остановки, потомок %d держит вывод", got.outcome, pid)
+	}
+	assertRunning(t, dir)
+}
+
+func TestRunReturnsWhileVanishedDescendantKeepsTheOutputPipes(t *testing.T) {
+	dir := fakeKilo(t)
+	scenario(t, dir, "mode", "vanish-hold")
+	stopEscaped(t, dir)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	var output bytes.Buffer
+	got := bounded(t, 15*time.Second, func() outcomeOf {
+		outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(ctx, testMark, dir, []string{"run", "--format", "json"}, &output)
+		return outcomeOf{outcome: outcome, err: err}
+	})
+	if got.err != nil {
+		t.Fatalf("Run() error = %v", got.err)
+	}
+	// The descendant keeps the output: the call must not wait for it, and the stop stays
+	// unconfirmed even though the kill of the group has ended.
+	pid := escaped(t, dir)
+	if !got.outcome.TimedOut || got.outcome.Stopped || !strings.Contains(got.outcome.Err, "держат каналы вывода") ||
+		!strings.Contains(got.outcome.Err, fmt.Sprintf("pid %d", pid)) || !strings.Contains(got.outcome.Err, "ждёт решения человека") {
+		t.Errorf("Run() = %+v; want таймаут без подтверждения остановки из-за открытого вывода", got.outcome)
+	}
+	assertRunning(t, dir)
+}
+
+func TestEnvironmentCarriesOnlyTheMarkOfTheCall(t *testing.T) {
+	t.Setenv(CallMark, "mark-of-another-call")
+	t.Setenv("KILO_MAN_TEST_VALUE", "kept")
+	marks, kept := 0, false
+	for _, entry := range environment("mark") {
+		switch entry {
+		case CallMark + "=mark":
+			marks++
+		case "KILO_MAN_TEST_VALUE=kept":
+			kept = true
+		}
+		if strings.HasPrefix(entry, CallMark+"=") && entry != CallMark+"=mark" {
+			t.Errorf("environment() держит прежнюю метку %q", entry)
+		}
+	}
+	if marks != 1 || !kept {
+		t.Errorf("environment(): меток вызова %d, прочие переменные сохранены %t; want одна метка и прежние переменные", marks, kept)
+	}
+}
+
+func TestLivingNamesOnlyTheProcessesStillRunning(t *testing.T) {
+	self, err := readStat(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ended := exec.Command(os.Args[0], "-test.run=^$") // the test binary runs no test and exits
+	if err := ended.Start(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := readStat(ended.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ended.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	// A process seen outside the group keeps the call unconfirmed only while it runs: one that
+	// has ended, or whose pid a later process took, is not named anymore.
+	seen := []leftover{
+		{pid: os.Getpid(), why: "текущий процесс"},
+		{pid: os.Getpid(), why: "pid занят позже", start: self.start + 1},
+		{pid: ended.Process.Pid, why: "завершившийся процесс", start: before.start},
+	}
+	if got := living(seen); len(got) != 1 || got[0].pid != os.Getpid() {
+		t.Errorf("living() = %v; want только текущий процесс", got)
+	}
+}
+
+func TestAdoptedTellsTheOrphansOfTheCallFromTheRest(t *testing.T) {
+	self, err := readStat(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The test binary started before every process below: its start time stands for the one of
+	// the leader of the call, whose pid does not matter to adopted.
+	leader := leaderRef{pid: os.Getpid(), start: self.start}
+	start := func(group bool, env ...string) int {
+		t.Helper()
+		cmd := exec.Command(os.Args[0], "-test.run=^TestKiloCLI$", "--", "heartbeat")
+		cmd.Env = env
+		if group {
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			syscall.Kill(cmd.Process.Pid, syscall.SIGKILL)
+			_ = cmd.Wait()
+		})
+		return cmd.Process.Pid
+	}
+	ours := start(true, "KILO_TEST_CLI=/nonexistent", CallMark+"=ours")
+	theirs := start(true, "KILO_TEST_CLI=/nonexistent", CallMark+"=theirs")
+	bare := start(true, "KILO_TEST_CLI=/nonexistent")
+	own := start(false, "KILO_TEST_CLI=/nonexistent", CallMark+"=ours") // in the group of the executor
+	ofOurs, err := readStat(ours)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		pid    int
+		mark   string
+		leader int64
+		want   bool
+	}{
+		{name: "orphan of the call", pid: ours, mark: "ours", leader: self.start, want: true},
+		{name: "orphan without a mark", pid: bare, mark: "ours", leader: self.start, want: true},
+		{name: "orphan of another call", pid: theirs, mark: "ours", leader: self.start},
+		{name: "process of the executor itself", pid: own, mark: "ours", leader: self.start},
+		{name: "process older than the call", pid: ours, mark: "ours", leader: ofOurs.start + 1},
+	} {
+		st, err := readStat(tc.pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := adopted(tc.pid, st, leaderRef{pid: leader.pid, start: tc.leader}, tc.mark); got != tc.want {
+			t.Errorf("adopted(%s) = %t; want %t", tc.name, got, tc.want)
+		}
+	}
+	// The leader of a running call is no orphan, whatever its mark says.
+	running.add(leaderRef{pid: ours, start: ofOurs.start})
+	if adopted(ours, ofOurs, leader, "ours") {
+		t.Errorf("adopted(лидер выполняющегося вызова) = true; want false")
+	}
+	running.remove(leaderRef{pid: ours, start: ofOurs.start})
+}
+
+// outcomeOf carries the result of Run through bounded.
+type outcomeOf struct {
+	outcome Outcome
+	err     error
+}
+
+// bounded runs the call in its own goroutine and fails the test when it does not return within
+// the bound: a hang must be reported, not waited for.
+func bounded[T any](t *testing.T, bound time.Duration, call func() T) T {
+	t.Helper()
+	done := make(chan T, 1)
+	go func() { done <- call() }()
+	select {
+	case value := <-done:
+		return value
+	case <-time.After(bound):
+		var zero T
+		t.Fatalf("вызов не вернулся за %s", bound)
+		return zero
+	}
+}
+
+// stopEscaped stops the descendant of the stand-in after the test even when the test fails
+// before the pid has been read.
+func stopEscaped(t *testing.T, dir string) {
+	t.Cleanup(func() {
+		content, err := os.ReadFile(filepath.Join(dir, "pids"))
+		if err != nil {
+			return
+		}
+		if pid, err := strconv.Atoi(string(content)); err == nil {
+			syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+}
+
+// assertStopped checks that the descendant the stand-in started has stopped and, as the adopted
+// zombie of the executor, has been collected.
+func assertStopped(t *testing.T, dir string) {
+	t.Helper()
+	pid := escaped(t, dir)
+	if !dead(pid) {
+		t.Fatalf("потомок %d остаётся в системе", pid)
+	}
+	if _, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("потомок %d остаётся у исполнителя как зомби: %v", pid, err)
+	}
+	// A write that the descendant had already started may land after Run has returned.
+	time.Sleep(100 * time.Millisecond)
+	first := heartbeat(dir)
+	time.Sleep(400 * time.Millisecond)
+	if second := heartbeat(dir); second != first {
+		t.Fatalf("потомок %d не остановлен: пульс %q сменился на %q", pid, first, second)
+	}
+}
+
+// heartbeat returns the last pulse of the descendant of the stand-in.
+func heartbeat(dir string) string {
+	content, _ := os.ReadFile(filepath.Join(dir, "heartbeat"))
+	return string(content)
+}
+
+// escaped returns the pid of the descendant the stand-in started and stops it after the test.
+func escaped(t *testing.T, dir string) int {
+	t.Helper()
+	content, err := os.ReadFile(filepath.Join(dir, "pids"))
+	if err != nil {
+		t.Fatalf("потомок не успел начаться: %v", err)
+	}
+	pid, err := strconv.Atoi(string(content))
+	if err != nil {
+		t.Fatalf("pid потомка %q: %v", content, err)
+	}
+	t.Cleanup(func() { syscall.Kill(pid, syscall.SIGKILL) })
+	return pid
+}
+
+// assertRunning waits for a new heartbeat of the descendant: the descendant is alive.
+func assertRunning(t *testing.T, dir string) {
+	t.Helper()
+	first := heartbeat(dir)
+	for start := time.Now(); heartbeat(dir) == first; {
+		if time.Since(start) > 5*time.Second {
+			t.Fatalf("потомок не работает: пульс %q не меняется", first)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// gone waits until the process has left the system or has become a zombie.
+func gone(t *testing.T, pid int) {
+	t.Helper()
+	for start := time.Now(); !dead(pid); {
+		if time.Since(start) > 5*time.Second {
+			t.Fatalf("процесс %d остаётся в системе", pid)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
