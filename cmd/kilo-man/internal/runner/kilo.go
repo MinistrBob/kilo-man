@@ -23,16 +23,18 @@ const RoleReviewer = "reviewer"
 // ErrIncompatible means the installed Kilo CLI or its profile cannot run the role.
 var ErrIncompatible = errors.New("установленный Kilo CLI или профиль не подходит для роли")
 
-// Command is one call of a role for a task. Every value reaches the CLI separately.
+// Command is one call of a role for a task. Every value reaches the CLI separately. The tags
+// name the fields on the way to the executor; the timeout travels in nanoseconds.
 type Command struct {
-	Role      string
-	Model     string
-	Reasoning string // reasoning level the model supports; empty leaves the choice to the CLI
-	Timeout   time.Duration
-	Worktree  string // absolute path of the worktree of the task
-	Branch    string // expected branch of the worktree
-	Message   string
-	Fresh     bool // start a fresh session even for the developer
+	Role      string        `json:"role"`
+	Model     string        `json:"model"`
+	Reasoning string        `json:"reasoning"` // reasoning level the model supports; empty leaves the choice to the CLI
+	Timeout   time.Duration `json:"timeout"`
+	Worktree  string        `json:"worktree"` // absolute path of the worktree of the task
+	Branch    string        `json:"branch"`   // expected branch of the worktree
+	Message   string        `json:"message"`
+	Fresh     bool          `json:"fresh"`   // start a fresh session even for the developer
+	Session   string        `json:"session"` // session to continue; the local call looks the saved one up itself
 }
 
 // Outcome is what the executor observed at the end of one call.
