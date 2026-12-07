@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -415,6 +417,235 @@ func TestPassedChecksWaitForAFreeSlotBeforeTheReviewer(t *testing.T) {
 		last[len(last)-1].CallID != f.roles.calls[2].ID || last[len(last)-1].Role != runner.RoleReviewer {
 		t.Errorf("журнал в конце = %+v; want переход в reviewing без вызова перед записью вызова reviewer", last)
 	}
+}
+
+// cutOff returns the call of the reviewer the restart of the coordinator cut off after the
+// reviewer printed its verdict: the full output of the call holds the block with the link to
+// the comment. The comment itself is published in the interval of the call when published says
+// so, and missing otherwise. ended returns the same call after the reviewer left it, as when
+// the coordinator stopped between the end of the call and its entry.
+func (f *fixture) cutOff(block, link string, published bool) store.Call {
+	f.t.Helper()
+	return f.reviewCall(block, link, published, store.CallUnknown)
+}
+
+func (f *fixture) ended(block, link string, published bool) store.Call {
+	f.t.Helper()
+	return f.reviewCall(block, link, published, store.CallStopped)
+}
+
+func (f *fixture) reviewCall(block, link string, published bool, state string) store.Call {
+	f.t.Helper()
+	ctx := context.Background()
+	call := f.interrupt(runner.RoleReviewer)
+	path := filepath.Join(f.roles.dir, "call-review.log")
+	if err := os.WriteFile(path, []byte(reviewerOutput(block, link)), 0644); err != nil {
+		f.t.Fatalf("полный вывод вызова: %v", err)
+	}
+	call.State, call.Output = state, path
+	if err := f.st.FinishCall(ctx, call); err != nil {
+		f.t.Fatalf("FinishCall() error = %v", err)
+	}
+	if published {
+		f.gh.pull.Comments = append(f.gh.pull.Comments, github.Comment{ID: "IC_cut", Author: reviewer,
+			Body: block, URL: link, CreatedAt: call.StartedAt})
+	}
+	if saved, err := f.st.Call(ctx, call.ID); err != nil {
+		f.t.Fatalf("Call() error = %v", err)
+	} else {
+		call = saved
+	}
+	return call
+}
+
+func TestRecoverUsesTheVerdictTheInterruptedReviewerPublished(t *testing.T) {
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	f.openPull(headA)
+	f.step()
+	if _, err := f.st.SetStage(ctx, f.attempt.ID, store.StageReviewing, "обязательный CI успешен", headA, 0, ""); err != nil {
+		t.Fatalf("SetStage(reviewing) error = %v", err)
+	}
+	// КМ перезапущен после того, как reviewer опубликовал вердикт, но до его обработки.
+	fail := verdictBlock(Fail, headA, remarkScenario)
+	cutOff := f.cutOff(fail, commentA, true)
+	before := events(t, f)
+
+	result, err := f.d.Recover(ctx, f.task.ID)
+	if err != nil {
+		t.Fatalf("Recover() error = %v", err)
+	}
+	if result.Stage != store.StageRework || result.SHA != headA ||
+		!strings.Contains(result.Reason, "reviewer: FAIL на "+headA) || !strings.Contains(result.Reason, commentA) {
+		t.Errorf("Recover() = %+v; want rework с вердиктом FAIL прерванного вызова", result)
+	}
+	reviews, err := f.st.Reviews(ctx, f.attempt.ID)
+	if err != nil || len(reviews) != 1 || reviews[0].CallID != cutOff.ID || reviews[0].Verdict != Fail ||
+		reviews[0].SHA != headA {
+		t.Errorf("Reviews() = %+v, %v; want FAIL на %s от вызова %d", reviews, err, headA, cutOff.ID)
+	}
+	if remarks, err := f.st.Remarks(ctx, f.attempt.ID); err != nil || len(remarks) != 1 ||
+		remarks[0].Key != commentA+"#1" || remarks[0].Status != Open {
+		t.Errorf("Remarks() = %+v, %v; want замечание вердикта %s#1", remarks, err, commentA)
+	}
+	after := events(t, f)
+	if len(after) != len(before)+2 || after[len(before)].Kind != store.EventInterrupt ||
+		after[len(before)].Stage != store.StageReviewing || after[len(before)].CallID != cutOff.ID ||
+		after[len(before)].Role != runner.RoleReviewer || after[len(before)+1].CallID != cutOff.ID {
+		t.Errorf("Events() = %+v; want запись прерывания в reviewing с вызовом %d и вердикт с тем же вызовом",
+			after, cutOff.ID)
+	}
+	// Второго reviewer нет: следующий шаг выдаёт доработку по замечанию.
+	if len(f.roles.commands) != 1 {
+		t.Fatalf("команд %d; want 1: reviewer не запускался заново", len(f.roles.commands))
+	}
+	if got := f.step(); got.Stage != store.StageRework || len(f.roles.commands) != 2 ||
+		f.roles.commands[1].Role != runner.RoleDeveloper {
+		t.Errorf("Step() = %+v, роли %q; want доработка по замечанию, а не новый reviewer", got, f.rolesOfCommands())
+	}
+}
+
+func TestRecoverCallsTheReviewerAgainWithoutAVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		busy   bool
+		reason string
+	}{
+		{name: "free slot", reason: "вердикта нет"},
+		{name: "slot reserved", busy: true, reason: NoSlot},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, 0)
+			ctx := context.Background()
+			f.openPull(headA)
+			f.step()
+			if _, err := f.st.SetStage(ctx, f.attempt.ID, store.StageReviewing, "обязательный CI успешен",
+				headA, 0, ""); err != nil {
+				t.Fatalf("SetStage(reviewing) error = %v", err)
+			}
+			// КМ перезапущен во время вызова reviewer: вердикт не опубликован.
+			cutOff := f.cutOff(verdictBlock(Pass, headA), commentA, false)
+			var other store.Reservation
+			if tc.busy {
+				taken, err := f.st.Reserve(ctx, github.Issue{RepoID: "R_kgDOB", IssueID: "I_kwDOther",
+					Number: 12, Title: "Другая задача", Body: issueBody,
+					URL: "https://github.com/example/tp/issues/12"}, 1)
+				if err != nil {
+					t.Fatalf("Reserve() другой задачи error = %v", err)
+				}
+				other = taken
+			}
+			before := events(t, f)
+
+			result, err := f.d.Recover(ctx, f.task.ID)
+			if err != nil {
+				t.Fatalf("Recover() error = %v", err)
+			}
+			if result.Stage != store.StageWaitingReview || result.SHA != headA ||
+				!strings.Contains(result.Reason, tc.reason) {
+				t.Errorf("Recover() = %+v; want %s на %s с причиной %q", result, store.StageWaitingReview, headA, tc.reason)
+			}
+			f.expectStage(store.StageWaitingReview, headA, tc.reason)
+			after := events(t, f)
+			if len(after) != len(before)+2 || after[len(before)].Kind != store.EventInterrupt ||
+				after[len(before)].CallID != cutOff.ID || after[len(before)].Stage != store.StageReviewing ||
+				after[len(before)+1].Stage != store.StageWaitingReview || after[len(before)+1].CallID != 0 {
+				t.Errorf("Events() = %+v; want запись прерывания вызова %d и ожидание ревью без вызова", after, cutOff.ID)
+			}
+			if _, err := f.st.Reviews(ctx, f.attempt.ID); !errors.Is(err, store.ErrNotFound) {
+				t.Errorf("Reviews() = %v; want %v: вывод без вердикта не является вердиктом", err, store.ErrNotFound)
+			}
+			if len(f.roles.commands) != 1 {
+				t.Fatalf("команд %d; want 1: сверка ничего не выдаёт", len(f.roles.commands))
+			}
+			if tc.busy {
+				// Слот занят: шаги ждут его, ничего не выдаётся.
+				if got := f.step(); got != result || len(f.roles.commands) != 1 {
+					t.Errorf("Step() при занятом слоте = %+v, команд %d; want ожидание без выдачи", got, len(f.roles.commands))
+				}
+				if err := f.st.ReleaseSlot(ctx, other.Attempt.ID); err != nil {
+					t.Fatalf("ReleaseSlot() другой попытки error = %v", err)
+				}
+			}
+			// Слот свободен: следующий шаг запускает reviewer заново в свежей сессии, стадия — reviewing.
+			started := f.step()
+			if started.Stage != store.StageReviewing || started.SHA != headA || len(f.roles.commands) != 2 ||
+				f.roles.commands[1].Role != runner.RoleReviewer || !strings.Contains(f.roles.commands[1].Message, "HEAD: "+headA) {
+				t.Errorf("Step() = %+v, команды %q; want новый reviewer на %s", started, f.rolesOfCommands(), headA)
+			}
+			if fresh := f.roles.calls[1]; fresh.ID == cutOff.ID || fresh.Role != runner.RoleReviewer {
+				t.Errorf("новый вызов = %+v; want вызов, отличный от прерванного %d", fresh, cutOff.ID)
+			}
+			// Повторный шаг сверяет новый вызов, а не запускает третьего reviewer.
+			if got := f.step(); got.Stage != store.StageReviewing || len(f.roles.commands) != 2 {
+				t.Errorf("повторный Step() = %+v, команд %d; want сверка нового вызова без ещё одного reviewer",
+					got, len(f.roles.commands))
+			}
+		})
+	}
+}
+
+func TestReviewCallWithoutAJournalEntryIsCheckedBeforeANewReviewer(t *testing.T) {
+	t.Run("verdict published", func(t *testing.T) {
+		// КМ остановился между завершением вызова reviewer и записью его результата.
+		f := newFixture(t, 0)
+		ctx := context.Background()
+		f.openPull(headA)
+		f.step()
+		if _, err := f.st.SetStage(ctx, f.attempt.ID, store.StageReviewing, "обязательный CI успешен",
+			headA, 0, ""); err != nil {
+			t.Fatalf("SetStage(reviewing) error = %v", err)
+		}
+		fail := verdictBlock(Fail, headA, remarkScenario)
+		lost := f.ended(fail, commentA, true)
+		if _, err := f.st.UnjournaledCall(ctx, f.attempt.ID, runner.RoleReviewer); err != nil {
+			t.Fatalf("UnjournaledCall() до шага error = %v; want вызов без записи", err)
+		}
+
+		result := f.step()
+		if result.Stage != store.StageRework || !strings.Contains(result.Reason, "reviewer: FAIL на "+headA) {
+			t.Errorf("Step() = %+v; want rework с вердиктом вызова без записи", result)
+		}
+		if roles := f.rolesOfCommands(); strings.Join(roles, " ") != "developer" {
+			t.Errorf("роли = %q; want без второго reviewer: вызов найден по записям вызовов", roles)
+		}
+		reviews, err := f.st.Reviews(ctx, f.attempt.ID)
+		if err != nil || len(reviews) != 1 || reviews[0].CallID != lost.ID {
+			t.Errorf("Reviews() = %+v, %v; want вердикт вызова %d", reviews, err, lost.ID)
+		}
+		last := events(t, f)
+		if last[len(last)-1].CallID != lost.ID || last[len(last)-1].Role != runner.RoleReviewer {
+			t.Errorf("журнал в конце = %+v; want запись результата с вызовом %d", last, lost.ID)
+		}
+	})
+
+	t.Run("no verdict", func(t *testing.T) {
+		f := newFixture(t, 0)
+		ctx := context.Background()
+		f.openPull(headA)
+		f.step()
+		if _, err := f.st.SetStage(ctx, f.attempt.ID, store.StageReviewing, "обязательный CI успешен",
+			headA, 0, ""); err != nil {
+			t.Fatalf("SetStage(reviewing) error = %v", err)
+		}
+		lost := f.ended(verdictBlock(Pass, headA), commentA, false)
+
+		result := f.step()
+		if result.Stage != store.StageReviewing || !strings.Contains(result.Reason, "не подтверждён") {
+			t.Errorf("Step() = %+v; want reviewing с неподтверждённым вердиктом вызова без записи", result)
+		}
+		if roles := f.rolesOfCommands(); strings.Join(roles, " ") != "developer" {
+			t.Errorf("роли = %q; want второй reviewer не запускается вслепую", roles)
+		}
+		if again := f.step(); again != result || len(f.roles.commands) != 1 {
+			t.Errorf("повторный Step() = %+v, команд %d; want тот же вызов сверяется без нового reviewer",
+				again, len(f.roles.commands))
+		}
+		last := events(t, f)
+		if last[len(last)-1].CallID != lost.ID {
+			t.Errorf("журнал в конце = %+v; want запись с вызовом %d", last, lost.ID)
+		}
+	})
 }
 
 func TestRecoverKeepsTheStateWhileTheExecutorOrGitHubFails(t *testing.T) {
