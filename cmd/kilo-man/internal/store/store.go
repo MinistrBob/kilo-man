@@ -536,6 +536,30 @@ func (s *Store) UnconfirmedCall(ctx context.Context, attemptID int64) (Call, err
 	return call, err
 }
 
+// FreeSlot reports whether a slot of the slotLimit is free for the attempt to take with its
+// next call. The check takes nothing: the call itself reserves the slot.
+func (s *Store) FreeSlot(ctx context.Context, slotLimit int) (bool, error) {
+	if slotLimit < 1 {
+		return false, fmt.Errorf("%w: предел слотов должен быть положительным, получен %d", ErrInvalid, slotLimit)
+	}
+	number, err := freeSlot(ctx, s.db, slotLimit)
+	return number > 0, err
+}
+
+// UnjournaledCall returns the last call of the role of the attempt that no entry of the journal
+// names, or ErrNotFound when every call has its entry. The records of the calls are read apart
+// from the journal: a coordinator that stopped between the end of a call and its entry leaves
+// the call without one.
+func (s *Store) UnjournaledCall(ctx context.Context, attemptID int64, role string) (Call, error) {
+	call, err := scanCall(s.db.QueryRowContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at
+		FROM calls WHERE attempt_id = ? AND role = ? AND NOT EXISTS (SELECT 1 FROM events WHERE events.call_id = calls.id)
+		ORDER BY id DESC LIMIT 1`, attemptID, role))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Call{}, fmt.Errorf("попытка %d, роль %s: %w", attemptID, role, ErrNotFound)
+	}
+	return call, err
+}
+
 // SaveSession stores the session of the role for the task, replacing the former session of the same pair.
 func (s *Store) SaveSession(ctx context.Context, taskID int64, role, sessionID string) error {
 	if role == "" || sessionID == "" {
@@ -589,8 +613,14 @@ func insertSlot(ctx context.Context, tx *sql.Tx, attemptID int64, slotLimit int,
 	return Slot{Number: number, AttemptID: attemptID, ReservedAt: now}, nil
 }
 
-func freeSlot(ctx context.Context, tx *sql.Tx, slotLimit int) (int, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT number FROM slots WHERE number <= ? ORDER BY number`, slotLimit)
+// querier is what a connection and a transaction have in common for a query.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// freeSlot returns the lowest free slot of the slotLimit inside q, 0 when every slot is busy.
+func freeSlot(ctx context.Context, q querier, slotLimit int) (int, error) {
+	rows, err := q.QueryContext(ctx, `SELECT number FROM slots WHERE number <= ? ORDER BY number`, slotLimit)
 	if err != nil {
 		return 0, fmt.Errorf("поиск свободного слота: %w", err)
 	}
