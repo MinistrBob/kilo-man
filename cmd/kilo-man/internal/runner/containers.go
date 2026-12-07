@@ -128,7 +128,8 @@ func NewDocker(address string) *Docker {
 
 // Create makes the container of the call: the image of the executor with the entrypoint and the
 // command of the image contract, the user, the mounts and the environment from the settings of
-// the coordinator, the labels of the call, the internal network and a fresh start only.
+// the coordinator, the labels of the call, the internal network, a fresh start only, and without
+// capabilities or a way to gain them as the executor template of compose.yml.
 func (d *Docker) Create(ctx context.Context, spec ContainerSpec) (string, error) {
 	body := createBody{
 		Image:      spec.Executor.Image,
