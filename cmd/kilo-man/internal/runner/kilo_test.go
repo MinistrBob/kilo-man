@@ -81,6 +81,20 @@ func fakeKiloMain(dir string) int {
 		}
 		return 0
 	}
+	if args[0] == "middle" {
+		// A member of the group of the role that leads to a descendant outside the group and
+		// lives on until the group is killed.
+		child := exec.Command(os.Args[0], "-test.run=^TestKiloCLI$", "--", "escape")
+		child.Env = []string{"KILO_TEST_CLI=" + dir}
+		if err := child.Start(); err != nil {
+			return 98
+		}
+		os.WriteFile(filepath.Join(dir, "pids"), []byte(strconv.Itoa(child.Process.Pid)), 0644)
+		for start := time.Now(); time.Since(start) < 2*time.Minute; {
+			time.Sleep(time.Minute)
+		}
+		return 0
+	}
 	log, err := os.OpenFile(filepath.Join(dir, "args"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		return 97
@@ -169,6 +183,12 @@ func fakeRun(dir string, args []string) int {
 			name, env = "escape", []string{"KILO_TEST_CLI=" + dir}
 		case "vanish-hold":
 			name, env, stdio = "escape", []string{"KILO_TEST_CLI=" + dir}, true
+		case "vanish-leave":
+			// As vanish, and the role ends by itself: the descendant is orphaned before the look.
+			name, env = "escape", []string{"KILO_TEST_CLI=" + dir}
+		case "vanish-through":
+			// A member of the group leads to the vanished descendant; the role ends by itself.
+			name = "middle"
 		}
 		child := exec.Command(os.Args[0], "-test.run=^TestKiloCLI$", "--", name)
 		child.Env = env
@@ -185,7 +205,9 @@ func fakeRun(dir string, args []string) int {
 				break
 			}
 		}
-		if mode != "leave" {
+		// The role ends by itself in the modes that leave the descendant behind; in the others it
+		// waits for the timeout.
+		if mode != "leave" && mode != "vanish-leave" && mode != "vanish-through" {
 			time.Sleep(time.Minute)
 		}
 	}
@@ -387,7 +409,7 @@ func TestRunKeepsCallUnconfirmedWhileDescendantLeftTheGroup(t *testing.T) {
 		t.Errorf("leftovers() = %v, %v; want потомок %d", found, err, pid)
 	}
 
-	// Without the process of the call the stop is confirmed.
+	// Without the process of the call the search by the mark and the directory finds nothing.
 	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
 		t.Fatal(err)
 	}
@@ -397,7 +419,7 @@ func TestRunKeepsCallUnconfirmedWhileDescendantLeftTheGroup(t *testing.T) {
 	}
 }
 
-func TestRunCannotSeeDescendantThatLeftGroupDirectoryAndEnvironment(t *testing.T) {
+func TestRunStaysUnconfirmedWhileVanishedDescendantRuns(t *testing.T) {
 	dir := fakeKilo(t)
 	scenario(t, dir, "mode", "vanish")
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -408,11 +430,60 @@ func TestRunCannotSeeDescendantThatLeftGroupDirectoryAndEnvironment(t *testing.T
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
-	// The limit of the check without a container: the descendant runs on and the call looks stopped.
-	escaped(t, dir)
+	// The descendant left the group, the worktree and its environment: no search by the mark or
+	// the directory sees it. It is seen by its parent while the tree of the call is intact, and
+	// the call stays unconfirmed while it runs.
+	pid := escaped(t, dir)
 	assertRunning(t, dir)
-	if !outcome.Stopped || !outcome.TimedOut || outcome.Err != "превышен таймаут вызова: процесс и его потомки остановлены" {
-		t.Errorf("Run() = %+v; want подтверждённая остановка, потомок не виден", outcome)
+	if !outcome.TimedOut || outcome.Stopped || !strings.Contains(outcome.Err, "не подтверждена") ||
+		!strings.Contains(outcome.Err, "ждёт решения человека") || !strings.Contains(outcome.Err, fmt.Sprintf("pid %d", pid)) {
+		t.Errorf("Run() = %+v; want таймаут без подтверждения остановки из-за потомка %d вне группы", outcome, pid)
+	}
+	if found, err := leftovers(testMark, dir); err != nil || len(found) != 0 {
+		t.Errorf("leftovers() = %v, %v; want потомок не виден ни по метке, ни по каталогу", found, err)
+	}
+}
+
+func TestRunStaysUnconfirmedWhileVanishedDescendantOutlivesTheRole(t *testing.T) {
+	dir := fakeKilo(t)
+	scenario(t, dir, "mode", "vanish-leave")
+
+	var output bytes.Buffer
+	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(context.Background(), testMark, dir, []string{"run", "--format", "json"}, &output)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	// The role ended by itself and its descendant was orphaned before any look: it left the group,
+	// the worktree and its environment, and no search by the mark or the directory sees it. The
+	// executor adopts the orphan, and the call stays unconfirmed while it runs.
+	pid := escaped(t, dir)
+	assertRunning(t, dir)
+	if outcome.TimedOut || outcome.Stopped || !strings.Contains(outcome.Err, "не подтверждена") ||
+		!strings.Contains(outcome.Err, "ждёт решения человека") || !strings.Contains(outcome.Err, fmt.Sprintf("pid %d", pid)) {
+		t.Errorf("Run() = %+v; want роль без таймаута и без подтверждения остановки из-за потомка %d вне группы", outcome, pid)
+	}
+	if found, err := leftovers(testMark, dir); err != nil || len(found) != 0 {
+		t.Errorf("leftovers() = %v, %v; want потомок не виден ни по метке, ни по каталогу", found, err)
+	}
+}
+
+func TestRunStaysUnconfirmedWhileVanishedDescendantSitsBehindAMember(t *testing.T) {
+	dir := fakeKilo(t)
+	scenario(t, dir, "mode", "vanish-through")
+
+	var output bytes.Buffer
+	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(context.Background(), testMark, dir, []string{"run", "--format", "json"}, &output)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	// The role ended by itself and left a member of its group behind; the member leads to a
+	// descendant outside the group that dropped its mark. The member dies with the group, the
+	// descendant does not: the call stays unconfirmed while it runs.
+	pid := escaped(t, dir)
+	assertRunning(t, dir)
+	if outcome.TimedOut || outcome.Stopped || !strings.Contains(outcome.Err, "не подтверждена") ||
+		!strings.Contains(outcome.Err, "ждёт решения человека") || !strings.Contains(outcome.Err, fmt.Sprintf("pid %d", pid)) {
+		t.Errorf("Run() = %+v; want роль без таймаута и без подтверждения остановки из-за потомка %d вне группы", outcome, pid)
 	}
 }
 
@@ -439,7 +510,7 @@ func TestRunReturnsWhileDescendantKeepsTheOutputPipes(t *testing.T) {
 	assertRunning(t, dir)
 }
 
-func TestRunSeesDescendantOnlyByTheOutputItKeeps(t *testing.T) {
+func TestRunReturnsWhileVanishedDescendantKeepsTheOutputPipes(t *testing.T) {
 	dir := fakeKilo(t)
 	scenario(t, dir, "mode", "vanish-hold")
 	stopEscaped(t, dir)
@@ -454,9 +525,11 @@ func TestRunSeesDescendantOnlyByTheOutputItKeeps(t *testing.T) {
 	if got.err != nil {
 		t.Fatalf("Run() error = %v", got.err)
 	}
-	// The descendant is invisible in /proc but keeps the output: the stop stays unconfirmed.
+	// The descendant keeps the output: the call must not wait for it, and the stop stays
+	// unconfirmed even though the kill of the group has ended.
+	pid := escaped(t, dir)
 	if !got.outcome.TimedOut || got.outcome.Stopped || !strings.Contains(got.outcome.Err, "держат каналы вывода") ||
-		!strings.Contains(got.outcome.Err, "ждёт решения человека") {
+		!strings.Contains(got.outcome.Err, fmt.Sprintf("pid %d", pid)) || !strings.Contains(got.outcome.Err, "ждёт решения человека") {
 		t.Errorf("Run() = %+v; want таймаут без подтверждения остановки из-за открытого вывода", got.outcome)
 	}
 	assertRunning(t, dir)
@@ -480,6 +553,96 @@ func TestEnvironmentCarriesOnlyTheMarkOfTheCall(t *testing.T) {
 	if marks != 1 || !kept {
 		t.Errorf("environment(): меток вызова %d, прочие переменные сохранены %t; want одна метка и прежние переменные", marks, kept)
 	}
+}
+
+func TestLivingNamesOnlyTheProcessesStillRunning(t *testing.T) {
+	self, err := readStat(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ended := exec.Command(os.Args[0], "-test.run=^$") // the test binary runs no test and exits
+	if err := ended.Start(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := readStat(ended.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ended.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	// A process seen outside the group keeps the call unconfirmed only while it runs: one that
+	// has ended, or whose pid a later process took, is not named anymore.
+	seen := []leftover{
+		{pid: os.Getpid(), why: "текущий процесс"},
+		{pid: os.Getpid(), why: "pid занят позже", start: self.start + 1},
+		{pid: ended.Process.Pid, why: "завершившийся процесс", start: before.start},
+	}
+	if got := living(seen); len(got) != 1 || got[0].pid != os.Getpid() {
+		t.Errorf("living() = %v; want только текущий процесс", got)
+	}
+}
+
+func TestAdoptedTellsTheOrphansOfTheCallFromTheRest(t *testing.T) {
+	self, err := readStat(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The test binary started before every process below: its start time stands for the one of
+	// the leader of the call, whose pid does not matter to adopted.
+	leader := leaderRef{pid: os.Getpid(), start: self.start}
+	start := func(group bool, env ...string) int {
+		t.Helper()
+		cmd := exec.Command(os.Args[0], "-test.run=^TestKiloCLI$", "--", "heartbeat")
+		cmd.Env = env
+		if group {
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			syscall.Kill(cmd.Process.Pid, syscall.SIGKILL)
+			_ = cmd.Wait()
+		})
+		return cmd.Process.Pid
+	}
+	ours := start(true, "KILO_TEST_CLI=/nonexistent", CallMark+"=ours")
+	theirs := start(true, "KILO_TEST_CLI=/nonexistent", CallMark+"=theirs")
+	bare := start(true, "KILO_TEST_CLI=/nonexistent")
+	own := start(false, "KILO_TEST_CLI=/nonexistent", CallMark+"=ours") // in the group of the executor
+	ofOurs, err := readStat(ours)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		pid    int
+		mark   string
+		leader int64
+		want   bool
+	}{
+		{name: "orphan of the call", pid: ours, mark: "ours", leader: self.start, want: true},
+		{name: "orphan without a mark", pid: bare, mark: "ours", leader: self.start, want: true},
+		{name: "orphan of another call", pid: theirs, mark: "ours", leader: self.start},
+		{name: "process of the executor itself", pid: own, mark: "ours", leader: self.start},
+		{name: "process older than the call", pid: ours, mark: "ours", leader: ofOurs.start + 1},
+	} {
+		st, err := readStat(tc.pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := adopted(tc.pid, st, leaderRef{pid: leader.pid, start: tc.leader}, tc.mark); got != tc.want {
+			t.Errorf("adopted(%s) = %t; want %t", tc.name, got, tc.want)
+		}
+	}
+	// The leader of a running call is no orphan, whatever its mark says.
+	running.add(leaderRef{pid: ours, start: ofOurs.start})
+	if adopted(ours, ofOurs, leader, "ours") {
+		t.Errorf("adopted(лидер выполняющегося вызова) = true; want false")
+	}
+	running.remove(leaderRef{pid: ours, start: ofOurs.start})
 }
 
 // outcomeOf carries the result of Run through bounded.
@@ -518,12 +681,16 @@ func stopEscaped(t *testing.T, dir string) {
 	})
 }
 
-// assertStopped checks that the descendant the stand-in started has stopped.
+// assertStopped checks that the descendant the stand-in started has stopped and, as the adopted
+// zombie of the executor, has been collected.
 func assertStopped(t *testing.T, dir string) {
 	t.Helper()
 	pid := escaped(t, dir)
 	if !dead(pid) {
 		t.Fatalf("потомок %d остаётся в системе", pid)
+	}
+	if _, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("потомок %d остаётся у исполнителя как зомби: %v", pid, err)
 	}
 	// A write that the descendant had already started may land after Run has returned.
 	time.Sleep(100 * time.Millisecond)
