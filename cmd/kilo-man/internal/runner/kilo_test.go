@@ -522,17 +522,22 @@ func stopEscaped(t *testing.T, dir string) {
 func assertStopped(t *testing.T, dir string) {
 	t.Helper()
 	pid := escaped(t, dir)
-	beat := func() string {
-		content, _ := os.ReadFile(filepath.Join(dir, "heartbeat"))
-		return string(content)
+	if !dead(pid) {
+		t.Fatalf("потомок %d остаётся в системе", pid)
 	}
 	// A write that the descendant had already started may land after Run has returned.
 	time.Sleep(100 * time.Millisecond)
-	first := beat()
+	first := heartbeat(dir)
 	time.Sleep(400 * time.Millisecond)
-	if second := beat(); second == "" || second != first {
+	if second := heartbeat(dir); second != first {
 		t.Fatalf("потомок %d не остановлен: пульс %q сменился на %q", pid, first, second)
 	}
+}
+
+// heartbeat returns the last pulse of the descendant of the stand-in.
+func heartbeat(dir string) string {
+	content, _ := os.ReadFile(filepath.Join(dir, "heartbeat"))
+	return string(content)
 }
 
 // escaped returns the pid of the descendant the stand-in started and stops it after the test.
@@ -550,17 +555,15 @@ func escaped(t *testing.T, dir string) int {
 	return pid
 }
 
-// assertRunning checks that the heartbeat of the descendant keeps changing.
+// assertRunning waits for a new heartbeat of the descendant: the descendant is alive.
 func assertRunning(t *testing.T, dir string) {
 	t.Helper()
-	beat := func() string {
-		content, _ := os.ReadFile(filepath.Join(dir, "heartbeat"))
-		return string(content)
-	}
-	first := beat()
-	time.Sleep(400 * time.Millisecond)
-	if second := beat(); second == "" || second == first {
-		t.Fatalf("потомок не работает: пульс %q остался %q", first, second)
+	first := heartbeat(dir)
+	for start := time.Now(); heartbeat(dir) == first; {
+		if time.Since(start) > 5*time.Second {
+			t.Fatalf("потомок не работает: пульс %q не меняется", first)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
