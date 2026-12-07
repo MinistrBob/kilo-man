@@ -661,6 +661,8 @@ func TestAdmit(t *testing.T) {
 			io.WriteString(w, `{"id":456,"node_id":"I_11","number":11,"title":"Доработка в том же PR","body":"## Критерии приёмки\n\n- [ ] КМ сохраняет замечание","html_url":"https://github.com/example/tp/issues/11"}`)
 		case "/repos/example/tp/actions/runs":
 			io.WriteString(w, `{"total_count":0,"workflow_runs":[]}`)
+		case "/repos/example/tp/branches/develop":
+			io.WriteString(w, `{"name":"develop","commit":{"sha":"cccc0000"}}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			io.WriteString(w, `{"message":"Not Found"}`)
@@ -683,7 +685,8 @@ func TestAdmit(t *testing.T) {
 	}
 	task := strconv.Itoa(int(reserved.Task.ID))
 	st.Close()
-	full := []string{"--db", db, "--task", task, "--github", "example/tp", "--checks", "check", "--allow", "cmd/kilo-man/"}
+	full := []string{"--db", db, "--task", task, "--github", "example/tp", "--checks", "check", "--reviewer", "reviewer-bot",
+		"--allow", "cmd/kilo-man/"}
 	admit := func(args ...string) (int, dispatch.Decision, string, string) {
 		t.Helper()
 		var stdout, stderr bytes.Buffer
@@ -712,6 +715,7 @@ func TestAdmit(t *testing.T) {
 		without("--task"),
 		without("--github"),
 		without("--checks"),
+		without("--reviewer"),
 		append(append([]string{}, full...), "extra"),
 		append(append([]string{}, full...), "--task", "0"),
 		append(append([]string{}, full...), "--checks", " , "),
@@ -756,7 +760,7 @@ func TestAdmit(t *testing.T) {
 	}
 	requests := strings.Join(remote.paths, "\n")
 	for _, path := range []string{"GET /repos/example/tp/pulls/7", "GET /repos/example/tp/pulls/7/files?page=1&per_page=100",
-		"GET /repos/example/tp/issues/11",
+		"GET /repos/example/tp/issues/11", "GET /repos/example/tp/branches/develop",
 		"GET /repos/example/tp/actions/runs?branch=feature%2F11-rework-same-pr&event=pull_request&head_sha=bbbb0000&page=1&per_page=100"} {
 		if !strings.Contains(requests, path) {
 			t.Errorf("GitHub = %q; want обращение %q", remote.paths, path)

@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 )
 
 // legacySchema is the schema before the stage of the attempt and the journal existed.
@@ -113,8 +115,8 @@ func TestLegacyDatabaseOpensWithStageAndJournal(t *testing.T) {
 	}
 	if want := (Attempt{ID: 1, TaskID: 1, State: StateActive, Stage: StageDeveloping}); attempt.ID != want.ID ||
 		attempt.TaskID != want.TaskID || attempt.State != want.State || attempt.Stage != want.Stage ||
-		attempt.Reason != "" || attempt.SHA != "" || attempt.CreatedAt.IsZero() {
-		t.Errorf("ActiveAttempt() = %+v; want %+v с временем создания и пустыми причиной и SHA", attempt, want)
+		attempt.Reason != "" || attempt.SHA != "" || attempt.IssueBody != "" || attempt.CreatedAt.IsZero() {
+		t.Errorf("ActiveAttempt() = %+v; want %+v с временем создания и пустыми причиной, SHA и телом issue", attempt, want)
 	}
 	task, err := store.TaskByID(ctx, 1)
 	if err != nil || task.Number != 11 || task.Title != "Доработка" {
@@ -453,5 +455,59 @@ func TestPullRequestCheckReviewAndRemarkRecords(t *testing.T) {
 	}
 	if err := store.SaveRemarks(ctx, attempt, []Remark{{Key: "k", Status: "OPEN", SHA: "aaaa0000", ReviewID: 99}}); err == nil {
 		t.Errorf("SaveRemarks() с неизвестным ревью error = nil; want отказ внешнего ключа")
+	}
+}
+
+func TestAttemptKeepsTheIssueBodyOfReservationAndListsCalls(t *testing.T) {
+	store, _ := open(t)
+	ctx := context.Background()
+	const body = "## Критерии приёмки\n\n- [ ] КМ сохраняет замечание"
+	issue := github.Issue{RepoID: "R", IssueID: "I_body", Number: 12, Title: "Тело на момент выдачи", Body: body,
+		URL: "https://github.com/example/tp/issues/12"}
+	reserved, err := store.Reserve(ctx, issue, 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	if reserved.Attempt.IssueBody != body {
+		t.Errorf("Reservation.Attempt.IssueBody = %q; want тело issue при резервировании", reserved.Attempt.IssueBody)
+	}
+	// Повторное подключение issue обновляет тело задачи, но не тела активной попытки.
+	issue.Body += "\n- [ ] новый критерий"
+	if _, err := store.SaveTask(ctx, issue); err != nil {
+		t.Fatalf("SaveTask() error = %v", err)
+	}
+	if task, err := store.TaskByID(ctx, reserved.Task.ID); err != nil || task.Body != issue.Body {
+		t.Errorf("TaskByID() = %+v, %v; want обновлённое тело задачи", task, err)
+	}
+	if attempt, err := store.ActiveAttempt(ctx, reserved.Task.ID); err != nil || attempt.IssueBody != body ||
+		attempt.ID != reserved.Attempt.ID {
+		t.Errorf("ActiveAttempt() = %+v, %v; want попытка с телом issue на момент резервирования", attempt, err)
+	}
+
+	// Вызовы роли попытки идут по порядку; у роли без вызовов их нет.
+	if _, err := store.Calls(ctx, reserved.Attempt.ID, "reviewer"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Calls() до вызовов error = %v; want %v", err, ErrNotFound)
+	}
+	for _, role := range []string{"developer", "reviewer", "reviewer"} {
+		call, err := store.StartCall(ctx, reserved.Attempt.ID, role, "mark-"+role)
+		if err != nil {
+			t.Fatalf("StartCall(%s) error = %v", role, err)
+		}
+		call.State = CallStopped
+		if err := store.FinishCall(ctx, call); err != nil {
+			t.Fatalf("FinishCall(%s) error = %v", role, err)
+		}
+	}
+	calls, err := store.Calls(ctx, reserved.Attempt.ID, "reviewer")
+	if err != nil || len(calls) != 2 || calls[0].ID >= calls[1].ID || calls[0].Role != "reviewer" ||
+		calls[0].State != CallStopped || calls[1].State != CallStopped || calls[0].AttemptID != reserved.Attempt.ID ||
+		calls[0].StartedAt.IsZero() || calls[1].FinishedAt.IsZero() {
+		t.Errorf("Calls(reviewer) = %+v, %v; want два остановленных вызова по порядку", calls, err)
+	}
+	if calls, err := store.Calls(ctx, reserved.Attempt.ID, "developer"); err != nil || len(calls) != 1 {
+		t.Errorf("Calls(developer) = %+v, %v; want один вызов", calls, err)
+	}
+	if _, err := store.Calls(ctx, reserved.Attempt.ID+99, "reviewer"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Calls() неизвестной попытки error = %v; want %v", err, ErrNotFound)
 	}
 }

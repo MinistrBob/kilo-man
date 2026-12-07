@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"regexp"
 	"strings"
+	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/runner"
@@ -15,12 +18,21 @@ import (
 // the checks and the roles, and the requirements. Their change is the owner's decision.
 var gates = []string{"Makefile", ".github/", "AGENTS.md", ".kilo/", "docs/spec.md", "docs/changes/", "docs/design/"}
 
+// Patterns of a checkable evidence: a Go test by name, a `go test` invocation with -run, a
+// link and a path of the documents of the project.
+var (
+	testNamed = regexp.MustCompile(`(^|[^A-Za-z0-9_])Test[A-Z][A-Za-z0-9_]*`)
+	linkGiven = regexp.MustCompile(`https?://[^ \t\n\r]+`)
+	docsNamed = regexp.MustCompile(`(^|[^A-Za-z0-9_./-])docs/[A-Za-z0-9_.-]+`)
+)
+
 // AdmissionConfig is what the admission of the merge reads from the target project.
 type AdmissionConfig struct {
-	Repo    string   // GitHub owner/name of the target project
-	Base    string   // working branch of the target project, the base of the pull request
-	Checks  []string // names of the required checks of the event of the pull request
-	Allowed []string // paths a pull request may change: a file or a directory with its content
+	Repo     string   // GitHub owner/name of the target project
+	Base     string   // working branch of the target project, the base of the pull request
+	Checks   []string // names of the required checks of the event of the pull request
+	Allowed  []string // paths a pull request may change: a file or a directory with its content
+	Reviewer string   // GitHub account that publishes the verdicts of the reviewer
 }
 
 // Decision is the admission of one task for the current HEAD of its pull request.
@@ -43,8 +55,8 @@ func NewAdmission(st *store.Store, gh GitHub, config AdmissionConfig) (*Admissio
 	switch {
 	case st == nil || gh == nil:
 		return nil, fmt.Errorf("%w: хранилище и GitHub должны быть заданы", ErrInvalid)
-	case config.Repo == "" || config.Base == "" || len(config.Checks) == 0:
-		return nil, fmt.Errorf("%w: репозиторий, рабочая ветка и обязательные проверки должны быть заполнены, получено %+v",
+	case config.Repo == "" || config.Base == "" || config.Reviewer == "" || len(config.Checks) == 0:
+		return nil, fmt.Errorf("%w: репозиторий, рабочая ветка, учётная запись reviewer и обязательные проверки должны быть заполнены, получено %+v",
 			ErrInvalid, config)
 	}
 	allowed := make([]string, 0, len(config.Allowed))
@@ -63,8 +75,10 @@ func NewAdmission(st *store.Store, gh GitHub, config AdmissionConfig) (*Admissio
 // Admit decides whether the pull request of the task may be merged as it is now. The decision
 // names the HEAD GitHub reports and every condition that is not met; a pull request is
 // admitted only when all conditions of the spec hold for that commit. Nothing is sent to
-// GitHub and nothing is stored: an unavailable GitHub comes back as the error, a history
-// that cannot be read holds the merge with its cause.
+// GitHub. The only write is the reconciliation of the discussion: a verdict of the reviewer
+// confirmed by the rules of the dispatcher that has no record yet gets stored with its
+// remarks, as the step of the dispatcher would store it. An unavailable GitHub comes back as
+// the error; a history that cannot be read holds the merge with its cause.
 func (a *Admission) Admit(ctx context.Context, taskID int64) (Decision, error) {
 	attempt, err := a.store.ActiveAttempt(ctx, taskID)
 	if err != nil {
@@ -99,16 +113,39 @@ func (a *Admission) Admit(ctx context.Context, taskID int64) (Decision, error) {
 	if err != nil {
 		return Decision{}, err
 	}
-	reasons = append(reasons, criteria(task, issue)...)
+	reasons = append(reasons, criteria(task, attempt, issue)...)
 	ci, err := a.github.RequiredChecks(ctx, github.CIKey{Repo: saved.Repo, Branch: current.HeadBranch,
 		Event: github.EventPullRequest, SHA: head}, a.config.Checks)
 	if err != nil {
 		return Decision{}, err
 	}
 	reasons = append(reasons, checks(ci)...)
+	// The base branch is read as it stands now: the base.sha of the pull request answer may
+	// lag behind.
+	branch, err := a.github.BranchHead(ctx, a.config.Repo, a.config.Base)
+	if err != nil {
+		return Decision{}, err
+	}
 	reviews, err := a.store.Reviews(ctx, attempt.ID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return held(head, "история ревью недоступна: "+err.Error()), nil
+	}
+	remarks, err := a.store.Remarks(ctx, attempt.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return held(head, "история замечаний недоступна: "+err.Error()), nil
+	}
+	reconciled, changed, err := a.reconcile(ctx, attempt.ID, current, reviews, remarks, head)
+	if err != nil {
+		return Decision{}, err
+	}
+	reasons = append(reasons, reconciled...)
+	if changed {
+		if reviews, err = a.store.Reviews(ctx, attempt.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return held(head, "история ревью недоступна: "+err.Error()), nil
+		}
+		if remarks, err = a.store.Remarks(ctx, attempt.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return held(head, "история замечаний недоступна: "+err.Error()), nil
+		}
 	}
 	verdict, err := a.verdict(ctx, reviews, head)
 	if err != nil {
@@ -117,12 +154,8 @@ func (a *Admission) Admit(ctx context.Context, taskID int64) (Decision, error) {
 	if verdict != "" {
 		reasons = append(reasons, verdict)
 	}
-	remarks, err := a.store.Remarks(ctx, attempt.ID)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return held(head, "история замечаний недоступна: "+err.Error()), nil
-	}
 	reasons = append(reasons, remarkOutcomes(remarks, head)...)
-	reasons = append(reasons, baseMoved(saved, current)...)
+	reasons = append(reasons, baseMoved(saved, a.config.Base, branch)...)
 	if len(reasons) == 0 {
 		reasons = []string{}
 	}
@@ -175,9 +208,16 @@ func (a *Admission) paths(files []string) []string {
 	return reasons
 }
 
-// criteria names why the acceptance criteria of the task may have changed since its assignment.
-func criteria(task store.Task, issue github.Issue) []string {
-	if issue.Body == task.Body {
+// criteria names why the acceptance criteria of the task may have changed since the attempt
+// was reserved. The body of the task is refreshed by every connection of the issue, so it is
+// the body the attempt was reserved with that counts; an attempt of the former schema kept
+// none, and the body of the task stands in for it.
+func criteria(task store.Task, attempt store.Attempt, issue github.Issue) []string {
+	assigned := attempt.IssueBody
+	if assigned == "" {
+		assigned = task.Body
+	}
+	if issue.Body == assigned {
 		return nil
 	}
 	return []string{fmt.Sprintf("тело issue #%d изменилось с момента выдачи задачи: критерии приёмки нужно сверить заново",
@@ -211,6 +251,107 @@ func checkDetail(check github.Check) string {
 	default:
 		return "не завершена (" + strings.TrimSpace(check.Status+" "+check.Conclusion) + ")"
 	}
+}
+
+// reconcile checks the verdicts the discussion of the pull request carries against the stored
+// records. A verdict of the reviewer's account written during a stopped call of the reviewer
+// of this attempt, on the current HEAD, that has no record yet is confirmed and stored with
+// its remarks; it then counts like any stored verdict. A FAIL that cannot be confirmed, and
+// two confirmed verdicts that disagree on one commit, hold the merge. A PASS that cannot be
+// confirmed is no verdict. changed says whether a record was stored.
+func (a *Admission) reconcile(ctx context.Context, attemptID int64, pull github.PullRequest,
+	reviews []store.Review, remarks []store.Remark, head string) (reasons []string, changed bool, err error) {
+	calls, err := a.store.Calls(ctx, attemptID, runner.RoleReviewer)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, false, err
+	}
+	known := map[string]bool{}
+	for _, review := range reviews {
+		known[review.CommentID] = true
+	}
+	for _, comment := range pull.Comments {
+		verdict, ok := parseVerdict(comment.Body)
+		if !ok || known[comment.ID] {
+			continue
+		}
+		call, why := a.confirmComment(comment, verdict, calls, head)
+		if why != "" {
+			if verdict.Kind == Fail {
+				reasons = append(reasons, fmt.Sprintf("вердикт FAIL на %s в %s не подтверждён: %s",
+					verdict.Head, comment.URL, why))
+			}
+			continue
+		}
+		if stored := reviewOn(reviews, head); stored != nil {
+			if stored.Verdict != verdict.Kind {
+				reasons = append(reasons, fmt.Sprintf("на %s расходятся вердикты: %s (%s) и %s (%s)",
+					head, stored.Verdict, stored.CommentURL, verdict.Kind, comment.URL))
+			}
+			continue
+		}
+		saved, err := recordVerdict(ctx, a.store, attemptID, pull.Number, call, verdict, comment, remarks)
+		if err != nil {
+			return nil, changed, err
+		}
+		changed = true
+		reviews = append(reviews, saved.review)
+		remarks = append(remarks, saved.remarks...)
+		if len(saved.ambiguous) > 0 {
+			var items []string
+			for _, remark := range saved.ambiguous {
+				items = append(items, fmt.Sprintf("пункт %d (%s)", remark.Number, remark.Source))
+			}
+			reasons = append(reasons, "неоднозначные пункты вердикта "+comment.URL+", ключ не построен: "+
+				strings.Join(items, "; "))
+		}
+	}
+	return reasons, changed, nil
+}
+
+// confirmComment checks a verdict comment of the discussion that has no record by the rules
+// the dispatcher confirms a verdict with: the author is the configured account of the reviewer,
+// the comment was written during a stopped call of the reviewer of the attempt, and its HEAD
+// is the current HEAD. The output of that call, when it carries a verdict, must agree with
+// the comment. call is the call the comment belongs to; reason says what did not match.
+func (a *Admission) confirmComment(comment github.Comment, verdict Verdict, calls []store.Call,
+	head string) (call store.Call, reason string) {
+	switch {
+	case comment.Author != a.config.Reviewer:
+		return store.Call{}, fmt.Sprintf("автор комментария %s, настроенная учётная запись reviewer %s",
+			comment.Author, a.config.Reviewer)
+	case verdict.Head != head:
+		return store.Call{}, fmt.Sprintf("HEAD вердикта %s отличается от текущего HEAD %s", verdict.Head, head)
+	}
+	for _, candidate := range calls {
+		// GitHub names the second of the creation, so the start of the call is compared by seconds.
+		if candidate.State == store.CallStopped && !comment.CreatedAt.Before(candidate.StartedAt.Truncate(time.Second)) &&
+			!comment.CreatedAt.After(candidate.FinishedAt) {
+			call = candidate
+			break
+		}
+	}
+	if call.ID == 0 {
+		return store.Call{}, fmt.Sprintf("комментарий создан %s вне интервалов вызовов reviewer попытки",
+			comment.CreatedAt.UTC().Format(time.RFC3339))
+	}
+	if content, err := os.ReadFile(call.Output); err == nil {
+		if published, ok := parseVerdict(outputText(content)); ok &&
+			(published.Kind != verdict.Kind || published.Head != verdict.Head) {
+			return store.Call{}, fmt.Sprintf("вывод вызова %d называет вердикт %s на %s, а не %s на %s",
+				call.ID, published.Kind, published.Head, verdict.Kind, verdict.Head)
+		}
+	}
+	return call, ""
+}
+
+// reviewOn returns the stored verdict of the commit, or nil when the commit has none.
+func reviewOn(reviews []store.Review, head string) *store.Review {
+	for i := range reviews {
+		if reviews[i].SHA == head {
+			return &reviews[i]
+		}
+	}
+	return nil
 }
 
 // verdict reports why the commit has no independent PASS of the reviewer the coordinator
@@ -277,34 +418,31 @@ func remarkOutcomes(remarks []store.Remark, head string) []string {
 }
 
 // fixedEvidence reports whether the scenario of a FIXED remark names a checkable evidence on
-// the commit: the commit itself, as a reproduction, or a test.
+// the commit: the commit itself, as a reproduction, or a test by name. A text that merely
+// mentions a test, such as «тест добавлен», names none.
 func fixedEvidence(scenario, head string) bool {
-	return strings.Contains(scenario, head) || namesCheck(scenario)
+	return strings.Contains(scenario, head) || testNamed.MatchString(scenario) || strings.Contains(scenario, "-run")
 }
 
 // reasoned reports whether the scenario of a DISMISSED remark refers to a requirement or a
-// check: a link, a document of the project or a test.
+// check by a link or a path of the documents of the project. A text that merely says the
+// check is not needed refers to nothing.
 func reasoned(scenario string) bool {
-	return strings.Contains(scenario, "http") || strings.Contains(scenario, "docs/") || namesCheck(scenario)
-}
-
-// namesCheck reports whether the text names a test or a check.
-func namesCheck(text string) bool {
-	lower := strings.ToLower(text)
-	return strings.Contains(text, "Test") || strings.Contains(lower, "тест") || strings.Contains(lower, "провер")
+	return linkGiven.MatchString(scenario) || docsNamed.MatchString(scenario)
 }
 
 // baseMoved names why the commit was not checked against the current base: the working branch
-// moved since the pull request was last saved, or its commit was never saved.
-func baseMoved(saved store.PullRequest, current github.PullRequest) []string {
+// moved since the pull request was last saved, or its commit was never saved. current is the
+// commit of the working branch as GitHub reports it now.
+func baseMoved(saved store.PullRequest, branch, current string) []string {
 	switch {
-	case saved.BaseSHA != "" && saved.BaseSHA == current.BaseSHA:
+	case saved.BaseSHA != "" && saved.BaseSHA == current:
 		return nil
 	case saved.BaseSHA == "":
-		return []string{fmt.Sprintf("SHA рабочей ветки %s не сохранён, нужна интеграция и новые проверки", current.BaseBranch)}
+		return []string{fmt.Sprintf("SHA рабочей ветки %s не сохранён, нужна интеграция и новые проверки", branch)}
 	}
 	return []string{fmt.Sprintf("база продвинулась, нужна интеграция и новые проверки: сохранён %s, текущий HEAD %s %s",
-		saved.BaseSHA, current.BaseBranch, current.BaseSHA)}
+		saved.BaseSHA, branch, current)}
 }
 
 // underAny reports whether the file is one of the paths or lies below one of them.

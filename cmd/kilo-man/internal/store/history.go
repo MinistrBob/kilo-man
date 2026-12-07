@@ -272,6 +272,32 @@ func (s *Store) IssuedCalls(ctx context.Context, attemptID int64, stage, role st
 	return count, nil
 }
 
+// Calls returns the calls of the role the attempt has, oldest first, or ErrNotFound when it
+// has none.
+func (s *Store) Calls(ctx context.Context, attemptID int64, role string) ([]Call, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at
+		FROM calls WHERE attempt_id = ? AND role = ? ORDER BY id`, attemptID, role)
+	if err != nil {
+		return nil, fmt.Errorf("чтение вызовов роли %s попытки %d: %w", role, attemptID, err)
+	}
+	defer rows.Close()
+	var calls []Call
+	for rows.Next() {
+		call, err := scanCall(rows)
+		if err != nil {
+			return nil, fmt.Errorf("чтение вызовов роли %s попытки %d: %w", role, attemptID, err)
+		}
+		calls = append(calls, call)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("чтение вызовов роли %s попытки %d: %w", role, attemptID, err)
+	}
+	if len(calls) == 0 {
+		return nil, fmt.Errorf("попытка %d, роль %s: %w", attemptID, role, ErrNotFound)
+	}
+	return calls, nil
+}
+
 // SavePullRequest stores the pull request of the attempt or updates it with the HEAD GitHub
 // reported last. Observing the same pull request again updates its record.
 func (s *Store) SavePullRequest(ctx context.Context, pull PullRequest) error {
@@ -476,11 +502,12 @@ func (s *Store) Remarks(ctx context.Context, attemptID int64) ([]Remark, error) 
 }
 
 // migrate brings a database created by the former schema to the current one: the attempts get
-// their stage, and an attempt that has none starts in the developing stage. The pull requests
-// get the commit of the base branch.
+// their stage and the body of their issue, and an attempt that has none starts in the developing
+// stage. The pull requests get the commit of the base branch.
 func migrate(db *sql.DB) error {
 	for _, column := range []struct{ table, name string }{
-		{"attempts", "stage"}, {"attempts", "reason"}, {"attempts", "sha"}, {"pull_requests", "base_sha"},
+		{"attempts", "stage"}, {"attempts", "reason"}, {"attempts", "sha"}, {"attempts", "issue_body"},
+		{"pull_requests", "base_sha"},
 	} {
 		present, err := hasColumn(db, column.table, column.name)
 		if err != nil {
