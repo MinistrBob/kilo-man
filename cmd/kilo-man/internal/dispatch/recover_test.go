@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/runner"
@@ -720,4 +721,198 @@ func TestRecoverKeepsTheStateWhileTheExecutorOrGitHubFails(t *testing.T) {
 				len(after), len(before), len(f.gh.labeled), len(f.roles.commands))
 		}
 	})
+}
+
+func TestRecheckReturnsTheAttemptFromTheHumanOnceTheStopIsConfirmed(t *testing.T) {
+	for _, tc := range []struct {
+		stage, role string
+		prepare     func(f *fixture)
+	}{
+		{stage: store.StageRework, role: runner.RoleDeveloper, prepare: func(f *fixture) {
+			f.openPull(headA)
+			f.step()
+			f.failOn(headA, commentA)
+		}},
+		{stage: store.StageReviewing, role: runner.RoleReviewer, prepare: func(f *fixture) {
+			f.openPull(headA)
+			f.step()
+			if _, err := f.st.SetStage(context.Background(), f.attempt.ID, store.StageReviewing,
+				"обязательный CI успешен", headA, 0, ""); err != nil {
+				f.t.Fatalf("SetStage(reviewing) error = %v", err)
+			}
+		}},
+	} {
+		t.Run(tc.stage, func(t *testing.T) {
+			f := newFixture(t, 0)
+			ctx := context.Background()
+			tc.prepare(f)
+			slot, err := f.st.TakeSlot(ctx, f.attempt.ID, 1)
+			if err != nil {
+				t.Fatalf("TakeSlot() error = %v", err)
+			}
+			interrupted := f.interrupt(tc.role)
+			f.roles.recheckErr = fmt.Errorf("попытка %d: %w: контейнер вызова %d продолжает работать",
+				f.attempt.ID, store.ErrCallActive, interrupted.ID)
+			if _, err := f.d.Recover(ctx, f.task.ID); err != nil {
+				t.Fatalf("Recover() error = %v", err)
+			}
+			f.expectStage(store.StageNeedsHuman, headA, "не подтверждена")
+			if held, err := f.st.Slot(ctx, f.attempt.ID); err != nil || held != slot {
+				t.Errorf("Slot() в needs-human = %+v, %v; want удержанный %+v", held, err, slot)
+			}
+			count := len(events(t, f))
+			commands := len(f.roles.commands)
+
+			// Оператор остановил нужный контейнер. Снятие метки отказано: исполнитель уже подтвердил
+			// остановку и освободил слот, но попытка остаётся в needs-human без изменений.
+			f.roles.recheckErr = nil
+			f.gh.removeErr = fmt.Errorf("issue %s#11: %w", repo, github.ErrUnauthorized)
+			if _, err := f.d.Recheck(ctx, f.task.ID); !errors.Is(err, github.ErrUnauthorized) {
+				t.Fatalf("Recheck() при отказе GitHub error = %v; want %v", err, github.ErrUnauthorized)
+			}
+			f.expectStage(store.StageNeedsHuman, headA, "не подтверждена")
+			if len(events(t, f)) != count || len(f.roles.commands) != commands || len(f.gh.labels) != 1 {
+				t.Errorf("после отказа GitHub записей %d (было %d), команд %d (было %d), меток %d; want без изменений",
+					len(events(t, f)), count, len(f.roles.commands), commands, len(f.gh.labels))
+			}
+			f.gh.removeErr = nil
+
+			// Повторная сверка по запросу оператора завершает возврат: вызов не сверяется второй раз,
+			// метка снята, попытка возвращается в прежнюю стадию.
+			f.trace = nil
+			result, err := f.d.Recheck(ctx, f.task.ID)
+			if err != nil {
+				t.Fatalf("Recheck() error = %v", err)
+			}
+			if result.SHA != headA || result.Stage == store.StageNeedsHuman {
+				t.Errorf("Recheck() = %+v; want возврат из needs-human на %s", result, headA)
+			}
+			for _, request := range f.trace {
+				if request == "executor: check of the call" {
+					t.Errorf("запросы = %q; want без сверки вызова: остановка уже подтверждена исполнителем", f.trace)
+				}
+			}
+			if _, err := f.st.Slot(ctx, f.attempt.ID); !errors.Is(err, store.ErrNotFound) {
+				t.Errorf("Slot() после подтверждения = %v; want %v: слот освобождён исполнителем", err, store.ErrNotFound)
+			}
+			if len(f.gh.unlabeled) != 1 || f.gh.unlabeled[0] != 11 || len(f.gh.removed) != 1 ||
+				f.gh.removed[0] != store.LabelNeedsHuman || len(f.gh.labels) != 0 {
+				t.Errorf("снятия = %v %v, меток %v; want %s снята с issue 11", f.gh.unlabeled, f.gh.removed,
+					f.gh.labels, store.LabelNeedsHuman)
+			}
+			if len(f.roles.commands) != commands || f.interruptions(interrupted.ID) != 1 {
+				t.Errorf("команд %d (было %d), записей о прерывании %d; want без выдачи и без дублирования",
+					len(f.roles.commands), commands, f.interruptions(interrupted.ID))
+			}
+			after := events(t, f)
+			if len(after) != count+1 {
+				t.Fatalf("Events() = %d записей (было %d); want одна запись возврата", len(after), count)
+			}
+			returned := after[count]
+			if returned.Kind != "" || returned.SHA != headA {
+				t.Errorf("запись возврата = %+v; want обычная запись на %s", returned, headA)
+			}
+			if tc.stage == store.StageRework && returned.CallID != interrupted.ID {
+				t.Errorf("запись возврата = %+v; want с вызовом %d", returned, interrupted.ID)
+			}
+			if tc.stage == store.StageReviewing && (returned.CallID != 0 || returned.Stage != store.StageWaitingReview) {
+				t.Errorf("запись возврата = %+v; want ожидание ревью без вызова: на ревью следует запуску reviewer",
+					returned)
+			}
+
+			// Следующий штатный шаг продолжает работу — как продолжение, без новой записи о прерывании.
+			if tc.stage == store.StageRework {
+				if result.Stage != store.StageRework || !strings.Contains(result.Reason, "повторная сверка подтвердила остановку") {
+					t.Errorf("Recheck() = %+v; want возврат в rework с причиной сверки", result)
+				}
+				continued := f.step()
+				if continued.Stage != store.StageRework || len(f.roles.commands) != commands+1 ||
+					f.roles.commands[commands].Role != runner.RoleDeveloper {
+					t.Errorf("Step() = %+v, роли %q; want продолжение доработки", continued, f.rolesOfCommands())
+				}
+				if issued, err := f.st.IssuedCalls(ctx, f.attempt.ID, store.StageRework, runner.RoleDeveloper); err != nil || issued != 1 {
+					t.Errorf("IssuedCalls(rework, developer) = %d, %v; want 1: продолжение не расходует предел", issued, err)
+				}
+				if last := events(t, f); last[len(last)-1].Kind != store.EventResume {
+					t.Errorf("журнал в конце = %+v; want запись о продолжении", last)
+				}
+			} else {
+				// На ревью следует фактическому запуску reviewer: возврат ждёт его, шаг запускает.
+				if result.Stage != store.StageWaitingReview || !strings.Contains(result.Reason, "reviewer будет запущен заново") {
+					t.Errorf("Recheck() = %+v; want ожидание запуска reviewer", result)
+				}
+				started := f.step()
+				if started.Stage != store.StageReviewing || len(f.roles.commands) != commands+1 ||
+					f.roles.commands[commands].Role != runner.RoleReviewer ||
+					!strings.Contains(f.roles.commands[commands].Message, "HEAD: "+headA) {
+					t.Errorf("Step() = %+v, роли %q; want запуск reviewer на %s", started, f.rolesOfCommands(), headA)
+				}
+			}
+			if got := f.interruptions(interrupted.ID); got != 1 {
+				t.Errorf("записей о прерывании после продолжения = %d; want 1", got)
+			}
+		})
+	}
+}
+
+func TestRecheckIsForTheUnconfirmedStopOnly(t *testing.T) {
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	f.openPull(headA)
+	f.step()
+	// Ожидание человека по другой причине — вопрос владельца в пункте вердикта.
+	const question = "новое | NEEDS-HUMAN | повторять ли выдачу?"
+	fail := verdictBlock(Fail, headA, question)
+	delete(f.gh.ci, headA)
+	f.publishComment(commentA, "IC_AAAA", reviewer, fail, func(call store.Call) time.Time { return call.StartedAt })
+	f.roles.nextOutput = reviewerOutput(fail, commentA)
+	f.step()
+	f.expectStage(store.StageNeedsHuman, headA, "повторять ли выдачу?")
+	count := len(events(t, f))
+
+	if _, err := f.d.Recheck(ctx, f.task.ID); !errors.Is(err, ErrNoInterruptedCall) {
+		t.Errorf("Recheck() error = %v; want %v: вопрос владельца не является неподтверждённой остановкой", err, ErrNoInterruptedCall)
+	}
+	if len(events(t, f)) != count || len(f.gh.unlabeled) != 0 || len(f.gh.labels) != 1 || len(f.roles.commands) != 2 {
+		t.Errorf("после Recheck() записей %d (было %d), снятий %d, меток %d, команд %d; want без изменений",
+			len(events(t, f)), count, len(f.gh.unlabeled), len(f.gh.labels), len(f.roles.commands))
+	}
+}
+
+func TestStepChecksTheUnconfirmedCallBeforeAnythingElse(t *testing.T) {
+	f := newFixture(t, 0)
+	f.openPull(headA)
+	f.step()
+	f.failOn(headA, commentA)
+	f.interrupt(runner.RoleDeveloper)
+	f.openPull(headB)
+	f.trace = nil
+
+	// Штатный шаг сначала сверяет: не выдаёт роль вслепую и не ставит needs-human.
+	result := f.step()
+	if result.Stage != store.StageWaitingPRCI || result.SHA != headB || len(f.roles.commands) != 2 ||
+		len(f.gh.labeled) != 0 {
+		t.Errorf("Step() = %+v, команд %d, меток %d; want сверка с сохранением B без выдачи и метки",
+			result, len(f.roles.commands), len(f.gh.labeled))
+	}
+	if want := strings.Join([]string{"executor: check of the call", "github: pull request"}, " > "); strings.Join(f.trace, " > ") != want {
+		t.Errorf("порядок запросов = %q; want %q", f.trace, want)
+	}
+	f.expectStage(store.StageWaitingPRCI, headB, headB)
+
+	// Когда сверка не подтвердила остановку — needs-human, как и прежде.
+	refused := newFixture(t, 0)
+	refused.openPull(headA)
+	refused.step()
+	refused.failOn(headA, commentA)
+	refused.interrupt(runner.RoleDeveloper)
+	refused.openPull(headB)
+	refused.roles.recheckErr = fmt.Errorf("попытка %d: %w: контейнер вызова продолжает работать",
+		refused.attempt.ID, store.ErrCallActive)
+	blocked := refused.step()
+	if blocked.Stage != store.StageNeedsHuman || blocked.SHA != headA || !strings.Contains(blocked.Reason, "не подтверждена") ||
+		len(refused.roles.commands) != 2 || len(refused.gh.labels) != 1 {
+		t.Errorf("Step() без подтверждения = %+v, команд %d, меток %d; want needs-human с причиной и без выдачи",
+			blocked, len(refused.roles.commands), len(refused.gh.labels))
+	}
 }

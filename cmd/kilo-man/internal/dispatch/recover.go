@@ -83,6 +83,7 @@ func (d *Dispatcher) unsettled(ctx context.Context, attempt store.Attempt) (stor
 	switch attempt.Stage {
 	case store.StageDeveloping, store.StageRework:
 	case store.StageNeedsHuman:
+		// The entry of the wait names the call, with or without an entry of its own.
 		waited, err := d.waitedCall(ctx, attempt)
 		if errors.Is(err, ErrNoInterruptedCall) {
 			return store.Call{}, false, nil
@@ -90,7 +91,7 @@ func (d *Dispatcher) unsettled(ctx context.Context, attempt store.Attempt) (stor
 		if err != nil {
 			return store.Call{}, false, err
 		}
-		role = waited.Role
+		return waited, false, nil
 	default:
 		return store.Call{}, false, nil
 	}
@@ -115,18 +116,29 @@ func (d *Dispatcher) unsettled(ctx context.Context, attempt store.Attempt) (stor
 }
 
 // waitedCall returns the call the attempt waits for the human for: the one the last entry of
-// the needs-human stage names.
+// the needs-human stage names, as long as the journal says the restart interrupted it. A wait
+// for another reason, such as a question for the owner, names no such call.
 func (d *Dispatcher) waitedCall(ctx context.Context, attempt store.Attempt) (store.Call, error) {
 	events, err := d.store.Events(ctx, attempt.ID)
 	if err != nil {
 		return store.Call{}, err
 	}
+	var waited int64
 	for i := len(events) - 1; i >= 0; i-- {
 		if events[i].Stage != store.StageNeedsHuman {
 			break
 		}
 		if events[i].CallID > 0 {
-			return d.store.Call(ctx, events[i].CallID)
+			waited = events[i].CallID
+			break
+		}
+	}
+	if waited == 0 {
+		return store.Call{}, ErrNoInterruptedCall
+	}
+	for _, event := range events {
+		if event.Kind == store.EventInterrupt && event.CallID == waited {
+			return d.store.Call(ctx, waited)
 		}
 	}
 	return store.Call{}, ErrNoInterruptedCall

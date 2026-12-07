@@ -22,7 +22,7 @@ import (
 const checkSpecUsage = "kilo-man check-spec --repo <репозиторий> --path <путь в Git> --ref <ссылка> --accepted <SHA>\n"
 const connectUsage = "kilo-man connect --repo <репозиторий> --path <путь в Git> --ref <ссылка> --accepted <SHA> --github <owner/name> --issue <номер>\n"
 const runUsage = "kilo-man run --db <база SQLite> --task <id> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --role <роль> --model <модель> --timeout <длительность> --message <текст>\n"
-const dispatchUsage = "kilo-man dispatch --db <база SQLite> --task <id> --github <owner/name> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --spec <ссылка> --checks <имена через запятую> --reviewer <учётная запись> --model <модель> [--base <ветка ТП>] [--timeout <длительность>] [--reworks <предел>] [--kilo <путь>] [--slots <предел>]\n"
+const dispatchUsage = "kilo-man dispatch --db <база SQLite> --task <id> --github <owner/name> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --spec <ссылка> --checks <имена через запятую> --reviewer <учётная запись> --model <модель> [--base <ветка ТП>] [--timeout <длительность>] [--reworks <предел>] [--kilo <путь>] [--slots <предел>] [--recover | --recheck]\n"
 const usage = "kilo-man — координатор разработки\n\nkilo-man [--help]\n" + checkSpecUsage + connectUsage + runUsage + dispatchUsage
 
 // githubAPIEnv overrides the GitHub REST API base URL.
@@ -243,7 +243,9 @@ func (l localRoles) Recheck(ctx context.Context, call store.Call) (store.Call, e
 
 // runDispatch performs one step of the dispatcher for the task. The result goes to stdout as
 // JSON with the stage, the reason and the HEAD; a failed step leaves the attempt where it
-// stood and names the cause on stderr.
+// stood and names the cause on stderr. With --recover the step is the check of the attempt
+// after a restart of the coordinator, with --recheck its repetition on request of the operator;
+// both issue no role.
 func runDispatch(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("dispatch", flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -263,10 +265,17 @@ func runDispatch(args []string, stdout, stderr io.Writer) int {
 	reworks := flags.Int("reworks", 0, "предел доработок задачи, по умолчанию 3")
 	kilo := flags.String("kilo", "kilo", "путь к Kilo CLI")
 	slots := flags.Int("slots", 1, "общий предел одновременно работающих агентов")
+	recover := flags.Bool("recover", false, "сверить попытку после перезапуска КМ до повторной выдачи")
+	recheck := flags.Bool("recheck", false, "повторить сверку вызова без подтверждения остановки по запросу оператора")
 	if err := flags.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
 		}
+		return 2
+	}
+	if *recover && *recheck {
+		fmt.Fprintln(stderr, "Укажите --recover или --recheck, но не оба вместе.")
+		flags.Usage()
 		return 2
 	}
 	names := checkNames(*checks)
@@ -298,9 +307,16 @@ func runDispatch(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	result, err := dispatcher.Step(context.Background(), *task)
+	lead, what, undone := dispatcher.Step, "Шаг", "не выполнен"
+	if *recover || *recheck {
+		lead, what, undone = dispatcher.Recheck, "Сверка", "не выполнена"
+		if *recover {
+			lead = dispatcher.Recover
+		}
+	}
+	result, err := lead(context.Background(), *task)
 	if err != nil {
-		fmt.Fprintf(stderr, "Шаг диспетчера не выполнен, прежнее состояние сохранено: %v.\n", err)
+		fmt.Fprintf(stderr, "%s диспетчера %s, прежнее состояние сохранено: %v.\n", what, undone, err)
 		return 1
 	}
 	if err := json.NewEncoder(stdout).Encode(result); err != nil {
