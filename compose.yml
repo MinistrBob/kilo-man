@@ -100,19 +100,29 @@ services:
     volumes:
       - ${KILO_MAN_COORDINATOR_DATA:?}:/data/km:ro
       - ${KILO_MAN_SECRETS_DIR:?}/web.passwd:/run/kilo-man/web.passwd:ro
-    networks: [internal]
+    # Только в сети панели: контейнеры вызовов ролей из kilo-man_internal сюда не достают.
+    networks: [panel]
 
   # Точка входа панели: HTTPS с самоподписанным сертификатом (tls internal) и вход по учётным
   # данным владельца. Caddy принимает только bcrypt-хэш, поэтому хэш считается при старте из
-  # того же файла web.passwd, что читает сервис web: пароль хранится один раз, вне Git. $$
-  # в Compose даёт буквальный $ для sh. Публикуется только ${KILO_MAN_WEB_LISTEN}:8443.
+  # того же файла web.passwd, что читает сервис web: пароль хранится один раз, вне Git, и уходит
+  # caddy hash-password через stdin, а не аргументом командной строки. $$ в Compose даёт
+  # буквальный $ для sh. Публикуется только ${KILO_MAN_WEB_LISTEN}:8443.
   entry:
     image: ${KILO_MAN_CADDY_IMAGE:-caddy:2.8.4}
     restart: unless-stopped
     entrypoint: ["/bin/sh", "-c"]
-    command: >-
-      export KILO_MAN_WEB_PASSWORD_HASH="$$(caddy hash-password --plaintext "$$(cat /run/kilo-man/web.passwd)")";
-      exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+    # Сценарий — один элемент списка, одним аргументом sh -c: строковый command Compose разбил
+    # по пробелам, и оболочка получила бы только первое слово.
+    command:
+      - |-
+        export KILO_MAN_WEB_PASSWORD_HASH="$$(printf '%s\n' "$$(cat /run/kilo-man/web.passwd)" | caddy hash-password)"
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+    # .env служит только для подстановки в этот файл; в контейнер переменные передаёт environment,
+    # иначе Caddyfile развернёт {$KILO_MAN_WEB_HOST} в пустую строку.
+    environment:
+      KILO_MAN_WEB_HOST: ${KILO_MAN_WEB_HOST:?}
+      KILO_MAN_WEB_USER: ${KILO_MAN_WEB_USER:?}
     ports:
       - "${KILO_MAN_WEB_LISTEN:-127.0.0.1}:8443:443"
     volumes:
@@ -120,16 +130,15 @@ services:
       - ${KILO_MAN_SECRETS_DIR:?}/web.passwd:/run/kilo-man/web.passwd:ro
       - caddy_data:/data
       - caddy_config:/config
-    # К панели — по внутренней сети; публикация порта и исходящие соединения — через edge.
-    networks: [internal, edge]
+    networks: [panel]
 
 networks:
-  # Внутренняя сеть Compose: координатор, панель и исполнители. Порты наружу не публикуются,
+  # Внутренняя сеть Compose: координатор и исполнители. Порты наружу не публикуются,
   # исходящие соединения исполнителя к GitHub и провайдеру модели остаются.
   internal:
     name: kilo-man_internal
-  # Сеть точки входа панели: только сервис entry, для публикации 8443 на хосте.
-  edge: {}
+  # Сеть панели: web и entry. Контейнеры вызовов ролей в ней отсутствуют; 8443 публикует entry.
+  panel: {}
 
 volumes:
   # Удостоверение локального ЦС Caddy и сертификат панели переживают пересоздание контейнера.

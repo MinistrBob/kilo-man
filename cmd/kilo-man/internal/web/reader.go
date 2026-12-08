@@ -165,35 +165,45 @@ type Overview struct {
 	Tasks      []TaskRow
 }
 
-// Reader reads the stored state of the coordinator for the owner. It writes nothing.
+// Reader reads the stored state of the coordinator for the owner through the source, on
+// every request anew. It writes nothing.
 type Reader struct {
-	store     *store.Store
+	source    *Source
 	slotLimit int
 	now       func() time.Time
 }
 
-// New returns the reader of the store with the common limit of the slots, the flag --slots of
+// New returns the reader of the source with the common limit of the slots, the flag --slots of
 // the dispatcher. now is the clock of the reader, time.Now when nil.
-func New(st *store.Store, slotLimit int, now func() time.Time) *Reader {
+func New(source *Source, slotLimit int, now func() time.Time) *Reader {
 	if slotLimit < 1 {
 		slotLimit = 1
 	}
 	if now == nil {
 		now = time.Now
 	}
-	return &Reader{store: st, slotLimit: slotLimit, now: now}
+	return &Reader{source: source, slotLimit: slotLimit, now: now}
 }
 
 // Overview returns the state of the project for the owner: the sync with GitHub, the active
 // milestone, the slots, the current runs and the tasks the filter selects.
 func (r *Reader) Overview(ctx context.Context, filter Filter) (Overview, error) {
+	var overview Overview
+	err := r.source.read(func(st *store.Store) (err error) {
+		overview, err = r.overview(ctx, st, filter)
+		return err
+	})
+	return overview, err
+}
+
+func (r *Reader) overview(ctx context.Context, st *store.Store, filter Filter) (Overview, error) {
 	overview := Overview{Filter: filter, Slots: Slots{Limit: r.slotLimit}, Milestones: []string{},
 		Runs: []Run{}, Tasks: []TaskRow{}}
 	var err error
-	if overview.Sync, err = r.sync(ctx); err != nil {
+	if overview.Sync, err = r.sync(ctx, st); err != nil {
 		return Overview{}, err
 	}
-	slots, err := r.store.Slots(ctx)
+	slots, err := st.Slots(ctx)
 	if err != nil {
 		return Overview{}, err
 	}
@@ -201,13 +211,13 @@ func (r *Reader) Overview(ctx context.Context, filter Filter) (Overview, error) 
 	if free := r.slotLimit - len(slots); free > 0 {
 		overview.Slots.Free = free
 	}
-	tasks, err := r.store.Tasks(ctx)
+	tasks, err := st.Tasks(ctx)
 	if err != nil {
 		return Overview{}, err
 	}
 	var newest time.Time
 	for _, task := range tasks {
-		where, err := r.progress(ctx, task.ID)
+		where, err := r.progress(ctx, st, task.ID)
 		if err != nil {
 			return Overview{}, err
 		}
@@ -227,12 +237,12 @@ func (r *Reader) Overview(ctx context.Context, filter Filter) (Overview, error) 
 	if filter.Milestone != "" {
 		overview.Milestone = filter.Milestone
 	}
-	calls, err := r.store.ActiveCalls(ctx)
+	calls, err := st.ActiveCalls(ctx)
 	if err != nil {
 		return Overview{}, err
 	}
 	for _, call := range calls {
-		run, err := r.run(ctx, call)
+		run, err := r.run(ctx, st, call)
 		if err != nil {
 			return Overview{}, err
 		}
@@ -244,16 +254,25 @@ func (r *Reader) Overview(ctx context.Context, filter Filter) (Overview, error) 
 // Card returns the task with its active attempt for the owner, or store.ErrNotFound. A task
 // without an attempt has the queue for its stage and nothing else.
 func (r *Reader) Card(ctx context.Context, taskID int64) (Card, error) {
-	task, err := r.store.TaskByID(ctx, taskID)
+	var card Card
+	err := r.source.read(func(st *store.Store) (err error) {
+		card, err = r.card(ctx, st, taskID)
+		return err
+	})
+	return card, err
+}
+
+func (r *Reader) card(ctx context.Context, st *store.Store, taskID int64) (Card, error) {
+	task, err := st.TaskByID(ctx, taskID)
 	if err != nil {
 		return Card{}, err
 	}
 	card := Card{TaskID: task.ID, Number: task.Number, Title: task.Title, URL: task.URL,
 		Milestone: milestoneOf(task.Body), Checks: []Observation{}, Events: []Event{}, Calls: []Run{}}
-	if card.Sync, err = r.sync(ctx); err != nil {
+	if card.Sync, err = r.sync(ctx, st); err != nil {
 		return Card{}, err
 	}
-	attempt, err := r.store.ActiveAttempt(ctx, task.ID)
+	attempt, err := st.ActiveAttempt(ctx, task.ID)
 	if errors.Is(err, store.ErrNotFound) {
 		return card, nil
 	}
@@ -261,7 +280,7 @@ func (r *Reader) Card(ctx context.Context, taskID int64) (Card, error) {
 		return Card{}, err
 	}
 	card.Stage, card.Reason, card.SHA, card.MergeSHA = attempt.Stage, attempt.Reason, attempt.SHA, attempt.MergeSHA
-	saved, err := r.store.PullRequest(ctx, attempt.ID)
+	saved, err := st.PullRequest(ctx, attempt.ID)
 	if err == nil {
 		card.Pull = &Pull{Number: saved.Number, URL: saved.URL, HeadBranch: saved.HeadBranch,
 			BaseBranch: saved.BaseBranch, HeadSHA: saved.HeadSHA, BaseSHA: saved.BaseSHA}
@@ -269,14 +288,14 @@ func (r *Reader) Card(ctx context.Context, taskID int64) (Card, error) {
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return Card{}, err
 	}
-	checks, err := r.store.Checks(ctx, attempt.ID)
+	checks, err := st.Checks(ctx, attempt.ID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return Card{}, err
 	}
 	for _, check := range checks {
 		card.Checks = append(card.Checks, observation(check, task.URL))
 	}
-	events, err := r.store.Events(ctx, attempt.ID)
+	events, err := st.Events(ctx, attempt.ID)
 	if err == nil {
 		for _, event := range events {
 			card.Events = append(card.Events, Event{ID: event.ID, Stage: event.Stage, Reason: event.Reason,
@@ -285,12 +304,12 @@ func (r *Reader) Card(ctx context.Context, taskID int64) (Card, error) {
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return Card{}, err
 	}
-	calls, err := r.store.AttemptCalls(ctx, attempt.ID)
+	calls, err := st.AttemptCalls(ctx, attempt.ID)
 	if err != nil {
 		return Card{}, err
 	}
 	for _, call := range calls {
-		run, err := r.run(ctx, call)
+		run, err := r.run(ctx, st, call)
 		if err != nil {
 			return Card{}, err
 		}
@@ -303,8 +322,8 @@ func (r *Reader) Card(ctx context.Context, taskID int64) (Card, error) {
 // not completed counts as in progress within syncWindow and as interrupted after it. The stage
 // and the SHA are the last known ones while a sync is in progress, after a failure, before the
 // first successful sync and until the first successful sync after a start of the coordinator.
-func (r *Reader) sync(ctx context.Context) (Sync, error) {
-	marks, err := r.store.Freshness(ctx)
+func (r *Reader) sync(ctx context.Context, st *store.Store) (Sync, error) {
+	marks, err := st.Freshness(ctx)
 	if err != nil {
 		return Sync{}, err
 	}
@@ -336,8 +355,8 @@ type progress struct {
 }
 
 // progress returns where the task stands, zero values for a task without an attempt.
-func (r *Reader) progress(ctx context.Context, taskID int64) (progress, error) {
-	attempt, err := r.store.ActiveAttempt(ctx, taskID)
+func (r *Reader) progress(ctx context.Context, st *store.Store, taskID int64) (progress, error) {
+	attempt, err := st.ActiveAttempt(ctx, taskID)
 	if errors.Is(err, store.ErrNotFound) {
 		return progress{}, nil
 	}
@@ -345,12 +364,12 @@ func (r *Reader) progress(ctx context.Context, taskID int64) (progress, error) {
 		return progress{}, err
 	}
 	where := progress{changed: attempt.CreatedAt, stage: attempt.Stage, reason: attempt.Reason, sha: attempt.SHA}
-	if events, err := r.store.Events(ctx, attempt.ID); err == nil && len(events) > 0 {
+	if events, err := st.Events(ctx, attempt.ID); err == nil && len(events) > 0 {
 		where.changed = events[len(events)-1].CreatedAt
 	} else if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return progress{}, err
 	}
-	if pull, err := r.store.PullRequest(ctx, attempt.ID); err == nil {
+	if pull, err := st.PullRequest(ctx, attempt.ID); err == nil {
 		where.pull, where.pullURL = pull.Number, pull.URL
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return progress{}, err
@@ -359,12 +378,12 @@ func (r *Reader) progress(ctx context.Context, taskID int64) (progress, error) {
 }
 
 // run returns the call with the task it was made for.
-func (r *Reader) run(ctx context.Context, call store.Call) (Run, error) {
-	attempt, err := r.store.Attempt(ctx, call.AttemptID)
+func (r *Reader) run(ctx context.Context, st *store.Store, call store.Call) (Run, error) {
+	attempt, err := st.Attempt(ctx, call.AttemptID)
 	if err != nil {
 		return Run{}, err
 	}
-	task, err := r.store.TaskByID(ctx, attempt.TaskID)
+	task, err := st.TaskByID(ctx, attempt.TaskID)
 	if err != nil {
 		return Run{}, err
 	}

@@ -193,14 +193,20 @@ func writeJSON(w http.ResponseWriter, model any) {
 	_ = json.NewEncoder(w).Encode(model)
 }
 
-// failed answers why a page could not be built: a task that does not exist is 404, a storage
-// that cannot be read is 503 with the cause.
+// failed answers why a page could not be built: a task that does not exist is 404; a database
+// of a former schema and a storage that cannot be opened are 503 with the cause and the next
+// step. The panel keeps running and tries again on the next request.
 func failed(w http.ResponseWriter, err error) {
-	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalid) {
+	switch {
+	case errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalid):
 		http.Error(w, "Задача отсутствует", http.StatusNotFound)
-		return
+	case errors.Is(err, store.ErrSchema):
+		http.Error(w, err.Error()+". Панель читает базу и не обновляет схему: запустите координатор этой версии, "+
+			"он дополнит схему, и обновите страницу.", http.StatusServiceUnavailable)
+	default:
+		http.Error(w, "База недоступна: "+err.Error()+". Панель повторит открытие при следующем запросе; "+
+			"если координатор остановлен, запустите его.", http.StatusServiceUnavailable)
 	}
-	http.Error(w, "Хранилище недоступно: "+err.Error(), http.StatusServiceUnavailable)
 }
 
 // shortSHA shortens a commit to the prefix GitHub shows.

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
 
@@ -25,6 +26,41 @@ func webPassword(t *testing.T, password string) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+// freeAddress returns an address that was free a moment ago.
+func freeAddress(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := listener.Addr().String()
+	listener.Close()
+	return address
+}
+
+// awaitPanel requests the page until the panel answers on the address.
+func awaitPanel(t *testing.T, address string, credentials bool) *http.Response {
+	t.Helper()
+	client := &http.Client{Timeout: 5 * time.Second}
+	for start := time.Now(); ; {
+		request, err := http.NewRequest(http.MethodGet, "http://"+address+"/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if credentials {
+			request.SetBasicAuth("owner", "secret")
+		}
+		response, err := client.Do(request)
+		if err == nil {
+			return response
+		}
+		if time.Since(start) > 10*time.Second {
+			t.Fatalf("панель не отвечает на %s: %v", address, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 func TestWebRefusesToStartWithoutCredentials(t *testing.T) {
@@ -52,6 +88,7 @@ func TestWebRefusesToStartWithoutCredentials(t *testing.T) {
 		{"--db", db, "--listen", "127.0.0.1:0", "--user", "owner", "--password-file", absent},
 		{"--db", db, "--listen", "127.0.0.1:0", "--user", "owner", "--password-file", webPassword(t, "\n")},
 		{"--db", db, "--listen", "127.0.0.1:0", "--user", "", "--password-file", password},
+		{"--db", db, "--listen", "127.0.0.1:0", "--user", "a:b", "--password-file", password},
 	} {
 		var stdout, stderr bytes.Buffer
 		if code := run(append([]string{"web"}, args...), &stdout, &stderr); code != 2 || stdout.Len() != 0 ||
@@ -64,66 +101,73 @@ func TestWebRefusesToStartWithoutCredentials(t *testing.T) {
 		!strings.Contains(stderr.String(), "--password-file") {
 		t.Errorf("web --help = %d, stdout = %q, stderr = %q; want 0 и справка с --password-file", code, stdout.String(), stderr.String())
 	}
-
-	// Хранилище недоступно: причина в stderr, код 1, сервис не слушает.
-	var stderrClosed bytes.Buffer
-	missing := []string{"--db", filepath.Join(t.TempDir(), "absent", "km.sqlite"), "--listen", "127.0.0.1:0",
-		"--user", "owner", "--password-file", password}
-	if code := serveWeb(context.Background(), missing, io.Discard, &stderrClosed); code != 1 ||
-		!strings.Contains(stderrClosed.String(), "Хранилище недоступно") {
-		t.Errorf("web без базы = %d, stderr = %q; want 1 и причину", code, stderrClosed.String())
-	}
 }
 
 func TestWebServesTheStoredStateUntilStopped(t *testing.T) {
 	db, reserved := reservedTask(t)
 	password := webPassword(t, "secret\n")
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	address := listener.Addr().String()
-	listener.Close()
+	address := freeAddress(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	service := startService(func(stderr *syncBuffer) int {
 		return serveWeb(ctx, []string{"--db", db, "--listen", address, "--user", "owner",
 			"--password-file", password}, io.Discard, stderr)
 	})
 	awaitText(t, service.stderr, "Панель слушает")
-	client := &http.Client{Timeout: 5 * time.Second}
-	open := func(credentials bool) (*http.Response, error) {
-		request, err := http.NewRequest(http.MethodGet, "http://"+address+"/", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if credentials {
-			request.SetBasicAuth("owner", "secret")
-		}
-		return client.Do(request)
-	}
-	var page *http.Response
-	for start := time.Now(); page == nil; {
-		response, err := open(true)
-		if err == nil {
-			page = response
-			break
-		}
-		if time.Since(start) > 10*time.Second {
-			t.Fatalf("панель не отвечает на %s: %v", address, err)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	body, err := io.ReadAll(page.Body)
+	page := awaitPanel(t, address, true)
+	body, _ := io.ReadAll(page.Body)
 	page.Body.Close()
 	if page.StatusCode != http.StatusOK || !strings.Contains(string(body), "#"+strconv.Itoa(reserved.Task.Number)) ||
 		!strings.Contains(string(body), `<meta http-equiv="refresh" content="20">`) {
 		t.Errorf("GET / = %d, %s; want 200 с задачей и автообновлением", page.StatusCode, body)
 	}
-	if denied, err := open(false); err != nil || denied.StatusCode != http.StatusUnauthorized {
-		if err == nil {
-			denied.Body.Close()
-		}
-		t.Errorf("GET / без входа = %v, %v; want 401", denied, err)
+	denied := awaitPanel(t, address, false)
+	denied.Body.Close()
+	if denied.StatusCode != http.StatusUnauthorized {
+		t.Errorf("GET / без входа = %d; want 401", denied.StatusCode)
+	}
+	if code := service.stop(t, cancel); code != 0 {
+		t.Errorf("web завершился с кодом %d; want 0 после отмены", code)
+	}
+}
+
+// The panel outlives a database that is not readable yet: it answers 503 with the cause, keeps
+// running and answers with the stored state once the coordinator has opened the database.
+func TestWebAnswers503UntilTheCoordinatorOpensTheDatabase(t *testing.T) {
+	absent := filepath.Join(t.TempDir(), "later", "km.sqlite")
+	password := webPassword(t, "secret\n")
+	address := freeAddress(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	service := startService(func(stderr *syncBuffer) int {
+		return serveWeb(ctx, []string{"--db", absent, "--listen", address, "--user", "owner",
+			"--password-file", password}, io.Discard, stderr)
+	})
+	awaitText(t, service.stderr, "База недоступна")
+	unavailable := awaitPanel(t, address, true)
+	body, err := io.ReadAll(unavailable.Body)
+	unavailable.Body.Close()
+	if unavailable.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(body), "запустите его") {
+		t.Errorf("GET / без базы = %d, %s; want 503 с причиной", unavailable.StatusCode, body)
+	}
+
+	// Координатор открывает базу: следующий запрос панели отвечает сохранённым состоянием.
+	if err := os.MkdirAll(filepath.Dir(absent), 0700); err != nil {
+		t.Fatal(err)
+	}
+	coordinator, err := store.Open(absent)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	reserved, err := coordinator.Reserve(context.Background(), github.Issue{RepoID: "R", IssueID: "I_9",
+		Number: 9, Title: "Один слот", Body: "Тело", URL: "https://github.com/example/tp/issues/9"}, 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	coordinator.Close()
+	page := awaitPanel(t, address, true)
+	body, err = io.ReadAll(page.Body)
+	page.Body.Close()
+	if page.StatusCode != http.StatusOK || !strings.Contains(string(body), "#"+strconv.Itoa(reserved.Task.Number)) {
+		t.Errorf("GET / после создания базы = %d, %s; want 200 с задачей", page.StatusCode, body)
 	}
 	if code := service.stop(t, cancel); code != 0 {
 		t.Errorf("web завершился с кодом %d; want 0 после отмены", code)

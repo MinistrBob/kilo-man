@@ -23,15 +23,20 @@ type Auth struct {
 
 // NewAuth returns the credentials from the name and the file with the password. The file holds
 // the password on one line; the line break at its end is dropped. An empty name or password,
-// or a file that cannot be read, is ErrCredentials.
+// a colon in the name, or a file that cannot be read, is ErrCredentials.
 func NewAuth(user, passwordFile string) (*Auth, error) {
 	content, err := os.ReadFile(passwordFile)
 	if err != nil {
 		return nil, fmt.Errorf("%w: файл пароля %s: %v", ErrCredentials, passwordFile, err)
 	}
 	password := strings.TrimRight(string(content), "\r\n")
-	if user == "" || password == "" {
+	switch {
+	case user == "" || password == "":
 		return nil, fmt.Errorf("%w: имя и пароль должны быть заполнены, файл пароля %s", ErrCredentials, passwordFile)
+	case strings.Contains(user, ":"):
+		// The credentials travel as «name:password»: a colon in the name would split them
+		// differently and let another pair of them in.
+		return nil, fmt.Errorf("%w: имя владельца не должно содержать двоеточия, получено %q", ErrCredentials, user)
 	}
 	return &Auth{sum: sha256.Sum256([]byte(user + ":" + password))}, nil
 }

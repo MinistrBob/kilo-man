@@ -144,8 +144,8 @@ E="--docker /var/run/docker.sock --executor-image $KILO_MAN_EXECUTOR_IMAGE --exe
 
 Сервисы Compose:
 
-- **web.** Образ координатора: `kilo-man web --db /data/km/km.sqlite --listen :8080 --user <имя> --password-file /run/kilo-man/web.passwd --slots <предел>`. Каталог данных смонтирован только для чтения: панель открывает базу соединением чтения и работает одновременно с координатором. Только внутренняя сеть `kilo-man_internal`, портов наружу нет. Без имени или пароля сервис не стартует.
-- **entry.** `caddy` фиксированной версии (`KILO_MAN_CADDY_IMAGE`) с `deploy/Caddyfile`: `tls internal` — самоподписанный сертификат локального ЦС Caddy, `basic_auth` по учётным данным владельца, `reverse_proxy web:8080`. Наружу публикуется только `${KILO_MAN_WEB_LISTEN}:8443` (порт 443 контейнера).
+- **web.** Образ координатора: `kilo-man web --db /data/km/km.sqlite --listen :8080 --user <имя> --password-file /run/kilo-man/web.passwd --slots <предел>`. Каталог данных смонтирован только для чтения: на каждый запрос панель открывает базу соединением чтения и закрывает его, схему не мигрирует. Только в сети `panel` вместе с `entry`, портов наружу нет. Без имени или пароля сервис не стартует; если база недоступна, он остаётся работать и отвечает 503 с причиной.
+- **entry.** `caddy` фиксированной версии (`KILO_MAN_CADDY_IMAGE`) с `deploy/Caddyfile`: `tls internal` — самоподписанный сертификат локального ЦС Caddy, `basic_auth` по учётным данным владельца, `reverse_proxy web:8080`. Наружу публикуется только `${KILO_MAN_WEB_LISTEN}:8443` (порт 443 контейнера). `KILO_MAN_WEB_HOST` и `KILO_MAN_WEB_USER` попадают в контейнер через `environment`: `.env` сама по себе нужна лишь для подстановок в `compose.yml`. bcrypt-хэш для `basic_auth` считается при старте из `web.passwd`, пароль уходит `caddy hash-password` через stdin.
 
 Маршруты панели: `/` — обзор со списком задач (`?milestone=` и `?stage=` фильтруют), `/tasks/<id>` — карточка с историей; те же модели отдаются как JSON по `/state.json` и `/tasks/<id>/state.json`. Все они требуют входа.
 
@@ -161,22 +161,30 @@ printf '%s\n' '<пароль владельца>' > "$KILO_MAN_SECRETS_DIR/web.p
 ### Вход владельца
 
 1. Заполни в `.env`: `KILO_MAN_WEB_HOST` — домен или IP ВМ, для доступа по туннелю `localhost`; `KILO_MAN_WEB_USER`; `KILO_MAN_WEB_LISTEN` — адрес на хосте, по умолчанию `127.0.0.1` (панель видна только с ВМ); `KILO_MAN_SLOTS` — общий предел слотов, как у флага `--slots` команды `dispatch`.
-2. Запусти сервисы: `docker compose up -d web entry`. Панель стартует раньше координатора и без отметок сверки показывает сохранённые карточку и историю с пометкой «последние известные».
+2. Запусти сначала координатор этой версии, затем панель: `docker compose up -d coordinator`, затем `docker compose up -d web entry`. Панель не мигрирует базу: на базе прежней схемы она отвечает 503 с причиной, пока координатор не дополнит схему; до первой успешной сверки стадия и SHA помечены как последние известные.
 3. Открой `https://<KILO_MAN_WEB_HOST>:8443`. Браузер предупредит о самоподписанном сертификате: корневой сертификат локального ЦС можно забрать из контейнера и добавить в доверенные (`docker compose cp entry:/data/caddy/pki/authorities/local/root.crt ./kilo-man-root.crt`). При `KILO_MAN_WEB_LISTEN=127.0.0.1` пробрось порт туннелем (`ssh -N -L 8443:127.0.0.1:8443 <ВМ>`) и открой `https://localhost:8443`.
-4. Войди под `KILO_MAN_WEB_USER` с паролем из `web.passwd`. Без входа страницы и JSON отвечают 401. После пересоздания контейнеров (`docker compose up -d --force-recreate coordinator web entry`) панель сразу показывает прежний PR и историю, а до первой успешной сверки помечает стадию и SHA как последние известные.
+4. Войди под `KILO_MAN_WEB_USER` с паролем из `web.passwd`. Без входа страницы и JSON отвечают 401. После пересоздания контейнеров (`docker compose up -d --force-recreate coordinator web entry`) панель показывает прежний PR и историю, а до первой успешной сверки помечает стадию и SHA как последние известные.
+
+Панель зависит от координатора: на каталоге, смонтированном только для чтения, она сама не создаёт служебные файлы WAL. Если база не открывается — координатор остановлен и закрыл её, панель запущена раньше координатора или база прежней схемы, — панель отвечает 503 с причиной («База недоступна … запустите его» либо «база создана прежней схемой … запустите координатор этой версии»), остаётся работать и читает базу со следующего запроса после старта координатора: страница перечитается в пределах 20 секунд.
 
 ### Проверки панели на стенде
 
 ```sh
 docker compose config --quiet
+docker compose up -d coordinator
 docker compose up -d web entry
 docker compose ps
+docker inspect "$(docker compose ps -q entry)" --format '{{json .Config.Cmd}} {{json .Config.Env}}'
 docker compose logs --tail=20 web entry
 curl -sk -o /dev/null -w '%{http_code}\n' https://localhost:8443/
 curl -sk -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd)" https://localhost:8443/ | grep -o 'Активная веха'
+docker compose stop coordinator
+curl -sk -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd)" -o /dev/null -w '%{http_code}\n' https://localhost:8443/
+docker inspect "$(docker compose ps -q web)" --format '{{.State.Status}} {{.RestartCount}}'
+docker compose start coordinator
 ```
 
-Ожидается: `config` молчит; `web` пишет «Панель слушает :8080», `entry` — сертификат для `KILO_MAN_WEB_HOST`; без входа — `401`, со входом — строка «Активная веха». Секретов, полного вывода ролей и пути к их логам в страницах нет: `curl -sk -u … https://localhost:8443/tasks/<id> | grep -c '/var/log/kilo-man'` даёт `0`. Если панель отвечает 503 после восстановления базы из копии без файлов `-wal` и `-shm`, запусти координатор один раз — он восстановит служебные файлы (заметка [docs/dev/panel-entry-and-readonly-store.md](dev/panel-entry-and-readonly-store.md)).
+Ожидается: `config` молчит; у `entry` `Cmd` — одна строка с `export` и `exec caddy run`, в окружении — `KILO_MAN_WEB_HOST` и `KILO_MAN_WEB_USER`; `web` пишет «Панель слушает :8080», `entry` — сертификат для `KILO_MAN_WEB_HOST`; без входа — `401`, со входом — строка «Активная веха». При остановленном координаторе панель отвечает `200`, пока база читается, либо `503` с «База недоступна … запустите его» — сервис остаётся `running` без перезапусков, а после `start coordinator` следующий запрос даёт `200`. Секретов, полного вывода ролей и пути к их логам в страницах нет: `curl -sk -u … https://localhost:8443/tasks/<id> | grep -c '/var/log/kilo-man'` даёт `0`. То же 503 с причиной — на базе прежней схемы и на базе, восстановленной из копии без файлов `-wal` и `-shm`: запусти координатор этой версии, он дополнит схему и создаст служебные файлы (заметка [docs/dev/panel-entry-and-readonly-store.md](dev/panel-entry-and-readonly-store.md)).
 
 ## Результаты проверки на стенде
 

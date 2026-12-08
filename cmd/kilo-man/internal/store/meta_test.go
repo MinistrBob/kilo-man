@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -115,28 +116,15 @@ func TestDatabaseBeforeMetaOpensAndReadOnlyNeverWrites(t *testing.T) {
 		t.Fatalf("close former database: %v", err)
 	}
 
-	// Панель открывает прежнюю базу чтением: задачи читаются, отметок нет, запись отвергается.
-	readonly, err := OpenReadonly(path)
-	if err != nil {
-		t.Fatalf("OpenReadonly() прежней базы error = %v", err)
+	// Соединение чтения прежнюю базу не обновляет: оно отказывает с ErrSchema и причиной —
+	// панель отвечает 503, пока координатор этой версии не откроет базу.
+	refused, err := OpenReadonly(path)
+	if !errors.Is(err, ErrSchema) || refused != nil || !strings.Contains(err.Error(), "attempts") {
+		t.Errorf("OpenReadonly() прежней базы = %v, %v; want nil и %v с именем недостающей части", refused, err, ErrSchema)
 	}
 	ctx := context.Background()
-	tasks, err := readonly.Tasks(ctx)
-	if err != nil || len(tasks) != 1 || tasks[0].Number != 15 || tasks[0].Title != "Панель" {
-		t.Errorf("Tasks() = %+v, %v; want прежняя задача", tasks, err)
-	}
-	if got, err := readonly.Freshness(ctx); err != nil || got != (Freshness{}) {
-		t.Errorf("Freshness() прежней схемы = %+v, %v; want нулевые отметки без ошибки", got, err)
-	}
-	if _, err := readonly.SaveTask(ctx, issue("R", "I_2", 16, "Вторая")); err == nil ||
-		!strings.Contains(err.Error(), "readonly") {
-		t.Errorf("SaveTask() в соединении чтения error = %v; want отказ записи", err)
-	}
-	if err := readonly.Close(); err != nil {
-		t.Fatalf("Close() error = %v", err)
-	}
 
-	// Координатор открывает ту же базу: таблица отметок добавляется и работает.
+	// Координатор открывает ту же базу: таблицы и столбцы добавляются и работают.
 	coordinator, err := Open(path)
 	if err != nil {
 		t.Fatalf("Open() прежней базы error = %v", err)
@@ -149,25 +137,76 @@ func TestDatabaseBeforeMetaOpensAndReadOnlyNeverWrites(t *testing.T) {
 		t.Errorf("Freshness() после обновления = %+v, %v; want время успешной сверки", got, err)
 	}
 
-	// Файл чтения создаётся при записи координатора и читается соединением чтения при живом
-	// писателе; несуществующий файл соединением чтения не создаётся.
+	// После обновления соединение чтения читает прежнюю задачу при живом писателе и
+	// отказывает в записи; несуществующий файл соединением чтения не создаётся.
 	live, err := OpenReadonly(path)
 	if err != nil {
-		t.Fatalf("OpenReadonly() при живом писателе error = %v", err)
+		t.Fatalf("OpenReadonly() после обновления error = %v", err)
 	}
 	defer live.Close()
+	tasks, err := live.Tasks(ctx)
+	if err != nil || len(tasks) != 1 || tasks[0].Number != 15 || tasks[0].Title != "Панель" {
+		t.Errorf("Tasks() = %+v, %v; want прежняя задача", tasks, err)
+	}
 	if got, err := live.Freshness(ctx); err != nil || got.LastOK.IsZero() {
 		t.Errorf("Freshness() при живом писателе = %+v, %v; want время успешной сверки", got, err)
+	}
+	if _, err := live.SaveTask(ctx, issue("R", "I_2", 16, "Вторая")); err == nil ||
+		!strings.Contains(err.Error(), "readonly") {
+		t.Errorf("SaveTask() в соединении чтения error = %v; want отказ записи", err)
 	}
 	if err := live.SyncStarted(ctx); err == nil || !strings.Contains(err.Error(), "readonly") {
 		t.Errorf("SyncStarted() в соединении чтения error = %v; want отказ записи", err)
 	}
 	absent := filepath.Join(t.TempDir(), "absent", "km.sqlite")
-	if got, err := OpenReadonly(absent); err == nil {
+	if got, err := OpenReadonly(absent); err == nil || errors.Is(err, ErrSchema) {
 		got.Close()
-		t.Errorf("OpenReadonly() без файла = %+v; want ошибка", got)
+		t.Errorf("OpenReadonly() без файла = %+v, %v; want ошибка открытия, не схемы", got, err)
 	}
 	if _, err := OpenReadonly(""); err == nil {
 		t.Errorf("OpenReadonly(\"\") = nil; want ошибка")
 	}
+}
+
+func TestSchemaWithoutMigratedColumnsIsRefusedByName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kilo-man.db")
+	coordinator, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	if err := coordinator.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	former, err := sql.Open("sqlite", "file:"+path+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	// Прежняя схема: без столбцов, которые добавляет миграция, и без таблицы отметок.
+	for _, statement := range []string{`DROP INDEX IF EXISTS events_interrupt`, `DROP TABLE meta`,
+		`ALTER TABLE events DROP COLUMN kind`, `ALTER TABLE pull_requests DROP COLUMN base_sha`,
+		`ALTER TABLE attempts DROP COLUMN merge_sha`} {
+		if _, err := former.Exec(statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	if err := former.Close(); err != nil {
+		t.Fatalf("close database: %v", err)
+	}
+	refused, err := OpenReadonly(path)
+	if !errors.Is(err, ErrSchema) || refused != nil || !strings.Contains(err.Error(), "attempts.merge_sha") ||
+		!strings.Contains(err.Error(), "координатор") {
+		t.Errorf("OpenReadonly() без столбца миграции = %v, %v; want nil и %v с именем столбца", refused, err, ErrSchema)
+	}
+
+	// Координатор этой версии дополняет схему: соединение чтения открывается.
+	migrated, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open() после усечения error = %v", err)
+	}
+	t.Cleanup(func() { migrated.Close() })
+	live, err := OpenReadonly(path)
+	if err != nil {
+		t.Fatalf("OpenReadonly() после миграции error = %v", err)
+	}
+	live.Close()
 }

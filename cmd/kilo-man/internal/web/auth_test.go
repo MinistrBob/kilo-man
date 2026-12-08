@@ -55,18 +55,20 @@ func TestAuthComparesTheCredentialsOfTheOwner(t *testing.T) {
 		t.Errorf("allows(чуть иное имя) = true; want false")
 	}
 
-	// Без имени или пароля, с нечитаемым файлом панель не стартует.
+	// Без имени или пароля, с двоеточием в имени, с нечитаемым файлом панель не стартует.
 	for _, tc := range []struct {
 		name     string
 		user     string
 		password string
 	}{
 		{name: "no name", user: "", password: writePassword(t, "пароль\n")},
+		{name: "colon in name", user: "a:b", password: writePassword(t, "c\n")},
 		{name: "empty password", user: "owner", password: writePassword(t, "\n")},
 		{name: "absent file", user: "owner", password: filepath.Join(t.TempDir(), "absent", "web.passwd")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got, err := NewAuth(tc.user, tc.password); !errors.Is(err, ErrCredentials) || got != nil {
+			got, err := NewAuth(tc.user, tc.password)
+			if !errors.Is(err, ErrCredentials) || got != nil {
 				t.Errorf("NewAuth() = %v, %v; want nil и %v", got, err, ErrCredentials)
 			}
 		})

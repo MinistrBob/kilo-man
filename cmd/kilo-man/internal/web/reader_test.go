@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -26,11 +27,18 @@ const (
 // plan is the body of an issue the plan of the milestone M1 published.
 const plan = "<!-- kilo-man-plan:M1 -->\n\n## Цель\n\nПоказать стадию задачи.\n"
 
-// fixedStore fills a database with the state the tests read. Task 15 waits for the checks of its
-// pull request after an interrupted and continued rework and has a running call of the reviewer;
-// the stopped call of the developer carries the data that must not reach the owner. Task 16 is
-// merged and waits for the checks of the push to develop on the commit of the merge. Task 17
-// Task 17 has no milestone and holds no slot: two of the three slots are busy.
+// hostile is markup inside the data of the coordinator: a page shows it as text and never as
+// a tag.
+const hostile = " <script>alert(1)</script>"
+
+// title15 is the title of the issue of task 15 and wait15 the reason of its wait, both with
+// the markup.
+const (
+	title15 = "Задача 15" + hostile
+	wait15  = "новый цикл проверок: HEAD " + head + hostile
+)
+
+// fixedStore fills a database with the state the tests read and returns it with its path.
 func fixedStore(t *testing.T) (*store.Store, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "kilo-man.db")
@@ -39,18 +47,38 @@ func fixedStore(t *testing.T) (*store.Store, string) {
 		t.Fatalf("store.Open() error = %v", err)
 	}
 	t.Cleanup(func() { st.Close() })
+	fillStore(t, st)
+	return st, path
+}
+
+// fillStore is the fixed state. Task 15 waits for the checks of its pull request after an
+// interrupted and continued rework and has a running call of the reviewer; the stopped call of
+// the developer carries the data that must not reach the owner. Task 16 is merged and waits for
+// the checks of the push to develop on the commit of the merge. Task 17 has no milestone and
+// holds no slot: two of the three slots are busy. Task 18 is only connected: no attempt was
+// ever reserved for it, so it stands in the queue.
+func fillStore(t *testing.T, st *store.Store) {
+	t.Helper()
 	ctx := context.Background()
 	reserve := func(number int, body string) store.Reservation {
 		t.Helper()
+		title := "Задача " + strconv.Itoa(number)
+		if number == 15 {
+			title = title15
+		}
 		link := "https://github.com/example/tp/issues/" + strconv.Itoa(number)
 		reserved, err := st.Reserve(ctx, github.Issue{RepoID: "R", IssueID: "I_" + strconv.Itoa(number), Number: number,
-			Title: "Задача " + strconv.Itoa(number), Body: body, URL: link}, 3)
+			Title: title, Body: body, URL: link}, 3)
 		if err != nil {
 			t.Fatalf("Reserve(%d) error = %v", number, err)
 		}
 		return reserved
 	}
 	waiting, merged, plain := reserve(15, plan), reserve(16, plan), reserve(17, "Без вехи")
+	if _, err := st.SaveTask(ctx, github.Issue{RepoID: "R", IssueID: "I_18", Number: 18,
+		Title: "Подключена, но не выдана", Body: "Тело", URL: "https://github.com/example/tp/issues/18"}); err != nil {
+		t.Fatalf("SaveTask(18) error = %v", err)
+	}
 	savePull := func(reserved store.Reservation, number int, branch string) {
 		t.Helper()
 		link := "https://github.com/example/tp/pull/" + strconv.Itoa(number)
@@ -78,8 +106,7 @@ func fixedStore(t *testing.T) (*store.Store, string) {
 	if _, err := st.Resume(ctx, attempt, "", "доработка 1 продолжена, HEAD PR не изменился", "", lost.ID, "developer"); err != nil {
 		t.Fatalf("Resume() error = %v", err)
 	}
-	if _, err := st.SetStage(ctx, attempt, store.StageWaitingPRCI, "новый цикл проверок: HEAD "+head, head,
-		lost.ID, "developer"); err != nil {
+	if _, err := st.SetStage(ctx, attempt, store.StageWaitingPRCI, wait15, head, lost.ID, "developer"); err != nil {
 		t.Fatalf("SetStage(waiting-pr-ci) error = %v", err)
 	}
 	if err := st.SaveCheck(ctx, store.Check{AttemptID: attempt, Number: 35, Repo: "example/tp",
@@ -103,12 +130,26 @@ func fixedStore(t *testing.T) (*store.Store, string) {
 	if err := st.ReleaseSlot(ctx, plain.Attempt.ID); err != nil {
 		t.Fatalf("ReleaseSlot(17) error = %v", err)
 	}
-	return st, path
+}
+
+// readerOf returns the reader of the database at path with the limit of three slots.
+func readerOf(path string) *Reader {
+	return New(NewSource(path), 3, nil)
+}
+
+// syncOf returns the freshness the reader computes from the database now.
+func syncOf(t *testing.T, reader *Reader) Sync {
+	t.Helper()
+	overview, err := reader.Overview(context.Background(), Filter{})
+	if err != nil {
+		t.Fatalf("Overview() error = %v", err)
+	}
+	return overview.Sync
 }
 
 func TestOverviewReadsTheStoredState(t *testing.T) {
-	st, _ := fixedStore(t)
-	overview, err := New(st, 3, nil).Overview(context.Background(), Filter{})
+	_, path := fixedStore(t)
+	overview, err := readerOf(path).Overview(context.Background(), Filter{})
 	if err != nil {
 		t.Fatalf("Overview() error = %v", err)
 	}
@@ -123,16 +164,16 @@ func TestOverviewReadsTheStoredState(t *testing.T) {
 		t.Errorf("Slots = %+v; want 3, занято 2, свободно 1", overview.Slots)
 	}
 	if len(overview.Runs) != 1 || overview.Runs[0].Role != "reviewer" || overview.Runs[0].State != store.CallActive ||
-		overview.Runs[0].Number != 15 || overview.Runs[0].Title != "Задача 15" || overview.Runs[0].TaskID != 1 ||
+		overview.Runs[0].Number != 15 || overview.Runs[0].Title != title15 || overview.Runs[0].TaskID != 1 ||
 		overview.Runs[0].CallID != 2 || overview.Runs[0].StartedAt.IsZero() || !overview.Runs[0].FinishedAt.IsZero() {
 		t.Errorf("Runs = %+v; want работающий вызов reviewer задачи 15", overview.Runs)
 	}
-	if len(overview.Tasks) != 3 {
-		t.Fatalf("Tasks = %+v; want три задачи", overview.Tasks)
+	if len(overview.Tasks) != 4 {
+		t.Fatalf("Tasks = %+v; want четыре задачи", overview.Tasks)
 	}
-	first, second, third := overview.Tasks[0], overview.Tasks[1], overview.Tasks[2]
+	first, second, third, connected := overview.Tasks[0], overview.Tasks[1], overview.Tasks[2], overview.Tasks[3]
 	if first.Number != 15 || first.URL != "https://github.com/example/tp/issues/15" || first.Milestone != "M1" ||
-		first.Stage != store.StageWaitingPRCI || first.Reason != "новый цикл проверок: HEAD "+head || first.SHA != head ||
+		first.Stage != store.StageWaitingPRCI || first.Reason != wait15 || first.SHA != head ||
 		first.Pull != 35 || first.PullURL != "https://github.com/example/tp/pull/35" || first.ChangedAt.IsZero() {
 		t.Errorf("задача 15 = %+v; want ожидание CI в PR с PR #35", first)
 	}
@@ -142,11 +183,15 @@ func TestOverviewReadsTheStoredState(t *testing.T) {
 	if third.Stage != store.StageDeveloping || third.Milestone != "" || third.Pull != 0 || third.ChangedAt.IsZero() {
 		t.Errorf("задача 17 = %+v; want выполнение без вехи и PR", third)
 	}
+	if connected.Number != 18 || connected.Stage != "" || connected.Pull != 0 || !connected.ChangedAt.IsZero() ||
+		connected.TaskID != 4 || connected.Title != "Подключена, но не выдана" {
+		t.Errorf("задача 18 = %+v; want задача без попытки в очереди", connected)
+	}
 }
 
 func TestOverviewFiltersByMilestoneAndStage(t *testing.T) {
-	st, _ := fixedStore(t)
-	reader := New(st, 3, nil)
+	_, path := fixedStore(t)
+	reader := readerOf(path)
 	for _, tc := range []struct {
 		name   string
 		filter Filter
@@ -155,7 +200,8 @@ func TestOverviewFiltersByMilestoneAndStage(t *testing.T) {
 		{name: "milestone", filter: Filter{Milestone: "M1"}, want: []int{15, 16}},
 		{name: "stage after merge", filter: Filter{Stage: store.StageTargetCI}, want: []int{16}},
 		{name: "stage in pull request", filter: Filter{Stage: store.StageWaitingPRCI}, want: []int{15}},
-		{name: "stage without attempt", filter: Filter{Stage: Queue}, want: []int{}},
+		{name: "stage developing", filter: Filter{Stage: store.StageDeveloping}, want: []int{17}},
+		{name: "stage without attempt", filter: Filter{Stage: Queue}, want: []int{18}},
 		{name: "both", filter: Filter{Milestone: "M1", Stage: store.StageWaitingPRCI}, want: []int{15}},
 		{name: "unknown milestone", filter: Filter{Milestone: "M2"}, want: []int{}},
 	} {
@@ -180,15 +226,15 @@ func TestOverviewFiltersByMilestoneAndStage(t *testing.T) {
 }
 
 func TestCardShowsTheAttemptWithItsHistoryAndChecks(t *testing.T) {
-	st, _ := fixedStore(t)
-	reader := New(st, 3, nil)
+	_, path := fixedStore(t)
+	reader := readerOf(path)
 	ctx := context.Background()
 	card, err := reader.Card(ctx, 1)
 	if err != nil {
 		t.Fatalf("Card(15) error = %v", err)
 	}
-	if card.Number != 15 || card.Title != "Задача 15" || card.URL != "https://github.com/example/tp/issues/15" ||
-		card.Milestone != "M1" || card.Stage != store.StageWaitingPRCI || card.Reason != "новый цикл проверок: HEAD "+head ||
+	if card.Number != 15 || card.Title != title15 || card.URL != "https://github.com/example/tp/issues/15" ||
+		card.Milestone != "M1" || card.Stage != store.StageWaitingPRCI || card.Reason != wait15 ||
 		card.SHA != head || card.MergeSHA != "" || card.BaseBranch != "develop" {
 		t.Errorf("Card(15) = %+v; want задача 15 в ожидании CI в PR на HEAD PR", card)
 	}
@@ -220,8 +266,7 @@ func TestCardShowsTheAttemptWithItsHistoryAndChecks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Marshal(card) error = %v", err)
 	}
-	for _, secret := range []string{"/var/log/kilo-man/call-1.log", "ses_secret_1", "mark-1", "mark-2",
-		"секретный текст ошибки"} {
+	for _, secret := range []string{"/var/log/kilo-man/call-1.log", "ses_secret_1", "mark-1", "mark-2", "<script>"} {
 		if strings.Contains(string(shown), secret) {
 			t.Errorf("карточка содержит %q: %s", secret, shown)
 		}
@@ -245,6 +290,10 @@ func TestCardShowsTheAttemptWithItsHistoryAndChecks(t *testing.T) {
 	if err != nil || plain.Stage != store.StageDeveloping || plain.Pull != nil || len(plain.Checks) != 0 {
 		t.Errorf("Card(17) = %+v, %v; want выполнение без PR и CI", plain, err)
 	}
+	connected, err := reader.Card(ctx, 4)
+	if err != nil || connected.Stage != "" || connected.Pull != nil || len(connected.Events) != 0 || len(connected.Calls) != 0 {
+		t.Errorf("Card(18) = %+v, %v; want задача без попытки", connected, err)
+	}
 	if _, err := reader.Card(ctx, 999); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("Card(999) error = %v; want %v", err, store.ErrNotFound)
 	}
@@ -254,18 +303,10 @@ func TestCardShowsTheAttemptWithItsHistoryAndChecks(t *testing.T) {
 }
 
 func TestSyncMarksReadAsFreshness(t *testing.T) {
-	st, _ := fixedStore(t)
-	reader := New(st, 3, nil)
+	st, path := fixedStore(t)
+	reader := readerOf(path)
 	ctx := context.Background()
-	sync := func() Sync {
-		t.Helper()
-		got, err := reader.sync(ctx)
-		if err != nil {
-			t.Fatalf("sync() error = %v", err)
-		}
-		return got
-	}
-	if got := sync(); got.Syncing || !got.LastOK.IsZero() || got.Failure != nil || !got.LastKnown {
+	if got := syncOf(t, reader); got.Syncing || !got.LastOK.IsZero() || got.Failure != nil || !got.LastKnown {
 		t.Errorf("свежесть без отметок = %+v; want последних известных данных без сверки", got)
 	}
 
@@ -276,13 +317,13 @@ func TestSyncMarksReadAsFreshness(t *testing.T) {
 	if err := st.SyncStarted(ctx); err != nil {
 		t.Fatalf("SyncStarted() error = %v", err)
 	}
-	if got := sync(); !got.Syncing || !got.LastOK.IsZero() || got.Failure != nil || !got.LastKnown {
+	if got := syncOf(t, reader); !got.Syncing || !got.LastOK.IsZero() || got.Failure != nil || !got.LastKnown {
 		t.Errorf("свежесть во время сверки = %+v; want сверка в ходу и последние известные", got)
 	}
 	if err := st.SyncSucceeded(ctx); err != nil {
 		t.Fatalf("SyncSucceeded() error = %v", err)
 	}
-	ok := sync()
+	ok := syncOf(t, reader)
 	if ok.Syncing || ok.LastOK.IsZero() || ok.Failure != nil || ok.LastKnown {
 		t.Errorf("свежесть после успеха = %+v; want время успеха и подтверждённые сведения", ok)
 	}
@@ -294,14 +335,14 @@ func TestSyncMarksReadAsFreshness(t *testing.T) {
 	if err := st.SyncFailed(ctx, "GitHub недоступен: статус 503"); err != nil {
 		t.Fatalf("SyncFailed() error = %v", err)
 	}
-	if got := sync(); got.Syncing || !got.LastKnown || got.Failure == nil || got.Failure.Cause != "GitHub недоступен: статус 503" ||
-		got.Failure.At.IsZero() || !got.LastOK.Equal(ok.LastOK) {
+	if got := syncOf(t, reader); got.Syncing || !got.LastKnown || got.Failure == nil ||
+		got.Failure.Cause != "GitHub недоступен: статус 503" || got.Failure.At.IsZero() || !got.LastOK.Equal(ok.LastOK) {
 		t.Errorf("свежесть после сбоя = %+v; want устаревшие данные, отметка сбоя и прежнее время успеха", got)
 	}
 	if err := st.SyncSucceeded(ctx); err != nil {
 		t.Fatalf("SyncSucceeded() после сбоя error = %v", err)
 	}
-	if got := sync(); got.Failure != nil || got.LastKnown || !got.LastOK.After(ok.LastOK) {
+	if got := syncOf(t, reader); got.Failure != nil || got.LastKnown || !got.LastOK.After(ok.LastOK) {
 		t.Errorf("свежесть после нового успеха = %+v; want сбой снят", got)
 	}
 
@@ -310,13 +351,13 @@ func TestSyncMarksReadAsFreshness(t *testing.T) {
 	if err := st.CoordinatorStarted(ctx); err != nil {
 		t.Fatalf("CoordinatorStarted() после успеха error = %v", err)
 	}
-	if got := sync(); !got.LastKnown || got.Syncing || got.Failure != nil {
+	if got := syncOf(t, reader); !got.LastKnown || got.Syncing || got.Failure != nil {
 		t.Errorf("свежесть после перезапуска = %+v; want последние известные без сверки в ходу", got)
 	}
 	if err := st.SyncSucceeded(ctx); err != nil {
 		t.Fatalf("SyncSucceeded() после перезапуска error = %v", err)
 	}
-	if got := sync(); got.LastKnown {
+	if got := syncOf(t, reader); got.LastKnown {
 		t.Errorf("свежесть после первой сверки перезапуска = %+v; want подтверждённые сведения", got)
 	}
 
@@ -328,22 +369,64 @@ func TestSyncMarksReadAsFreshness(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Freshness() error = %v", err)
 	}
-	if got := New(st, 3, time.Now).syncOf(t); !got.Syncing || !got.LastKnown {
+	if got := syncOf(t, New(NewSource(path), 3, time.Now)); !got.Syncing || !got.LastKnown {
 		t.Errorf("свежесть в окне сверки = %+v; want сверка в ходу", got)
 	}
-	late := New(st, 3, func() time.Time { return time.Now().Add(syncWindow + time.Minute) })
-	if got := late.syncOf(t); got.Syncing || got.Failure == nil || got.Failure.Cause != interrupted ||
+	late := New(NewSource(path), 3, func() time.Time { return time.Now().Add(syncWindow + time.Minute) })
+	if got := syncOf(t, late); got.Syncing || got.Failure == nil || got.Failure.Cause != interrupted ||
 		!got.Failure.At.Equal(marks.SyncStarted) || !got.LastKnown {
 		t.Errorf("свежесть после окна сверки = %+v; want сверка прервана в %s", got, marks.SyncStarted)
 	}
 }
 
-// syncOf returns the freshness of the store the reader reads.
-func (r *Reader) syncOf(t *testing.T) Sync {
-	t.Helper()
-	got, err := r.sync(context.Background())
-	if err != nil {
-		t.Fatalf("sync() error = %v", err)
+// A database of the former schema is refused with the cause until the coordinator of this
+// version opens it: the panel does not migrate it.
+func TestFormerSchemaIsRefusedUntilTheCoordinatorMigrates(t *testing.T) {
+	_, path := fixedStore(t)
+	stripColumns(t, path)
+	reader := readerOf(path)
+	_, err := reader.Overview(context.Background(), Filter{})
+	if !errors.Is(err, store.ErrSchema) || !strings.Contains(err.Error(), "attempts.merge_sha") ||
+		!strings.Contains(err.Error(), "координатор") {
+		t.Errorf("Overview() прежней схемы error = %v; want %v с именем столбца и указанием на координатора", err, store.ErrSchema)
 	}
-	return got
+	if _, err := reader.Card(context.Background(), 1); !errors.Is(err, store.ErrSchema) {
+		t.Errorf("Card(15) прежней схемы error = %v; want %v", err, store.ErrSchema)
+	}
+
+	// Координатор открывает базу: схема дополняется, следующий запрос читается.
+	coordinator, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("store.Open() прежней базы error = %v", err)
+	}
+	coordinator.Close()
+	overview, err := reader.Overview(context.Background(), Filter{})
+	if err != nil || len(overview.Tasks) != 4 {
+		t.Errorf("Overview() после миграции = %+v, %v; want четыре задачи", overview.Tasks, err)
+	}
+}
+
+// A database that is not there yet is refused with the cause and read once the coordinator
+// has created it: the source opens it anew on every request.
+func TestSourceReadsOnceTheCoordinatorOpensTheDatabase(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "later")
+	path := filepath.Join(dir, "km.sqlite")
+	reader := readerOf(path)
+	_, err := reader.Overview(context.Background(), Filter{})
+	if err == nil || errors.Is(err, store.ErrSchema) || !strings.Contains(err.Error(), "unable to open database file") {
+		t.Errorf("Overview() без базы error = %v; want ошибка открытия", err)
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	coordinator, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	fillStore(t, coordinator)
+	coordinator.Close()
+	overview, err := reader.Overview(context.Background(), Filter{})
+	if err != nil || len(overview.Tasks) != 4 || overview.Milestone != "M1" {
+		t.Errorf("Overview() после создания базы = %+v, %v; want обзор с вехой M1", overview.Tasks, err)
+	}
 }

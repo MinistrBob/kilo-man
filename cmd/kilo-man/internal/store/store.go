@@ -219,7 +219,8 @@ func Open(path string) (*Store, error) {
 // OpenReadonly opens the database at path for reading only: the file is not created, the
 // tables of a former schema are not added, and every write fails. The panel of the owner reads
 // the stored state this way, apart from the coordinator that writes it. A database that cannot
-// be read is an error.
+// be read is an error; a database of a former schema is ErrSchema, since only the coordinator
+// of the current version brings it to the current one.
 func OpenReadonly(path string) (*Store, error) {
 	if path == "" {
 		return nil, fmt.Errorf("%w: путь к базе пуст", ErrInvalid)
@@ -230,10 +231,9 @@ func OpenReadonly(path string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("база %s: %w", path, err)
 	}
-	var objects int
-	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master`).Scan(&objects); err != nil {
+	if err := checkSchema(db); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("база %s: %w", path, err)
+		return nil, fmt.Errorf("база %s: %w; запустите координатор этой версии, панель базу не обновляет", path, err)
 	}
 	return &Store{db: db}, nil
 }

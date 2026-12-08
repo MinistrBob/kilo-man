@@ -478,10 +478,11 @@ func runWeb(args []string, stdout, stderr io.Writer) int {
 	return serveWeb(ctx, args, stdout, stderr)
 }
 
-// serveWeb parses the flags, opens the database for reading only and serves the panel over
-// listen until ctx ends. The panel needs the credentials of the owner: without a name, without
-// a readable password or with an empty one the service does not start. A database that cannot
-// be read is reported and ends the service with 1.
+// serveWeb parses the flags and serves the panel over listen until ctx ends. The panel needs
+// the credentials of the owner: without a name, without a readable password or with an empty
+// one the service does not start. The database is opened for reading only on every request: a
+// database that cannot be opened is reported, the panel answers 503 with the cause and tries
+// again on the next request.
 func serveWeb(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("web", flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -508,13 +509,13 @@ func serveWeb(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		flags.Usage()
 		return 2
 	}
-	st, err := store.OpenReadonly(*db)
-	if err != nil {
-		fmt.Fprintf(stderr, "Хранилище недоступно: %v\n", err)
-		return 1
+	source := web.NewSource(*db)
+	if err := source.Available(); err != nil {
+		// The service stays: the panel answers 503 with the cause and opens the database
+		// again on every request, as soon as the coordinator makes it readable.
+		fmt.Fprintf(stderr, "База недоступна: %v; панель отвечает 503 и повторит открытие при следующем запросе\n", err)
 	}
-	defer st.Close()
-	server := &http.Server{Addr: *listen, Handler: web.Handler(web.New(st, *slots, nil), auth),
+	server := &http.Server{Addr: *listen, Handler: web.Handler(web.New(source, *slots, nil), auth),
 		ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
