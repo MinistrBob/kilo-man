@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/dispatch"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
@@ -631,6 +632,108 @@ func TestDispatch(t *testing.T) {
 		!strings.Contains(stderrHelp.String(), "kilo-man dispatch") {
 		t.Errorf("dispatch --help = %d, stdout = %q, stderr = %q; want 0 и справка", code, stdoutHelp.String(), stderrHelp.String())
 	}
+	if !strings.Contains(stderrHelp.String(), "--recover") || !strings.Contains(stderrHelp.String(), "--recheck") {
+		t.Errorf("справка dispatch не называет флаги сверки: %q", stderrHelp.String())
+	}
+}
+
+// TestDispatchRecoverAndRecheck runs the flags of the check after a restart through the CLI.
+// The executor of this build has no containers, so its check never confirms the stop: the
+// attempt goes to the human with the label on the issue, and nothing is issued.
+func TestDispatchRecoverAndRecheck(t *testing.T) {
+	root := t.TempDir()
+	// GitHub: the label is added and removed, everything else is refused.
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.RequestURI())
+		if r.Method == http.MethodDelete || strings.HasSuffix(r.URL.Path, "/labels") {
+			w.WriteHeader(http.StatusOK)
+			io.WriteString(w, `[{"name":"status:needs-human"}]`)
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	db := filepath.Join(root, "kilo-man.db")
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	ctx := context.Background()
+	first, err := st.Reserve(ctx, github.Issue{RepoID: "R", IssueID: "I_11", Number: 11,
+		Title: "Восстановление", Body: "Тело", URL: "https://github.com/example/tp/issues/11"}, 2)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	// The restart of the coordinator cut off the first call of the developer.
+	if _, err := st.StartCall(ctx, first.Attempt.ID, "developer", "mark-1"); err != nil {
+		t.Fatalf("StartCall() error = %v", err)
+	}
+	plain, err := st.Reserve(ctx, github.Issue{RepoID: "R", IssueID: "I_12", Number: 12,
+		Title: "Без вызова", Body: "Тело", URL: "https://github.com/example/tp/issues/12"}, 2)
+	if err != nil {
+		t.Fatalf("Reserve() второй задачи error = %v", err)
+	}
+	st.Close()
+
+	worktree := filepath.Join(root, "issue-11")
+	flags := func(task int64, extra ...string) (int, string, string) {
+		t.Helper()
+		args := []string{"dispatch", "--db", db, "--task", strconv.FormatInt(task, 10), "--github", "example/tp",
+			"--repo", root, "--worktree", worktree, "--branch", "feature/12-recover-after-push",
+			"--spec", "https://github.com/example/tp/blob/644fba9/docs/spec.md", "--checks", "check",
+			"--reviewer", "reviewer-bot", "--model", "provider/model"}
+		var stdout, stderr bytes.Buffer
+		code := run(append(args, extra...), &stdout, &stderr)
+		return code, stdout.String(), stderr.String()
+	}
+	// Kilo CLI is not on the path of the test: an issued role would fail the command.
+
+	// Both flags at once are refused with the usage, before anything is touched.
+	if code, out, errText := flags(first.Task.ID, "--recover", "--recheck"); code != 2 || out != "" ||
+		!strings.Contains(errText, "не оба вместе") || !strings.Contains(errText, "kilo-man dispatch") {
+		t.Errorf("dispatch --recover --recheck = %d, stdout = %q, stderr = %q; want 2 и справка", code, out, errText)
+	}
+	if len(requests) != 0 {
+		t.Errorf("до сверки GitHub получил %q; want без обращений", requests)
+	}
+
+	// --recover: the check does not confirm the stop, the task waits for the human with the label.
+	code, out, errText := flags(first.Task.ID, "--recover")
+	if code != 0 || errText != "" {
+		t.Fatalf("dispatch --recover = %d, stdout = %q, stderr = %q; want успех", code, out, errText)
+	}
+	var result dispatch.Result
+	if err := json.Unmarshal([]byte(out), &result); err != nil {
+		t.Fatalf("invalid result %q: %v", out, err)
+	}
+	if result.Stage != store.StageNeedsHuman || result.SHA != "" ||
+		!strings.Contains(result.Reason, "не подтверждена") || !strings.Contains(result.Reason, "нет контейнера") {
+		t.Errorf("result = %+v; want needs-human с причиной сверки", result)
+	}
+	if want := "POST /repos/example/tp/issues/11/labels"; len(requests) != 1 || requests[0] != want {
+		t.Errorf("GitHub = %q; want %q", requests, want)
+	}
+	// A repeated check and the step without a flag change nothing and turn to nobody.
+	requests = nil
+	for _, extra := range [][]string{nil, {"--recover"}, {"--recheck"}} {
+		code, out, errText = flags(first.Task.ID, extra...)
+		if code != 0 || errText != "" || !strings.Contains(out, `"stage":"needs-human"`) {
+			t.Errorf("dispatch(%q) = %d, stdout = %q, stderr = %q; want needs-human без ошибки", extra, code, out, errText)
+		}
+	}
+	if len(requests) != 0 {
+		t.Errorf("повторные сверки и шаг обратились к GitHub: %q; want без обращений", requests)
+	}
+
+	// --recheck of a task without a call to check is an error that changes nothing.
+	code, out, errText = flags(plain.Task.ID, "--recheck")
+	if code != 1 || out != "" || !strings.Contains(errText, "нет вызова без подтверждения остановки") ||
+		!strings.Contains(errText, "прежнее состояние сохранено") {
+		t.Errorf("dispatch --recheck без вызова = %d, stdout = %q, stderr = %q; want 1 и понятная ошибка", code, out, errText)
+	}
 }
 
 func TestAdmit(t *testing.T) {
@@ -805,5 +908,260 @@ func TestAdmit(t *testing.T) {
 	}
 	if events, err := st.Events(context.Background(), reserved.Attempt.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("после допуска в журнале есть записи: %+v, %v", events, err)
+	}
+}
+
+// TestMergeCommand runs one merge step and the wait for the checks of the push to the working
+// branch through the CLI.
+func TestMergeCommand(t *testing.T) {
+	const (
+		head      = "bbbb000000000000000000000000000000000000"
+		baseHead  = "cccc000000000000000000000000000000000000"
+		mergeSHA  = "dddd000000000000000000000000000000000000"
+		branch    = "feature/14-merge-and-target-ci"
+		issueBody = "## Критерии приёмки\n\n- [ ] КМ вливает PR и ждёт CI целевой ветки."
+	)
+	// GitHub: открытый PR на B с изменением в коде, пройденный CI PR и PASS reviewer в базе;
+	// CI push в develop появляется по флагу.
+	var remote struct {
+		status int
+		paths  []string
+		merges []string
+		merged bool
+		push   string // "", running или success
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remote.paths = append(remote.paths, r.Method+" "+r.URL.RequestURI())
+		if remote.status != 0 {
+			w.WriteHeader(remote.status)
+			io.WriteString(w, `{"message":"Must have admin rights to Repository."}`)
+			return
+		}
+		switch {
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/merge"):
+			sent, _ := io.ReadAll(r.Body)
+			remote.merges = append(remote.merges, string(sent))
+			remote.merged = true
+			io.WriteString(w, `{"sha":"`+mergeSHA+`","merged":true,"message":"Pull Request successfully merged"}`)
+		case r.URL.Path == "/repos/example/tp":
+			io.WriteString(w, `{"id":123,"node_id":"R_kgDOB","full_name":"example/tp"}`)
+		case r.URL.Path == "/repos/example/tp/pulls/7":
+			state, merged := "open", "false"
+			if remote.merged {
+				state, merged = "closed", "true"
+			}
+			io.WriteString(w, `{"id":1,"node_id":"PR_kwD","number":7,"state":"`+state+`","merged":`+merged+
+				`,"merge_commit_sha":"`+mergeSHA+`","html_url":"https://github.com/example/tp/pull/7","head":{"ref":"`+
+				branch+`","sha":"`+head+`"},"base":{"ref":"develop","sha":"`+baseHead+`"}}`)
+		case r.URL.Path == "/repos/example/tp/issues/7/comments", r.URL.Path == "/repos/example/tp/pulls/7/reviews":
+			io.WriteString(w, `[]`)
+		case r.URL.Path == "/repos/example/tp/pulls/7/files":
+			io.WriteString(w, `[{"filename":"cmd/kilo-man/main.go","status":"modified"}]`)
+		case r.URL.Path == "/repos/example/tp/branches/develop":
+			io.WriteString(w, `{"name":"develop","commit":{"sha":"`+baseHead+`"}}`)
+		case r.URL.Path == "/repos/example/tp/issues/11":
+			io.WriteString(w, `{"id":456,"node_id":"I_11","number":11,"title":"Мерж","body":`+strconv.Quote(issueBody)+
+				`,"html_url":"https://github.com/example/tp/issues/11"}`)
+		case r.URL.Path == "/repos/example/tp/actions/runs":
+			switch {
+			case r.URL.Query().Get("event") == "pull_request":
+				io.WriteString(w, `{"total_count":1,"workflow_runs":[{"id":1,"event":"pull_request","head_branch":"`+branch+
+					`","head_sha":"`+head+`"}]}`)
+			case remote.push != "":
+				io.WriteString(w, `{"total_count":1,"workflow_runs":[{"id":2,"event":"push","head_branch":"develop","head_sha":"`+
+					mergeSHA+`"}]}`)
+			default:
+				io.WriteString(w, `{"total_count":0,"workflow_runs":[]}`)
+			}
+		case strings.HasSuffix(r.URL.Path, "/jobs"):
+			if remote.push == "running" {
+				io.WriteString(w, `{"total_count":1,"jobs":[{"id":1,"run_id":2,"name":"check","status":"in_progress","conclusion":null,"html_url":""}]}`)
+				return
+			}
+			io.WriteString(w, `{"total_count":1,"jobs":[{"id":1,"run_id":1,"name":"check","status":"completed","conclusion":"success","html_url":""}]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"message":"Not Found"}`)
+		}
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	root := t.TempDir()
+	db := filepath.Join(root, "kilo-man.db")
+	ctx := context.Background()
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	reserved, err := st.Reserve(ctx, github.Issue{RepoID: "R_kgDOB", IssueID: "I_11", Number: 11,
+		Title: "Мерж", Body: issueBody, URL: "https://github.com/example/tp/issues/11"}, 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	task := strconv.FormatInt(reserved.Task.ID, 10)
+	full := []string{"--db", db, "--task", task, "--github", "example/tp", "--checks", "check", "--reviewer", "reviewer-bot",
+		"--allow", "cmd/kilo-man/", "--merge-method", "squash"}
+	merge := func(args ...string) (int, dispatch.MergeResult, string, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		code := run(append([]string{"merge"}, args...), &stdout, &stderr)
+		var result dispatch.MergeResult
+		if stdout.Len() > 0 {
+			if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+				t.Fatalf("invalid result %q: %v", stdout.String(), err)
+			}
+		}
+		return code, result, stdout.String(), stderr.String()
+	}
+
+	// Неполные параметры: код 2, справка, без обращений к GitHub.
+	without := func(flag string) []string {
+		var args []string
+		for i := 0; i < len(full); i += 2 {
+			if full[i] != flag {
+				args = append(args, full[i], full[i+1])
+			}
+		}
+		return args
+	}
+	for _, args := range [][]string{nil, without("--task"), without("--github"), without("--checks"), without("--reviewer"),
+		append(append([]string{}, full...), "extra"), append(append([]string{}, full...), "--task", "0")} {
+		code, _, out, errs := merge(args...)
+		if code != 2 || out != "" || !strings.Contains(errs, "kilo-man merge") {
+			t.Errorf("merge(%q) = %d, stdout = %q, stderr = %q; want 2 и справка", args, code, out, errs)
+		}
+	}
+	if len(remote.paths) != 0 {
+		t.Errorf("неполные параметры дали обращения к GitHub: %q", remote.paths)
+	}
+
+	// Задача ещё не на ревью: шаг мержа не выполняется, состояние то же, без обращений к GitHub.
+	code, _, out, errs := merge(full...)
+	if code != 1 || out != "" || !strings.Contains(errs, "мерж запрашивается после ревью") ||
+		!strings.Contains(errs, "прежнее состояние сохранено") {
+		t.Errorf("merge() до ревью = %d, stdout = %q, stderr = %q; want 1 и понятная ошибка", code, out, errs)
+	}
+	if len(remote.paths) != 0 {
+		t.Errorf("до ревью GitHub получил %q; want без обращений", remote.paths)
+	}
+
+	// PR задачи проверен: HEAD B, база сохранена, CI PR прошёл, PASS привязан к остановленному вызову reviewer.
+	attempt := reserved.Attempt.ID
+	if err := st.ReleaseSlot(ctx, attempt); err != nil {
+		t.Fatalf("ReleaseSlot() error = %v", err)
+	}
+	if err := st.SavePullRequest(ctx, store.PullRequest{AttemptID: attempt, Number: 7, Repo: "example/tp",
+		HeadBranch: branch, BaseBranch: "develop", HeadSHA: head, BaseSHA: baseHead,
+		URL: "https://github.com/example/tp/pull/7"}); err != nil {
+		t.Fatalf("SavePullRequest() error = %v", err)
+	}
+	call, err := st.StartCall(ctx, attempt, "reviewer", "mark-1")
+	if err != nil {
+		t.Fatalf("StartCall(reviewer) error = %v", err)
+	}
+	call.State = store.CallStopped
+	if err := st.FinishCall(ctx, call); err != nil {
+		t.Fatalf("FinishCall() error = %v", err)
+	}
+	if call, err = st.Call(ctx, call.ID); err != nil {
+		t.Fatalf("Call() error = %v", err)
+	}
+	if _, err := st.SaveReview(ctx, store.Review{AttemptID: attempt, CallID: call.ID, Number: 7, SHA: head,
+		Verdict: dispatch.Pass, CommentID: "IC_1", CommentURL: "https://github.com/example/tp/pull/7#issuecomment-21",
+		Author: "reviewer-bot", CreatedAt: time.Now()}); err != nil {
+		t.Fatalf("SaveReview() error = %v", err)
+	}
+	if _, err := st.SetStage(ctx, attempt, store.StageReviewed, "reviewer: PASS на "+head, head, 0, ""); err != nil {
+		t.Fatalf("SetStage(reviewed) error = %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	// База открывается чтением для сверки состояния после шагов.
+	if st, err = store.Open(db); err != nil {
+		t.Fatalf("store.Open() после подготовки error = %v", err)
+	}
+	defer st.Close()
+
+	// Один шаг: допуск, запрос с ожидаемым HEAD и методом ТП, коммит мержа, ожидание CI push.
+	code, result, out, errs := merge(full...)
+	if code != 0 || errs != "" {
+		t.Fatalf("merge() = %d, stdout = %q, stderr = %q; want успех", code, out, errs)
+	}
+	if result.Stage != store.StageTargetCI || result.SHA != head || result.Merge != mergeSHA ||
+		!strings.HasPrefix(result.Reason, "Ожидание CI в develop на "+mergeSHA) || result.Admission == nil ||
+		!result.Admission.Admitted || result.Admission.Expected != head {
+		t.Errorf("merge() = %s; want %s на HEAD %s с коммитом мержа %s и допустимым решением",
+			out, store.StageTargetCI, head, mergeSHA)
+	}
+	if want := []string{`{"sha":"` + head + `","merge_method":"squash"}`}; !reflect.DeepEqual(remote.merges, want) {
+		t.Errorf("запросы мержа = %q; want %q", remote.merges, want)
+	}
+	for _, path := range []string{"PUT /repos/example/tp/pulls/7/merge", "GET /repos/example/tp/pulls/7/files?page=1&per_page=100",
+		"GET /repos/example/tp/branches/develop",
+		"GET /repos/example/tp/actions/runs?branch=develop&event=push&head_sha=" + mergeSHA + "&page=1&per_page=100"} {
+		if !strings.Contains(strings.Join(remote.paths, "\n"), path) {
+			t.Errorf("GitHub = %q; want обращение %q", remote.paths, path)
+		}
+	}
+	if saved, err := st.ActiveAttempt(ctx, reserved.Task.ID); err != nil || saved.Stage != store.StageTargetCI ||
+		saved.MergeSHA != mergeSHA || saved.SHA != head {
+		t.Errorf("ActiveAttempt() после шага = %+v, %v; want %s на HEAD %s с коммитом мержа %s",
+			saved, err, store.StageTargetCI, head, mergeSHA)
+	}
+
+	// GitHub отказывает в доступе: прежнее состояние сохраняется, ошибка понятная.
+	remote.status, remote.paths = http.StatusForbidden, nil
+	code, _, out, errs = merge(full...)
+	if code == 0 || out != "" || !strings.Contains(errs, "доступ к GitHub не разрешён") ||
+		!strings.Contains(errs, "прежнее состояние сохранено") {
+		t.Errorf("merge() при отказе GitHub = %d, stdout = %q, stderr = %q; want 1 и понятная ошибка", code, out, errs)
+	}
+	if saved, err := st.ActiveAttempt(ctx, reserved.Task.ID); err != nil || saved.Stage != store.StageTargetCI ||
+		saved.MergeSHA != mergeSHA {
+		t.Errorf("ActiveAttempt() после отказа = %+v, %v; want прежние %s с коммитом мержа %s",
+			saved, err, store.StageTargetCI, mergeSHA)
+	}
+	remote.status = 0
+
+	// Повторный шаг только наблюдает CI на M: PR уже слит, второго запроса нет.
+	remote.paths = nil
+	code, result, out, errs = merge(full...)
+	if code != 0 || errs != "" || result.Stage != store.StageTargetCI || result.Merge != mergeSHA ||
+		result.Admission != nil || strings.Contains(out, `"admission"`) || len(remote.merges) != 1 {
+		t.Errorf("повторный merge() = %d, %s, stderr = %q, запросов %d; want ожидание CI без второго запроса и без допуска",
+			code, out, errs, len(remote.merges))
+	}
+	if strings.Contains(strings.Join(remote.paths, "\n"), "PUT") || strings.Contains(strings.Join(remote.paths, "\n"), "/pulls/7/") {
+		t.Errorf("повторный шаг обратился к PR или отправил запрос: %q; want только CI целевой ветки", remote.paths)
+	}
+
+	// CI push идёт — ожидание; прошёл — задача выполнена, M сохранён в базе.
+	remote.push = "running"
+	if _, result, _, errs = merge(full...); errs != "" || result.Stage != store.StageTargetCI ||
+		!strings.Contains(result.Reason, "in_progress") {
+		t.Errorf("merge() при идущем CI = %+v, stderr = %q; want ожидание с причиной о идущих проверках", result, errs)
+	}
+	remote.push = "success"
+	if _, result, _, errs = merge(full...); errs != "" || result.Stage != store.StageDone || result.Merge != mergeSHA ||
+		result.SHA != head {
+		t.Errorf("merge() после успеха CI = %+v, stderr = %q; want %s с коммитом мержа %s", result, errs, store.StageDone, mergeSHA)
+	}
+	if confirmed, err := st.Confirmed(ctx, reserved.Task.ID); err != nil || !confirmed {
+		t.Errorf("Confirmed() после успеха CI = %v, %v; want true", confirmed, err)
+	}
+
+	// Неизвестный метод мержа отклоняется до обращений к GitHub.
+	remote.paths = nil
+	if code, _, out, errs = merge(append(append([]string{}, full...), "--merge-method", "force")...); code != 1 || out != "" ||
+		!strings.Contains(errs, "метод мержа") || len(remote.paths) != 0 {
+		t.Errorf("merge(--merge-method force) = %d, stdout = %q, stderr = %q, GitHub = %q; want 1 без обращений",
+			code, out, errs, remote.paths)
+	}
+	var stdoutHelp, stderrHelp bytes.Buffer
+	if code := run([]string{"merge", "--help"}, &stdoutHelp, &stderrHelp); code != 0 || stdoutHelp.Len() != 0 ||
+		!strings.Contains(stderrHelp.String(), "kilo-man merge") {
+		t.Errorf("merge --help = %d, stdout = %q, stderr = %q; want 0 и справка", code, stdoutHelp.String(), stderrHelp.String())
 	}
 }
