@@ -711,3 +711,47 @@ func TestUnconfirmedCallsListsEveryAttemptAcrossReopen(t *testing.T) {
 		t.Errorf("в базе %d вызовов; want 3: список не добавляет записей", calls)
 	}
 }
+
+func TestFinishCallUnlessStoppedKeepsTheConfirmedRecord(t *testing.T) {
+	store, _ := open(t)
+	ctx := context.Background()
+	reserved, err := store.Reserve(ctx, issue("R", "I_3", 3, "Третья"), 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	call, err := store.StartCall(ctx, reserved.Attempt.ID, "developer", "mark-1")
+	if err != nil {
+		t.Fatalf("StartCall() error = %v", err)
+	}
+	// While the call is not confirmed stopped the record is written like FinishCall does it.
+	call.State, call.Err = CallUnknown, "остановка не подтверждена"
+	if written, err := store.FinishCallUnlessStopped(ctx, call); err != nil || !written {
+		t.Fatalf("FinishCallUnlessStopped() неизвестного вызова = %t, %v; want записан", written, err)
+	}
+	// Another check confirms the stop with its own report.
+	confirmed := call
+	confirmed.State, confirmed.Err, confirmed.Session, confirmed.Output = CallStopped, "", "ses_done", "/var/log/kilo-man/call-1.log"
+	if err := store.FinishCall(ctx, confirmed); err != nil {
+		t.Fatalf("FinishCall() error = %v", err)
+	}
+	// A writer that learned less does not overwrite the confirmed record.
+	late := call
+	late.State, late.Session, late.Output = CallStopped, "", ""
+	late.Err = "контейнер вызова не работает: исполнитель исчез до конца вызова"
+	if written, err := store.FinishCallUnlessStopped(ctx, late); err != nil || written {
+		t.Errorf("FinishCallUnlessStopped() после подтверждения = %t, %v; want не записан", written, err)
+	}
+	if stored, err := store.Call(ctx, call.ID); err != nil || stored.State != CallStopped || stored.Session != "ses_done" ||
+		stored.Output != "/var/log/kilo-man/call-1.log" || stored.Err != "" {
+		t.Errorf("Call() = %+v, %v; want отчёт подтвердившей проверки без перезаписи", stored, err)
+	}
+	missing := late
+	missing.ID = call.ID + 100
+	if _, err := store.FinishCallUnlessStopped(ctx, missing); !errors.Is(err, ErrNotFound) {
+		t.Errorf("FinishCallUnlessStopped() отсутствующего вызова error = %v; want %v", err, ErrNotFound)
+	}
+	late.State = CallActive
+	if _, err := store.FinishCallUnlessStopped(ctx, late); !errors.Is(err, ErrInvalid) {
+		t.Errorf("FinishCallUnlessStopped() с состоянием active error = %v; want %v", err, ErrInvalid)
+	}
+}
