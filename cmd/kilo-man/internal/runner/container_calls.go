@@ -22,19 +22,11 @@ var ErrRoleRunning = errors.New("роль вызова ещё работает �
 var ErrExecutorNotReady = errors.New("исполнитель ещё не ответил в окне запуска")
 
 // starting tells whether the call is still inside the window of its start, counted from the
-// moment the call was recorded: the executor gets the time to come up and to take the call, the
-// readiness wait and the grace of the pace, before not knowing the call or not answering
-// counts against the container.
+// moment the call was recorded: the one-shot run gets the time to ask Docker twice, to wait for
+// the readiness of the executor and to post the call, before not knowing the call or not
+// answering counts against the container.
 func (c *Calls) starting(call store.Call) bool {
 	return c.now().Before(call.StartedAt.Add(c.pace.ready + c.pace.grace))
-}
-
-// running tells whether the container of the call works. A container Docker does not have does
-// not: nothing of the call can run in it. A container that cannot be inspected counts as
-// working: inside the window of the start nothing is done on a guess.
-func (c *Calls) running(ctx context.Context, callID int64) bool {
-	state, err := c.containers.Inspect(ctx, ContainerName(callID))
-	return !errors.Is(err, ErrContainerMissing) && (err != nil || state.Running)
 }
 
 // pace bounds the waits of a call in its container.
@@ -154,7 +146,9 @@ func (c *Calls) learn(ctx context.Context, callID int64, reported CallState) err
 	if err != nil {
 		return err
 	}
-	call.Session, call.Output, call.Err = reported.Session, reported.Output, reported.Error
+	// The reason is kept without the end for a human: the call does not wait for one anymore
+	// once another writer confirms its stop.
+	call.Session, call.Output, call.Err = reported.Session, reported.Output, withoutWaiting(reported.Error)
 	if _, err := c.store.SaveCallReport(ctx, call); err != nil {
 		return err
 	}
@@ -190,9 +184,11 @@ func (c *Calls) settle(ctx context.Context, callID int64, reported CallState, co
 		call.State, call.Err = store.CallStopped, reported.Error
 	case informed:
 		call.State, call.Err = store.CallStopped, text(withoutWaiting(reported.Error), notes, "остановка подтверждена: "+verdict)
-	case call.State == store.CallActive && (call.Session != "" || call.Output != ""):
-		// The report of the executor is in the record already: its text stands, the confirmation
-		// adds nothing to it.
+	case call.State == store.CallActive && (call.Session != "" || call.Output != "" || call.Err != ""):
+		// The report of the executor is in the record already, with or without a session and a
+		// log: a role that ended before its process leaves only its reason, and while the call
+		// is active nothing but a report writes a reason into it. Its text stands, and the
+		// confirmation adds nothing to it.
 		call.State = store.CallStopped
 	case call.State == store.CallActive:
 		call.State, call.Err = store.CallStopped, text(notes, "остановка подтверждена: "+verdict)
@@ -419,11 +415,12 @@ func (c *Calls) Recheck(ctx context.Context, call store.Call) (store.Call, error
 		case ctx.Err() != nil:
 			// The coordinator was stopped while asking: nothing is decided and the container stays.
 			return call, ctx.Err()
-		case c.starting(call) && (errors.Is(err, ErrNoCall) || c.running(ctx, call.ID)):
-			// Inside the window of its start the call may not have been posted yet and its
-			// executor may not be listening yet: not knowing the call and not answering prove
-			// nothing, and the running container stays. A container that does not run anymore
-			// is confirmed at once, and past the window the container goes.
+		case c.starting(call):
+			// Inside the window of its start the call may not have been posted yet, its executor
+			// may not be listening yet, and its container may be merely created or not created
+			// at all: not knowing the call and not answering prove nothing. The launch of the
+			// one-shot run is left alone whatever its container looks like, and only the word of
+			// the executor about the end of the call counts. Past the window the container goes.
 			return call, fmt.Errorf("%w: контейнер вызова %s не тронут до истечения срока запуска",
 				ErrExecutorNotReady, ContainerName(call.ID))
 		case errors.Is(err, ErrNoCall):
@@ -444,7 +441,9 @@ func (c *Calls) Recheck(ctx context.Context, call store.Call) (store.Call, error
 	if err != nil {
 		return settled, err
 	}
-	if !confirmed {
+	// The record decides, not this inspection alone: a stop that another writer confirmed
+	// already is confirmed, whatever this one saw.
+	if settled.State != store.CallStopped {
 		return settled, fmt.Errorf("%w: %s", store.ErrCallActive, settled.Err)
 	}
 	if err := c.store.ReleaseSlot(ctx, call.AttemptID); err != nil && !errors.Is(err, store.ErrNotFound) {

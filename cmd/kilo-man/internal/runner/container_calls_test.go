@@ -121,6 +121,7 @@ type fakeContainer struct {
 	number  int64
 	running bool
 	gone    bool
+	status  string // the status the inspection names instead of running or exited
 }
 
 // fakeContainers keeps the containers of the calls in memory and records what was done to them.
@@ -234,6 +235,9 @@ func (f *fakeContainers) Inspect(ctx context.Context, name string) (ContainerSta
 		Status: "exited"}
 	if container.running {
 		state.Status = "running"
+	}
+	if container.status != "" {
+		state.Status = container.status
 	}
 	if f.foreign != "" {
 		state.Call = f.foreign
@@ -747,29 +751,40 @@ func clockOf(calls *Calls, call store.Call, after time.Duration) {
 }
 
 func TestRecheckLeavesStartingCallAloneUntilTheStartWindowPasses(t *testing.T) {
-	// The one-shot run recorded the call and started its container. The periodic check of the
-	// service comes before the run posted the call or before the executor listens: inside the
-	// window of the start neither the ignorance nor the silence of the executor counts against
-	// a running container; past the window the container goes. A container that does not run
-	// anymore, or that Docker does not have at all, needs no window: its stop is confirmed at once.
+	// The one-shot run recorded the call and is still starting its container. The periodic
+	// check of the service comes before the run posted the call or before the executor
+	// listens. Inside the window of the start the launch is left alone whatever its container
+	// looks like — running, created, stopped or not created at all — and whatever the executor
+	// says short of the end of the call; past the window the container goes and the inspection
+	// confirms the stop.
 	for _, tc := range []struct {
-		name    string
-		silent  bool // the executor does not answer at all
-		stopped bool // its container does not run already
-		gone    bool // or Docker does not have it at all, as after docker rm
-		note    string
+		name      string
+		silent    bool   // the executor does not answer at all
+		container string // running, created (made, not started), stopped or gone
+		note      string
 	}{
-		{name: "executor does not know the call", note: "исполнитель не знает вызова"},
-		{name: "executor does not answer", silent: true, note: "исполнитель недоступен"},
-		{name: "executor does not answer and the container does not run", silent: true, stopped: true,
-			note: "исполнитель недоступен"},
-		{name: "executor does not answer and the container is gone", silent: true, gone: true,
-			note: "исполнитель недоступен"},
+		{name: "executor does not know the call", container: "running", note: "исполнитель не знает вызова"},
+		{name: "executor does not answer", silent: true, container: "running", note: "исполнитель недоступен"},
+		{name: "executor does not answer and the container is created, not started", silent: true,
+			container: "created", note: "исполнитель недоступен"},
+		{name: "executor does not answer and the container does not run", silent: true,
+			container: "stopped", note: "исполнитель недоступен"},
+		{name: "executor does not answer and the container is gone", silent: true,
+			container: "gone", note: "исполнитель недоступен"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newContainerFixture(t)
 			ctx := context.Background()
-			f.containers.set("kilo-man-call-1", !tc.stopped)
+			switch tc.container {
+			case "running":
+				f.containers.set("kilo-man-call-1", true)
+			case "created":
+				f.containers.create("kilo-man-call-1")
+			case "stopped":
+				f.containers.set("kilo-man-call-1", false)
+			default:
+				f.containers.forget("kilo-man-call-1")
+			}
 			call, err := f.calls.startCall(ctx, f.reserved.Attempt.ID, RoleDeveloper, "mark-1")
 			if err != nil {
 				t.Fatalf("startCall() error = %v", err)
@@ -778,41 +793,18 @@ func TestRecheckLeavesStartingCallAloneUntilTheStartWindowPasses(t *testing.T) {
 			if tc.silent {
 				f.executor.server.Close()
 			}
-			if tc.gone {
-				f.containers.forget("kilo-man-call-1")
-			}
 
 			clockOf(f.calls, call, window-time.Second)
 			after, err := f.calls.Recheck(ctx, call)
-			if tc.stopped || tc.gone {
-				// Nothing runs anymore: the stop is confirmed without waiting for the window
-				// and without a kill.
-				if err != nil || after.State != store.CallStopped || !strings.Contains(after.Err, tc.note) ||
-					!strings.Contains(after.Err, "остановка подтверждена") {
-					t.Fatalf("Recheck() внутри срока с неработающим контейнером = %+v, %v; want подтверждённая остановка",
-						after, err)
-				}
-				for _, event := range f.containers.asked() {
-					if strings.HasPrefix(event, "kill ") {
-						t.Errorf("kill отправлен неработающему контейнеру: %q", event)
-					}
-				}
-				f.slotFree()
-				return
-			}
 			if !errors.Is(err, ErrExecutorNotReady) || after.State != store.CallActive || after.Err != "" ||
 				!strings.Contains(err.Error(), "исполнитель ещё не ответил в окне запуска") {
 				t.Errorf("Recheck() внутри срока запуска = %+v, %v; want активный вызов без решения и %v",
 					after, err, ErrExecutorNotReady)
 			}
-			// The silence of the executor is checked against the container by one inspection and
-			// nothing else; the ignorance of the executor needs no inspection at all.
-			want := ""
-			if tc.silent {
-				want = "inspect kilo-man-call-1"
-			}
-			if got := strings.Join(f.containers.asked(), "|"); got != want {
-				t.Errorf("обращения к Docker внутри срока запуска = %q; want %q", got, want)
+			// The launch is not touched at all: Docker is not even asked, so neither a created nor
+			// a missing container of a legitimate launch passes for a confirmed stop.
+			if got := f.containers.asked(); len(got) != 0 {
+				t.Errorf("обращения к Docker внутри срока запуска = %q; want ни одного", got)
 			}
 			if stored, err := f.store.Call(ctx, call.ID); err != nil || stored.State != store.CallActive ||
 				stored.Err != "" {
@@ -905,6 +897,13 @@ func awaitPosted(t *testing.T, f *containerFixture) {
 	}
 }
 
+// create makes the container of the name exist without running, as right after its creation.
+func (f *fakeContainers) create(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.containers[name] = &fakeContainer{id: "id-" + name, number: callNumber(name), status: "created"}
+}
+
 // forget makes the container of the name disappear from Docker, as after docker rm.
 func (f *fakeContainers) forget(name string) {
 	f.mu.Lock()
@@ -914,124 +913,176 @@ func (f *fakeContainers) forget(name string) {
 	}
 }
 
+// awaitSignal waits for the signal and fails the test instead of hanging when it never comes.
+func awaitSignal(t *testing.T, signal <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("не дождался: %s", what)
+	}
+}
+
 func TestContainerCallKeepsItsReportWhenARecheckRecordsTheCallFirst(t *testing.T) {
 	// Entry a of the review: the role ended and the run is stopping its container. Between its
 	// kill and its record the check of the service reads the still active call, finds the
 	// executor gone and records the call by its inspection. The run has put the report into the
 	// record before the kill, so the record of the check keeps it, and the run comes back with
-	// the report.
-	f := newContainerFixture(t)
-	ctx := context.Background()
-	f.calls.pace.poll = 500 * time.Millisecond // the run asks rarely: the test leads the race
-	report := CallState{ID: 1, State: store.CallStopped, Session: "ses_done",
-		Output: "/var/log/kilo-man/call-1.log"}
-	f.executor.script(CallState{ID: 1, State: store.CallActive}, true)
-	done := make(chan struct{})
-	var call store.Call
-	var err error
-	go func() {
-		defer close(done)
-		call, err = f.calls.Call(ctx, f.reserved.Task.ID, f.command)
-	}()
-	awaitPosted(t, f)
-	active, err := f.store.UnconfirmedCall(ctx, f.reserved.Attempt.ID)
-	if err != nil || active.State != store.CallActive {
-		t.Fatalf("UnconfirmedCall() = %+v, %v; want активный вызов", active, err)
-	}
-	clockOf(f.calls, active, f.calls.pace.ready+f.calls.pace.grace) // the call is past the window of its start
-	killed := make(chan struct{})
-	f.containers.afterKill = func() {
-		f.executor.server.Close() // the executor is gone with its container
-		close(killed)
-	}
-	release := make(chan struct{})
-	f.containers.afterRemove = func() { <-release } // the run records its call after the check did
-	f.executor.know(1, report, true)                // the role ended
+	// the report. The report of the executor is any ended state it reported: a role that ended
+	// before its process, as on an incompatible profile, leaves neither a session nor a log,
+	// only its reason — and that reason stands as well (entry c of the review).
+	for _, tc := range []struct {
+		name    string
+		report  CallState
+		session string // the session the next call of the developer continues
+	}{
+		{name: "report with a session and a log",
+			report:  CallState{ID: 1, State: store.CallStopped, Session: "ses_done", Output: "/var/log/kilo-man/call-1.log"},
+			session: "ses_done"},
+		{name: "report of a role that ended before its process",
+			report: CallState{ID: 1, State: store.CallStopped,
+				Error: "профиль не предоставляет роль \"developer\""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newContainerFixture(t)
+			ctx := context.Background()
+			f.calls.pace.poll = 500 * time.Millisecond // the run asks rarely: the test leads the race
+			f.executor.script(CallState{ID: 1, State: store.CallActive}, true)
+			done := make(chan struct{})
+			var call store.Call
+			var err error
+			go func() {
+				defer close(done)
+				call, err = f.calls.Call(ctx, f.reserved.Task.ID, f.command)
+			}()
+			awaitPosted(t, f)
+			active, err := f.store.UnconfirmedCall(ctx, f.reserved.Attempt.ID)
+			if err != nil || active.State != store.CallActive {
+				t.Fatalf("UnconfirmedCall() = %+v, %v; want активный вызов", active, err)
+			}
+			clockOf(f.calls, active, f.calls.pace.ready+f.calls.pace.grace) // past the window of the start
+			killed := make(chan struct{})
+			f.containers.afterKill = func() {
+				f.executor.server.Close() // the executor is gone with its container
+				close(killed)
+			}
+			release := make(chan struct{})
+			f.containers.afterRemove = func() { <-release } // the run records its call after the check did
+			f.executor.know(1, tc.report, true)             // the role ended
 
-	<-killed
-	// The check of the service lands in the gap: the record is still active.
-	checked, err := f.calls.Recheck(ctx, active)
-	if err != nil || checked.State != store.CallStopped || checked.Session != "ses_done" ||
-		checked.Output != report.Output || checked.Err != "" {
-		t.Errorf("Recheck() = %+v, %v; want остановленный вызов с отчётом исполнителя", checked, err)
+			awaitSignal(t, killed, "остановка контейнера самим run")
+			// The check of the service lands in the gap: the record is still active.
+			checked, err := f.calls.Recheck(ctx, active)
+			if err != nil || checked.State != store.CallStopped || checked.Session != tc.session ||
+				checked.Output != tc.report.Output || checked.Err != tc.report.Error {
+				t.Errorf("Recheck() = %+v, %v; want остановленный вызов с отчётом исполнителя", checked, err)
+			}
+			close(release)
+			awaitSignal(t, done, "запись вызова самим run")
+			if err != nil || call.State != store.CallStopped || call.Session != tc.session ||
+				call.Output != tc.report.Output || call.Err != tc.report.Error ||
+				strings.Contains(call.Err, "исполнитель недоступен") {
+				t.Fatalf("Call() = %+v, %v; want отчёт исполнителя без «исполнитель недоступен»", call, err)
+			}
+			if stored, err := f.store.Call(ctx, call.ID); err != nil || stored.State != store.CallStopped ||
+				stored.Session != tc.session || stored.Output != tc.report.Output || stored.Err != tc.report.Error {
+				t.Errorf("Call() в базе = %+v, %v; want запись с отчётом исполнителя", stored, err)
+			}
+			saved, err := f.store.Session(ctx, f.reserved.Task.ID, RoleDeveloper)
+			if tc.session == "" {
+				if !errors.Is(err, store.ErrNotFound) {
+					t.Errorf("Session(developer) = %+v, %v; want %v: сессии не было", saved, err, store.ErrNotFound)
+				}
+			} else if err != nil || saved.ID != tc.session {
+				t.Errorf("Session(developer) = %+v, %v; want %s", saved, err, tc.session)
+			}
+			f.slotFree()
+			f.ranByNobody()
+		})
 	}
-	close(release)
-	<-done
-	if err != nil || call.State != store.CallStopped || call.Session != "ses_done" ||
-		call.Output != report.Output || call.Err != "" {
-		t.Fatalf("Call() = %+v, %v; want отчёт исполнителя без «исполнитель недоступен»", call, err)
-	}
-	if stored, err := f.store.Call(ctx, call.ID); err != nil || stored.State != store.CallStopped ||
-		stored.Session != "ses_done" || stored.Output != report.Output || stored.Err != "" {
-		t.Errorf("Call() в базе = %+v, %v; want запись с отчётом исполнителя", stored, err)
-	}
-	if saved, err := f.store.Session(ctx, f.reserved.Task.ID, RoleDeveloper); err != nil || saved.ID != "ses_done" {
-		t.Errorf("Session(developer) = %+v, %v; want ses_done", saved, err)
-	}
-	f.slotFree()
-	f.ranByNobody()
 }
 
 func TestContainerCallKeepsTheReportWhenARecheckStoppedTheContainerFirst(t *testing.T) {
 	// Entry b of the review: the check of the service took the report of the executor and killed
 	// the container, but has not recorded the call yet; the run finds the executor gone and
 	// records the call first. The check has put the report into the record before the kill, so
-	// the record of the run keeps it, and the run comes back with the report.
-	f := newContainerFixture(t)
-	ctx := context.Background()
-	f.calls.pace.poll = 500 * time.Millisecond // the run asks rarely: the check stops the container first
-	report := CallState{ID: 1, State: store.CallStopped, Session: "ses_done",
-		Output: "/var/log/kilo-man/call-1.log"}
-	f.executor.script(CallState{ID: 1, State: store.CallActive}, true)
-	done := make(chan struct{})
-	var call store.Call
-	var err error
-	go func() {
-		defer close(done)
-		call, err = f.calls.Call(ctx, f.reserved.Task.ID, f.command)
-	}()
-	awaitPosted(t, f)
-	active, err := f.store.UnconfirmedCall(ctx, f.reserved.Attempt.ID)
-	if err != nil || active.State != store.CallActive {
-		t.Fatalf("UnconfirmedCall() = %+v, %v; want активный вызов", active, err)
-	}
-	killed := make(chan struct{})
-	release := make(chan struct{})
-	f.containers.afterKill = func() {
-		f.executor.server.Close() // the executor is gone with its container
-		close(killed)
-		<-release // the check records its call after the run did
-	}
-	f.executor.know(1, report, true) // the role ended
-	checked := make(chan struct{})
-	var after store.Call
-	var checkErr error
-	go func() {
-		defer close(checked)
-		after, checkErr = f.calls.Recheck(ctx, active)
-	}()
+	// the record of the run keeps it, and the run comes back with the report. A report that the
+	// executor could not confirm itself comes without the end for a human: once the run confirms
+	// the stop, the record does not wait for one.
+	for _, tc := range []struct {
+		name    string
+		report  CallState
+		session string
+	}{
+		{name: "report with a session and a log",
+			report:  CallState{ID: 1, State: store.CallStopped, Session: "ses_done", Output: "/var/log/kilo-man/call-1.log"},
+			session: "ses_done"},
+		{name: "report the executor could not confirm",
+			report: CallState{ID: 1, State: store.CallUnknown,
+				Error: "остались процессы вызова pid 7 (потомок вне группы процессов)" + waiting}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newContainerFixture(t)
+			ctx := context.Background()
+			f.calls.pace.poll = 500 * time.Millisecond // the run asks rarely: the check stops the container first
+			f.executor.script(CallState{ID: 1, State: store.CallActive}, true)
+			done := make(chan struct{})
+			var call store.Call
+			var err error
+			go func() {
+				defer close(done)
+				call, err = f.calls.Call(ctx, f.reserved.Task.ID, f.command)
+			}()
+			awaitPosted(t, f)
+			active, err := f.store.UnconfirmedCall(ctx, f.reserved.Attempt.ID)
+			if err != nil || active.State != store.CallActive {
+				t.Fatalf("UnconfirmedCall() = %+v, %v; want активный вызов", active, err)
+			}
+			killed := make(chan struct{})
+			release := make(chan struct{})
+			f.containers.afterKill = func() {
+				f.executor.server.Close() // the executor is gone with its container
+				close(killed)
+				<-release // the check records its call after the run did
+			}
+			f.executor.know(1, tc.report, true) // the role ended
+			checked := make(chan struct{})
+			var after store.Call
+			var checkErr error
+			go func() {
+				defer close(checked)
+				after, checkErr = f.calls.Recheck(ctx, active)
+			}()
 
-	<-killed
-	<-done // the run found the executor gone and recorded the call first
-	if err != nil || call.State != store.CallStopped || call.Session != "ses_done" ||
-		call.Output != report.Output || call.Err != "" {
-		t.Fatalf("Call() = %+v, %v; want отчёт исполнителя, а не «исполнитель исчез»", call, err)
+			awaitSignal(t, killed, "остановка контейнера сверкой")
+			awaitSignal(t, done, "запись вызова самим run") // the run found the executor gone and recorded first
+			reason := withoutWaiting(tc.report.Error)
+			if err != nil || call.State != store.CallStopped || call.Session != tc.session ||
+				call.Output != tc.report.Output || call.Err != reason ||
+				strings.Contains(call.Err, "исполнитель исчез") {
+				t.Fatalf("Call() = %+v, %v; want отчёт исполнителя, а не «исполнитель исчез»", call, err)
+			}
+			close(release)
+			awaitSignal(t, checked, "запись вызова сверкой")
+			if checkErr != nil || after.State != store.CallStopped || after.Session != tc.session ||
+				after.Output != tc.report.Output || after.Err != reason {
+				t.Errorf("Recheck() = %+v, %v; want остановленный вызов с отчётом исполнителя", after, checkErr)
+			}
+			if stored, err := f.store.Call(ctx, call.ID); err != nil || stored.State != store.CallStopped ||
+				stored.Session != tc.session || stored.Output != tc.report.Output || stored.Err != reason {
+				t.Errorf("Call() в базе = %+v, %v; want запись с отчётом исполнителя без ожидания человека", stored, err)
+			}
+			if saved, err := f.store.Session(ctx, f.reserved.Task.ID, RoleDeveloper); tc.session == "" {
+				if !errors.Is(err, store.ErrNotFound) {
+					t.Errorf("Session(developer) = %+v, %v; want %v: сессии не было", saved, err, store.ErrNotFound)
+				}
+			} else if err != nil || saved.ID != tc.session {
+				t.Errorf("Session(developer) = %+v, %v; want %s", saved, err, tc.session)
+			}
+			f.slotFree()
+			f.ranByNobody()
+		})
 	}
-	close(release)
-	<-checked
-	if checkErr != nil || after.State != store.CallStopped || after.Session != "ses_done" ||
-		after.Output != report.Output || after.Err != "" {
-		t.Errorf("Recheck() = %+v, %v; want остановленный вызов с отчётом исполнителя", after, checkErr)
-	}
-	if stored, err := f.store.Call(ctx, call.ID); err != nil || stored.State != store.CallStopped ||
-		stored.Session != "ses_done" || stored.Output != report.Output || stored.Err != "" {
-		t.Errorf("Call() в базе = %+v, %v; want запись с отчётом исполнителя", stored, err)
-	}
-	if saved, err := f.store.Session(ctx, f.reserved.Task.ID, RoleDeveloper); err != nil || saved.ID != "ses_done" {
-		t.Errorf("Session(developer) = %+v, %v; want ses_done", saved, err)
-	}
-	f.slotFree()
-	f.ranByNobody()
 }
 
 func TestStartWindowCoversTheWorstStartOfTheRun(t *testing.T) {
@@ -1263,6 +1314,54 @@ func TestContainerCallRepeatsWithoutSessionWhenSavedSessionIsUnavailable(t *test
 	}
 	f.slotFree()
 	f.ranByNobody()
+}
+
+// intercepting wraps the containers of the stand: before the first inspection it lets the test
+// do what another writer would do at that moment.
+type intercepting struct {
+	Containers
+	once   sync.Once
+	before func()
+}
+
+func (i *intercepting) Inspect(ctx context.Context, name string) (ContainerState, error) {
+	i.once.Do(i.before)
+	return i.Containers.Inspect(ctx, name)
+}
+
+func TestRecheckReportsTheConfirmedStopWhenItsOwnInspectionFails(t *testing.T) {
+	// Another writer confirmed the stop between the reading of the record and the inspection of
+	// this check, and the inspection itself fails: the record decides, and the check reports the
+	// confirmation instead of an unconfirmed call.
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	f.containers.set("kilo-man-call-1", true)
+	call, err := f.calls.startCall(ctx, f.reserved.Attempt.ID, RoleDeveloper, "mark-1")
+	if err != nil {
+		t.Fatalf("startCall() error = %v", err)
+	}
+	call.State, call.Err = store.CallUnknown, "остановка не подтверждена: контейнер вызова kilo-man-call-1 работает"+waiting
+	if err := f.store.FinishCall(ctx, call); err != nil {
+		t.Fatalf("FinishCall() error = %v", err)
+	}
+	const confirmed = "остались процессы вызова pid 7 (потомок вне группы процессов); остановка подтверждена: контейнер вызова kilo-man-call-1 не работает"
+	f.calls.containers = &intercepting{Containers: f.containers, before: func() {
+		// The one-shot run confirmed the stop a moment earlier and recorded it; and now Docker
+		// does not answer this check.
+		f.containers.set("kilo-man-call-1", false)
+		other := call
+		other.State, other.Err = store.CallStopped, confirmed
+		if _, err := f.store.SettleCall(ctx, other); err != nil {
+			t.Errorf("SettleCall() другого писателя error = %v", err)
+		}
+		f.containers.blind = true
+	}}
+
+	after, err := f.calls.Recheck(ctx, call)
+	if err != nil || after.State != store.CallStopped || after.Err != confirmed {
+		t.Errorf("Recheck() = %+v, %v; want подтверждённая запись другого писателя без ошибки", after, err)
+	}
+	f.slotFree()
 }
 
 func TestRecheckDecidesNothingWhenTheCoordinatorIsStopped(t *testing.T) {
