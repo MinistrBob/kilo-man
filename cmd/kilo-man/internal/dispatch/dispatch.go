@@ -34,6 +34,7 @@ type GitHub interface {
 	BranchHead(ctx context.Context, repo, branch string) (string, error)
 	Issue(ctx context.Context, repo string, number int) (github.Issue, error)
 	RequiredChecks(ctx context.Context, key github.CIKey, required []string) (github.CI, error)
+	Merge(ctx context.Context, repo string, number int, expectedHead, method string) (string, error)
 	AddLabels(ctx context.Context, repo string, issue int, labels []string) error
 	RemoveLabels(ctx context.Context, repo string, issue int, labels []string) error
 }
@@ -65,6 +66,8 @@ type Config struct {
 	Timeout  time.Duration // time limit of one call
 	Reworks  int           // limit of reworks of the task, DefaultReworks when zero
 	Slots    int           // common limit of simultaneously running agents
+
+	MergeMethod string // merge, squash or rebase; the merge commit by default
 }
 
 // Result is where the attempt stands after a step.
@@ -107,6 +110,12 @@ func New(st *store.Store, gh GitHub, roles Roles, config Config) (*Dispatcher, e
 	if config.Reworks == 0 {
 		config.Reworks = DefaultReworks
 	}
+	method, err := github.NormalizeMergeMethod(config.MergeMethod)
+	if err != nil {
+		return nil, fmt.Errorf("%w: метод мержа должен быть одним из %s, %s или %s",
+			ErrInvalid, github.MergeCommit, github.MergeSquash, github.MergeRebase)
+	}
+	config.MergeMethod = method
 	admit, err := NewAdmission(st, gh, AdmissionConfig{Repo: config.Repo, Base: config.Base,
 		Checks: config.Checks, Allowed: config.Allowed, Reviewer: config.Reviewer})
 	if err != nil {
@@ -117,17 +126,18 @@ func New(st *store.Store, gh GitHub, roles Roles, config Config) (*Dispatcher, e
 
 // Step reads the stage of the active attempt of the task, checks GitHub and performs the next
 // action: a call of a role, a saved observation or a transition. A step that fails leaves the
-// attempt where it stood. The stages reviewed and needs-human issue nothing. A call of the
-// attempt whose stop nobody confirmed is checked first, as after a restart: no role is issued
-// before the check, and the attempt goes to the human only when the check did not confirm the
-// stop.
+// attempt where it stood. The stages reviewed, needs-human and done issue nothing: the merge
+// is asked for by Merge, and after it the step observes the checks of the push to the working
+// branch. A call of the attempt whose stop nobody confirmed is checked first, as after a
+// restart: no role is issued before the check, and the attempt goes to the human only when
+// the check did not confirm the stop.
 func (d *Dispatcher) Step(ctx context.Context, taskID int64) (Result, error) {
 	attempt, err := d.store.ActiveAttempt(ctx, taskID)
 	if err != nil {
 		return Result{}, err
 	}
 	switch attempt.Stage {
-	case store.StageReviewed, store.StageNeedsHuman:
+	case store.StageReviewed, store.StageNeedsHuman, store.StageDone:
 		return Result{Stage: attempt.Stage, Reason: attempt.Reason, SHA: attempt.SHA}, nil
 	}
 	call, check, err := d.unsettled(ctx, attempt)
@@ -152,6 +162,10 @@ func (d *Dispatcher) Step(ctx context.Context, taskID int64) (Result, error) {
 		return d.review(ctx, attempt)
 	case store.StageRework:
 		return d.rework(ctx, attempt)
+	case store.StageTargetCI:
+		// The wait for the checks of the push to the working branch goes on, as after a restart.
+		result, err := d.targetCI(ctx, attempt, nil)
+		return result.Result, err
 	}
 	return Result{}, fmt.Errorf("попытка %d: неизвестная стадия %q", attempt.ID, attempt.Stage)
 }

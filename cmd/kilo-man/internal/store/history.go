@@ -29,6 +29,12 @@ const (
 	StageRework = "rework"
 	// StageReviewed means the reviewer confirmed PASS on the current HEAD.
 	StageReviewed = "reviewed"
+	// StageTargetCI means the pull request is merged and the required checks of the push to the
+	// working branch are observed on the commit of the merge until they complete.
+	StageTargetCI = "target-ci"
+	// StageDone means the required checks of the push to the working branch passed on the commit
+	// of the merge: the result of the task is confirmed in the working branch.
+	StageDone = "done"
 	// StageNeedsHuman means the task waits for a human decision; nothing is issued.
 	StageNeedsHuman = "needs-human"
 )
@@ -202,7 +208,18 @@ func (s *Store) SetStage(ctx context.Context, attemptID int64, stage, reason, sh
 		return Event{}, fmt.Errorf("%w: попытка и стадия должны быть заполнены, получены %d и %q",
 			ErrInvalid, attemptID, stage)
 	}
-	return s.journal(ctx, attemptID, stage, reason, sha, callID, role, "")
+	return s.journal(ctx, attemptID, stage, reason, sha, callID, role, "", "")
+}
+
+// Merged saves the commit GitHub named as the result of the merge of the pull request of the
+// attempt, moves the attempt to the stage and appends the entry to its journal in one
+// transaction, as SetStage does. The HEAD of the attempt stays the one the pull request had:
+// the commit of the merge is kept apart from it, and the later transitions leave it as it is.
+func (s *Store) Merged(ctx context.Context, attemptID int64, merge, stage, reason, sha string) (Event, error) {
+	if merge == "" {
+		return Event{}, fmt.Errorf("%w: коммит результата мержа должен быть заполнен", ErrInvalid)
+	}
+	return s.journal(ctx, attemptID, stage, reason, sha, 0, "", "", merge)
 }
 
 // Interrupt appends the entry about the interrupted call to the journal in one transaction and
@@ -211,7 +228,7 @@ func (s *Store) SetStage(ctx context.Context, attemptID int64, stage, reason, sh
 // and the HEAD stay as they were. A call gets one such entry: a second one changes nothing
 // and reports ErrInvalid.
 func (s *Store) Interrupt(ctx context.Context, attemptID, callID int64, cause string) (Event, error) {
-	return s.journal(ctx, attemptID, "", cause, "", callID, "", EventInterrupt)
+	return s.journal(ctx, attemptID, "", cause, "", callID, "", EventInterrupt, "")
 }
 
 // Resume appends the entry about the continuation of an interrupted call to the journal and
@@ -219,14 +236,14 @@ func (s *Store) Interrupt(ctx context.Context, attemptID, callID int64, cause st
 // and only the reason changes; with a stage the attempt moves to it on the HEAD, as SetStage
 // says. IssuedCalls does not count the entry: the continuation is not a new issue.
 func (s *Store) Resume(ctx context.Context, attemptID int64, stage, reason, sha string, callID int64, role string) (Event, error) {
-	return s.journal(ctx, attemptID, stage, reason, sha, callID, role, EventResume)
+	return s.journal(ctx, attemptID, stage, reason, sha, callID, role, EventResume, "")
 }
 
 // Waited refreshes the cause of the wait for the human that follows the unconfirmed stop of
 // the call: the journal gets one more entry of the wait, of the kind of the interruption, with
 // the call and the cause.
 func (s *Store) Waited(ctx context.Context, attemptID, callID int64, cause string) (Event, error) {
-	return s.journal(ctx, attemptID, "", cause, "", callID, "", EventInterrupt)
+	return s.journal(ctx, attemptID, "", cause, "", callID, "", EventInterrupt, "")
 }
 
 // ToHuman moves the attempt to the human because the stop of the call is not confirmed, in one
@@ -289,8 +306,9 @@ func (s *Store) ToHuman(ctx context.Context, attemptID, callID int64, cause stri
 // journal appends the entry of the kind to the journal of the attempt and updates the attempt
 // in one transaction. Without a stage the attempt keeps its stage and HEAD and only the reason
 // changes; the call then has to belong to the attempt and names the role of the entry. With a
-// stage the attempt moves to it on the HEAD, as SetStage says.
-func (s *Store) journal(ctx context.Context, attemptID int64, stage, reason, sha string, callID int64, role, kind string) (Event, error) {
+// stage the attempt moves to it on the HEAD, as SetStage says, and a merge that is filled is
+// saved as the commit of the merge.
+func (s *Store) journal(ctx context.Context, attemptID int64, stage, reason, sha string, callID int64, role, kind, merge string) (Event, error) {
 	if attemptID < 1 || (stage == "" && kind == "") {
 		return Event{}, fmt.Errorf("%w: попытка и стадия должны быть заполнены, получены %d и %q",
 			ErrInvalid, attemptID, stage)
@@ -332,6 +350,11 @@ func (s *Store) journal(ctx context.Context, attemptID int64, stage, reason, sha
 			return Event{}, fmt.Errorf("запись стадии: %w", err)
 		} else if count == 0 {
 			return Event{}, fmt.Errorf("попытка %d: %w", attemptID, ErrNotFound)
+		}
+		if merge != "" {
+			if _, err := tx.ExecContext(ctx, `UPDATE attempts SET merge_sha = ? WHERE id = ?`, merge, attemptID); err != nil {
+				return Event{}, fmt.Errorf("запись стадии: %w", err)
+			}
 		}
 		if callID > 0 {
 			var owner int64
@@ -664,13 +687,13 @@ func (s *Store) Remarks(ctx context.Context, attemptID int64) ([]Remark, error) 
 }
 
 // migrate brings a database created by a former schema to the current one: the attempts get
-// their stage and the body of their issue, an attempt that has none starts in the developing
-// stage, the pull requests get the commit of the base branch, and the journal gets the kind of
-// its entries.
+// their stage, the body of their issue and the commit of the merge, an attempt that has no stage
+// starts in the developing stage, the pull requests get the commit of the base branch, and the
+// journal gets the kind of its entries.
 func migrate(db *sql.DB) error {
 	for _, column := range []struct{ table, name string }{
 		{"attempts", "stage"}, {"attempts", "reason"}, {"attempts", "sha"}, {"attempts", "issue_body"},
-		{"pull_requests", "base_sha"}, {"events", "kind"},
+		{"attempts", "merge_sha"}, {"pull_requests", "base_sha"}, {"events", "kind"},
 	} {
 		present, err := hasColumn(db, column.table, column.name)
 		if err != nil {

@@ -15,6 +15,7 @@ type PullRequest struct {
 	Number     int       `json:"number"`
 	State      string    `json:"state"` // open or closed
 	Merged     bool      `json:"merged"`
+	MergeSHA   string    `json:"merge_commit_sha"` // the commit GitHub named as the result of the merge, for a merged pull request
 	HeadBranch string    `json:"head_branch"`
 	HeadSHA    string    `json:"head_sha"` // the HEAD the next checks and reviews belong to
 	BaseBranch string    `json:"base_branch"`
@@ -61,6 +62,7 @@ func (c *Client) PullRequest(ctx context.Context, repo string, number int) (Pull
 		Number  int    `json:"number"`
 		State   string `json:"state"`
 		Merged  bool   `json:"merged"`
+		Merge   string `json:"merge_commit_sha"`
 		HTMLURL string `json:"html_url"`
 		Head    struct {
 			Ref string `json:"ref"`
@@ -78,7 +80,7 @@ func (c *Client) PullRequest(ctx context.Context, repo string, number int) (Pull
 		return PullRequest{}, fmt.Errorf("PR %s#%d: %w: неполный ответ", repo, number, ErrUnavailable)
 	}
 	pr := PullRequest{
-		Number: raw.Number, State: raw.State, Merged: raw.Merged,
+		Number: raw.Number, State: raw.State, Merged: raw.Merged, MergeSHA: raw.Merge,
 		HeadBranch: raw.Head.Ref, HeadSHA: raw.Head.SHA, BaseBranch: raw.Base.Ref, BaseSHA: raw.Base.SHA, URL: raw.HTMLURL,
 	}
 

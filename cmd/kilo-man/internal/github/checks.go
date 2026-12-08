@@ -39,6 +39,9 @@ const (
 	CIFailure = "failure"
 )
 
+// ConclusionCancelled is the GitHub conclusion of a job somebody cancelled: it did not pass.
+const ConclusionCancelled = "cancelled"
+
 // Check is the observed state of one required check.
 type Check struct {
 	Name       string `json:"name"`
@@ -150,7 +153,7 @@ func checkState(status, conclusion string) string {
 	switch conclusion {
 	case "success":
 		return CISuccess
-	case "cancelled":
+	case ConclusionCancelled:
 		return CIPending
 	default:
 		return CIFailure

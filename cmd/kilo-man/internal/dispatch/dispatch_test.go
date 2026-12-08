@@ -37,27 +37,30 @@ const baseHead = "cccc000000000000000000000000000000000000"
 // fakeGitHub answers the dispatcher from memory. trace collects the order of the requests of
 // one check next to the checks of the executor.
 type fakeGitHub struct {
-	pull     github.PullRequest
-	ci       map[string]github.CI // by commit; a commit without an entry passed every check
-	keys     []github.CIKey
-	ciErr    error
-	pullErr  error
-	headErr  error
-	labeled  []int
-	labels   []string
-	labelErr error
-	files    []string
-	filesErr error
-	issue    github.Issue
-	issueErr error
+	pull      github.PullRequest
+	ci        map[string]github.CI // by commit; a commit without an entry passed every check
+	keys      []github.CIKey
+	ciErr     error
+	pullErr   error
+	headErr   error
+	labeled   []int
+	labels    []string
+	labelErr  error
+	unlabeled []int
+	removed   []string
+	removeErr error
+	trace     *[]string
+	merges    []mergeAsk
+	mergeSHA  string
+	mergeErr  error
+	files     []string
+	filesErr  error
+	issue     github.Issue
+	issueErr  error
 	// branch is the commit of the working branch as GitHub reports it now.
 	branch     string
 	branchErr  error
 	branchRead []string
-	unlabeled  []int
-	removed    []string
-	removeErr  error
-	trace      *[]string
 }
 
 func (f *fakeGitHub) PullRequest(ctx context.Context, repo string, number int) (github.PullRequest, error) {
@@ -140,6 +143,21 @@ func (f *fakeGitHub) RemoveLabels(ctx context.Context, repo string, issue int, l
 		}
 	}
 	return nil
+}
+
+// Merge records the request and answers with the commit of the merge, or with mergeErr.
+func (f *fakeGitHub) Merge(ctx context.Context, repo string, number int, expectedHead, method string) (string, error) {
+	if f.trace != nil {
+		*f.trace = append(*f.trace, "github: merge")
+	}
+	f.merges = append(f.merges, mergeAsk{repo: repo, number: number, head: expectedHead, method: method})
+	if f.mergeErr != nil {
+		return "", f.mergeErr
+	}
+	if f.mergeSHA == "" {
+		f.mergeSHA = mergeM
+	}
+	return f.mergeSHA, nil
 }
 
 // fakeRoles records the commands of the dispatcher and creates the calls in the store as the
