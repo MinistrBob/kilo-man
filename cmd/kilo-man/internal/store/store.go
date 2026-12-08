@@ -520,6 +520,34 @@ func (s *Store) FinishCall(ctx context.Context, call Call) error {
 	return nil
 }
 
+// FinishCallUnlessStopped stores what was observed at the end of the call like FinishCall, but
+// only while no other check has confirmed its stop: a record that is already stopped keeps the
+// report of the check that confirmed it, and a writer that learned less does not overwrite it.
+// It reports whether the record was written.
+func (s *Store) FinishCallUnlessStopped(ctx context.Context, call Call) (bool, error) {
+	if call.State != CallStopped && call.State != CallUnknown {
+		return false, fmt.Errorf("%w: состояние вызова должно быть %q или %q, получено %q",
+			ErrInvalid, CallStopped, CallUnknown, call.State)
+	}
+	updated, err := s.db.ExecContext(ctx, `UPDATE calls SET state = ?, session_id = ?, output = ?, error = ?, finished_at = ?
+		WHERE id = ? AND state <> ?`, call.State, call.Session, call.Output, call.Err, formatTime(now()), call.ID, CallStopped)
+	if err != nil {
+		return false, fmt.Errorf("завершение вызова %d: %w", call.ID, err)
+	}
+	count, err := updated.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("завершение вызова %d: %w", call.ID, err)
+	}
+	if count == 1 {
+		return true, nil
+	}
+	// Nothing was written: the call is gone, or another check confirmed its stop first.
+	if _, err := s.Call(ctx, call.ID); err != nil {
+		return false, fmt.Errorf("завершение вызова %d: %w", call.ID, err)
+	}
+	return false, nil
+}
+
 // Call returns the stored call, or ErrNotFound when it does not exist.
 func (s *Store) Call(ctx context.Context, id int64) (Call, error) {
 	call, err := scanCall(s.db.QueryRowContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at

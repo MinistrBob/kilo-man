@@ -29,6 +29,13 @@ func (c *Calls) starting(call store.Call) bool {
 	return c.now().Before(call.StartedAt.Add(c.pace.ready + c.pace.grace))
 }
 
+// running tells whether the container of the call works. A container that cannot be inspected
+// counts as working: inside the window of the start nothing is done on a guess.
+func (c *Calls) running(ctx context.Context, callID int64) bool {
+	state, err := c.containers.Inspect(ctx, ContainerName(callID))
+	return err != nil || state.Running
+}
+
 // pace bounds the waits of a call in its container.
 type pace struct {
 	ready   time.Duration // the started executor answers within it
@@ -38,9 +45,16 @@ type pace struct {
 	request time.Duration // one request to the executor or to Docker
 }
 
-// containerPace is the pace of the deployed coordinator.
-var containerPace = pace{ready: 30 * time.Second, grace: time.Minute, stop: 10 * time.Second,
-	poll: time.Second, request: 30 * time.Second}
+// requestTimeout bounds one request to the executor of a call.
+const requestTimeout = 30 * time.Second
+
+// containerPace is the pace of the deployed coordinator. The grace covers the worst start of a
+// call before its executor has the call: two requests to Docker (create and start) and the
+// request that posts the call. Added to the readiness wait, it is the window of the start
+// (Calls.starting) inside which the periodic check leaves the container alone;
+// TestStartWindowCoversTheWorstStartOfTheRun ties the window to that path.
+var containerPace = pace{ready: 30 * time.Second, grace: 2*dockerTimeout + requestTimeout,
+	stop: 10 * time.Second, poll: time.Second, request: requestTimeout}
 
 // NewContainerCalls returns the calls that run every call through the executor in the container
 // of the call. containers creates, inspects, stops and removes the containers; executor names
@@ -97,8 +111,10 @@ func (c *Calls) callsInContainer(ctx context.Context, taskID, attemptID int64, c
 // the call and reports its end within the timeout of the command and a margin, the call is
 // stopped in the executor whatever came of it, and the container is killed and inspected. The
 // stop is confirmed only by the inspection (haltContainer). While the container runs or Docker
-// cannot tell, the call stays unknown and keeps the slot and the worktree. unavailable reports
-// that the executor could not continue the saved session; the slot stays for a repeated call.
+// cannot tell, the call stays unknown and keeps the slot and the worktree. A record that another
+// check confirmed stopped in the meantime keeps its report and comes back as it stands.
+// unavailable reports that the executor could not continue the saved session; the slot stays
+// for a repeated call.
 func (c *Calls) callInContainer(ctx context.Context, taskID, attemptID int64, cmd Command, session string,
 	took bool) (call store.Call, unavailable bool, err error) {
 	mark, err := newMark()
@@ -126,8 +142,18 @@ func (c *Calls) callInContainer(ctx context.Context, taskID, attemptID int64, cm
 	if confirmed {
 		_ = c.containers.Remove(ctx, ContainerName(call.ID))
 	}
-	if err := c.store.FinishCall(ctx, call); err != nil {
+	// The periodic check may confirm the stop while this one-shot run is still polling: that
+	// record carries the report of the executor and is more informed than this one, so it is
+	// not overwritten. The caller gets the record as it stands.
+	written, err := c.store.FinishCallUnlessStopped(ctx, call)
+	if err != nil {
 		return call, false, err
+	}
+	if !written {
+		if call, err = c.store.Call(ctx, call.ID); err != nil {
+			return call, false, err
+		}
+		return call, false, nil
 	}
 	if call.Session != "" {
 		if err := c.store.SaveSession(ctx, taskID, call.Role, call.Session); err != nil {
@@ -349,10 +375,11 @@ func (c *Calls) Recheck(ctx context.Context, call store.Call) (store.Call, error
 		case ctx.Err() != nil:
 			// The coordinator was stopped while asking: nothing is decided and the container stays.
 			return call, ctx.Err()
-		case c.starting(call):
+		case c.starting(call) && (errors.Is(err, ErrNoCall) || c.running(ctx, call.ID)):
 			// Inside the window of its start the call may not have been posted yet and its
 			// executor may not be listening yet: not knowing the call and not answering prove
-			// nothing, and the container stays. Past the window the container goes.
+			// nothing, and the running container stays. A container that does not run anymore
+			// is confirmed at once, and past the window the container goes.
 			return call, fmt.Errorf("%w: контейнер вызова %s не тронут до истечения срока запуска",
 				ErrExecutorNotReady, ContainerName(call.ID))
 		case errors.Is(err, ErrNoCall):
