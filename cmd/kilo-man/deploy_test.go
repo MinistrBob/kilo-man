@@ -473,19 +473,26 @@ func TestDispatchBuildsTheRolesByTheExecutorFlags(t *testing.T) {
 	}
 	t.Cleanup(func() { buildCalls = former })
 
-	step := func(extra ...string) (int, dispatch.Result, string) {
-		t.Helper()
-		args := []string{"dispatch", "--db", db, "--task", strconv.Itoa(int(reserved.Task.ID)), "--github", "example/tp",
+	command := func(storage string, extra ...string) []string {
+		args := []string{"dispatch", "--db", storage, "--task", strconv.Itoa(int(reserved.Task.ID)), "--github", "example/tp",
 			"--repo", "/work/tp", "--worktree", "/work/issue-9", "--branch", "feature/9-single-slot",
 			"--spec", "https://github.com/example/tp/blob/644fba9/docs/spec.md", "--checks", "check",
 			"--reviewer", "reviewer-bot", "--model", "provider/model", "--recover"}
+		return append(args, extra...)
+	}
+	perform := func(args []string) (int, dispatch.Result, string) {
+		t.Helper()
 		var stdout, stderr bytes.Buffer
-		code := run(append(args, extra...), &stdout, &stderr)
+		code := run(args, &stdout, &stderr)
 		var result dispatch.Result
 		if err := json.Unmarshal(stdout.Bytes(), &result); err != nil && stdout.Len() > 0 {
-			t.Fatalf("dispatch(%q) = %d, stdout = %q, stderr = %q; want JSON результата", extra, code, stdout.String(), stderr.String())
+			t.Fatalf("dispatch(%q) = %d, stdout = %q, stderr = %q; want JSON результата", args, code, stdout.String(), stderr.String())
 		}
 		return code, result, stderr.String()
+	}
+	step := func(extra ...string) (int, dispatch.Result, string) {
+		t.Helper()
+		return perform(command(db, extra...))
 	}
 	// The check reached the stand-in of the executor both times: the role is reported as working.
 	want := dispatch.Result{Stage: store.StageDeveloping, Reason: dispatch.RoleRunning}
@@ -510,10 +517,15 @@ func TestDispatchBuildsTheRolesByTheExecutorFlags(t *testing.T) {
 		t.Errorf("исполнитель ролей построен по %+v; want без контейнеров, с путём к Kilo CLI из флага", made)
 	}
 
-	// The image without the network is a refusal before anything is built, as in run.
-	if code, _, stderr := step("--executor-image", "kilo-man-executor:test"); code != 2 ||
+	// The image without the network is a refusal before anything is built or opened, as in run:
+	// the storage the flag names stays untouched, so a base that does not exist is not created.
+	absent := filepath.Join(t.TempDir(), "absent", "km.sqlite")
+	if code, _, stderr := perform(command(absent, "--executor-image", "kilo-man-executor:test")); code != 2 ||
 		!strings.Contains(stderr, "с --executor-image нужен --executor-network") {
 		t.Errorf("dispatch с образом без сети = %d, stderr = %q; want 2 и причину", code, stderr)
+	}
+	if _, err := os.Stat(absent); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("после отказа с образом без сети база %s существует: %v; want не тронута до отказа", absent, err)
 	}
 	if len(made) != 2 || len(requests) != 0 {
 		t.Errorf("после отказа построено %d исполнителей, обращений к GitHub %q; want без новых", len(made), requests)
