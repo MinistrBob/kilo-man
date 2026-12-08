@@ -571,7 +571,7 @@ func runDispatch(args []string, stdout, stderr io.Writer) int {
 	task := flags.Int64("task", 0, "идентификатор задачи в базе")
 	githubRepo := flags.String("github", "", "репозиторий GitHub ТП в виде owner/name")
 	repo := flags.String("repo", "", "локальный репозиторий ТП; в контейнерном режиме — путь клона внутри контейнера")
-	base := flags.String("base", "origin/develop", "рабочая ветка ТП в виде origin/develop или develop")
+	base := flags.String("base", "origin/develop", "рабочая ветка ТП в виде origin/develop или develop; с «/» в имени — вместе с удалённым хранилищем, как origin/e2e/m1")
 	worktree := flags.String("worktree", "", "абсолютный путь worktree первой выдачи")
 	branch := flags.String("branch", "", "ветка задачи")
 	spec := flags.String("spec", "", "ссылка на принятую редакцию ТЗ")
@@ -661,7 +661,7 @@ func runAdmit(args []string, stdout, stderr io.Writer) int {
 	db := flags.String("db", "", "база SQLite КМ")
 	task := flags.Int64("task", 0, "идентификатор задачи в базе")
 	githubRepo := flags.String("github", "", "репозиторий GitHub ТП в виде owner/name")
-	base := flags.String("base", "origin/develop", "рабочая ветка ТП в виде origin/develop или develop")
+	base := flags.String("base", "origin/develop", "рабочая ветка ТП в виде origin/develop или develop; с «/» в имени — вместе с удалённым хранилищем, как origin/e2e/m1")
 	checks := flags.String("checks", "", "имена обязательных проверок через запятую")
 	reviewer := flags.String("reviewer", "", "учётная запись GitHub роли reviewer")
 	var allowed []string
@@ -721,7 +721,7 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 	db := flags.String("db", "", "база SQLite КМ")
 	task := flags.Int64("task", 0, "идентификатор задачи в базе")
 	githubRepo := flags.String("github", "", "репозиторий GitHub ТП в виде owner/name")
-	base := flags.String("base", "origin/develop", "рабочая ветка ТП в виде origin/develop или develop")
+	base := flags.String("base", "origin/develop", "рабочая ветка ТП в виде origin/develop или develop; с «/» в имени — вместе с удалённым хранилищем, как origin/e2e/m1")
 	checks := flags.String("checks", "", "имена обязательных проверок через запятую")
 	reviewer := flags.String("reviewer", "", "учётная запись GitHub роли reviewer")
 	method := flags.String("merge-method", github.MergeCommit, "метод мержа: merge, squash или rebase")
@@ -783,9 +783,12 @@ func checkNames(checks string) []string {
 }
 
 // prBranch names the base branch of the pull request for the working branch of the target
-// project: origin/develop gives develop, a name without a remote stays as it is.
+// project: the branch without the name of its remote, as Git is given the working branch.
+// origin/develop and origin/e2e/m1 give develop and e2e/m1; a name without a slash stays as it
+// is. The first component of a name with a slash is taken for the remote: a branch whose own
+// name has a slash is named with its remote, as origin/release/1.0.
 func prBranch(base string) string {
-	if _, name, found := strings.Cut(base, "/"); found && !strings.Contains(name, "/") {
+	if _, name, found := strings.Cut(base, "/"); found {
 		return name
 	}
 	return base
