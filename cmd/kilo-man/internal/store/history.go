@@ -38,10 +38,10 @@ const LabelNeedsHuman = "status:needs-human"
 
 // Kinds of the entries of the journal. An entry without a kind is a common transition.
 const (
-	// EventInterrupt marks the entry about a call the restart of the coordinator interrupted: it
-	// names the call in the stage the attempt stood in when the call was cut off, and the entry
-	// of the wait for the human that follows the unconfirmed stop of the call. The call gets one
-	// such entry per stage.
+	// EventInterrupt marks the entry about a call the journal does not tell the end of, as a
+	// rule one the restart of the coordinator interrupted: it names the call in the stage the
+	// attempt stood in when the call was cut off, and the entry of the wait for the human that
+	// follows the unconfirmed stop of the call. The call gets one such entry per stage.
 	EventInterrupt = "interrupt"
 	// EventResume marks the entry about the continuation of an interrupted call: the call it
 	// names continues the work of the former one and is not a new issue.

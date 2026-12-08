@@ -343,3 +343,179 @@ func TestCheckTrustsOnlyTheCallTheStoreKeepsStopped(t *testing.T) {
 		})
 	}
 }
+
+func TestReturnWithANewHeadKeepsTheLabelWhileGitHubRefuses(t *testing.T) {
+	// Главный сценарий issue: push B, неподтверждённая остановка, подтверждение оператором.
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	f.openPull(headA)
+	f.step()
+	f.failOn(headA, commentA)
+	interrupted := f.interrupt(runner.RoleDeveloper)
+	f.roles.recheckErr = fmt.Errorf("попытка %d: %w: контейнер вызова продолжает работать",
+		f.attempt.ID, store.ErrCallActive)
+	if _, err := f.d.Recover(ctx, f.task.ID); err != nil {
+		t.Fatalf("Recover() error = %v", err)
+	}
+	f.expectStage(store.StageNeedsHuman, headA, "не подтверждена")
+	saved := f.attemptNow()
+	before := len(events(t, f))
+
+	// Исполнитель подтвердил остановку, GitHub держит B, чтение головы базовой ветки отказало.
+	f.openPull(headB)
+	f.roles.recheckErr = nil
+	f.gh.branchErr = fmt.Errorf("ветка %s: %w", base, github.ErrUnavailable)
+	if _, err := f.d.Recheck(ctx, f.task.ID); !errors.Is(err, github.ErrUnavailable) {
+		t.Fatalf("Recheck() при отказе BranchHead error = %v; want %v", err, github.ErrUnavailable)
+	}
+	if got := f.attemptNow(); got != saved {
+		t.Errorf("попытка = %+v; want без изменений %+v", got, saved)
+	}
+	if len(events(t, f)) != before || len(f.gh.unlabeled) != 0 || len(f.gh.labels) != 1 ||
+		f.interruptions(interrupted.ID) != 1 {
+		t.Errorf("после отказа BranchHead записей %d (было %d), снятий %d, меток %d, прерываний %d; want без изменений и метка на месте",
+			len(events(t, f)), before, len(f.gh.unlabeled), len(f.gh.labels), f.interruptions(interrupted.ID))
+	}
+
+	// GitHub восстановился: возврат завершается, B сохранён с головой базовой ветки, метка снята один раз.
+	f.gh.branchErr = nil
+	result, err := f.d.Recheck(ctx, f.task.ID)
+	if err != nil || result.Stage != store.StageWaitingPRCI || result.SHA != headB {
+		t.Fatalf("Recheck() = %+v, %v; want %s на %s", result, err, store.StageWaitingPRCI, headB)
+	}
+	if pull, err := f.st.PullRequest(ctx, f.attempt.ID); err != nil || pull.HeadSHA != headB || pull.BaseSHA != baseHead {
+		t.Errorf("PullRequest() = %+v, %v; want HEAD %s с базой %s", pull, err, headB, baseHead)
+	}
+	if len(f.gh.unlabeled) != 1 || len(f.gh.labels) != 0 {
+		t.Errorf("снятий %d, меток %d; want метка снята один раз", len(f.gh.unlabeled), len(f.gh.labels))
+	}
+	if got := f.interruptions(interrupted.ID); got != 1 || len(f.roles.commands) != 2 {
+		t.Errorf("прерываний %d, команд %d; want 1 и ничего не выдано", got, len(f.roles.commands))
+	}
+}
+
+// labelled reports whether the stand-in issue still carries the label of the human.
+func labelled(f *fixture) bool {
+	for _, label := range f.gh.labels {
+		if label == store.LabelNeedsHuman {
+			return true
+		}
+	}
+	return false
+}
+
+func TestReturnByAVerdictKeepsTheLabelWhileTheAttemptWaits(t *testing.T) {
+	// Вердикт прерванного reviewer ведёт обратно в needs-human: метка не снимается зря.
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	f.openPull(headA)
+	f.step()
+	if _, err := f.st.SetStage(ctx, f.attempt.ID, store.StageReviewing, "обязательный CI успешен",
+		headA, 0, ""); err != nil {
+		t.Fatalf("SetStage(reviewing) error = %v", err)
+	}
+	const question = "новое | NEEDS-HUMAN | повторять ли выдачу?"
+	cutOff := f.cutOff(verdictBlock(Fail, headA, question), commentA, true)
+	f.roles.recheckErr = fmt.Errorf("попытка %d: %w: контейнер вызова продолжает работать",
+		f.attempt.ID, store.ErrCallActive)
+	if _, err := f.d.Recover(ctx, f.task.ID); err != nil {
+		t.Fatalf("Recover() error = %v", err)
+	}
+	f.expectStage(store.StageNeedsHuman, headA, "не подтверждена")
+	before := len(events(t, f))
+
+	// Исполнитель подтвердил остановку, вердикт применяется; постановка метки в этом окне отказала.
+	f.roles.recheckErr = nil
+	f.gh.labelErr = fmt.Errorf("issue %s#11: %w", repo, github.ErrUnauthorized)
+	if _, err := f.d.Recheck(ctx, f.task.ID); !errors.Is(err, github.ErrUnauthorized) {
+		t.Fatalf("Recheck() при отказе AddLabels error = %v; want %v", err, github.ErrUnauthorized)
+	}
+	if len(f.gh.unlabeled) != 0 || !labelled(f) || len(events(t, f)) != before {
+		t.Errorf("после отказа AddLabels снятий %d, метка на месте %v, записей %d (было %d); want без снятия и без изменений",
+			len(f.gh.unlabeled), labelled(f), len(events(t, f)), before)
+	}
+	f.expectStage(store.StageNeedsHuman, headA, "не подтверждена")
+
+	// GitHub восстановился: вердикт ведёт в needs-human, метка ни разу не снималась.
+	f.gh.labelErr = nil
+	returned, err := f.d.Recheck(ctx, f.task.ID)
+	if err != nil || returned.Stage != store.StageNeedsHuman || !strings.Contains(returned.Reason, "повторять ли выдачу") {
+		t.Fatalf("Recheck() = %+v, %v; want needs-human по вопросу владельца", returned, err)
+	}
+	if len(f.gh.unlabeled) != 0 || !labelled(f) || f.interruptions(cutOff.ID) != 1 {
+		t.Errorf("снятий %d, метка на месте %v, прерываний %d; want метка не тронута, одна запись о прерывании",
+			len(f.gh.unlabeled), labelled(f), f.interruptions(cutOff.ID))
+	}
+}
+
+func TestReturnByAVerdictAwayFromTheHumanTakesTheLabelOff(t *testing.T) {
+	// Вердикт прерванного reviewer ведёт в доработку: метка снята один раз, без повторной постановки.
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	f.openPull(headA)
+	f.step()
+	if _, err := f.st.SetStage(ctx, f.attempt.ID, store.StageReviewing, "обязательный CI успешен",
+		headA, 0, ""); err != nil {
+		t.Fatalf("SetStage(reviewing) error = %v", err)
+	}
+	cutOff := f.cutOff(verdictBlock(Fail, headA, remarkScenario), commentA, true)
+	f.roles.recheckErr = fmt.Errorf("попытка %d: %w: контейнер вызова продолжает работать",
+		f.attempt.ID, store.ErrCallActive)
+	if _, err := f.d.Recover(ctx, f.task.ID); err != nil {
+		t.Fatalf("Recover() error = %v", err)
+	}
+	f.expectStage(store.StageNeedsHuman, headA, "не подтверждена")
+	labels := len(f.gh.labeled)
+
+	f.roles.recheckErr = nil
+	returned, err := f.d.Recheck(ctx, f.task.ID)
+	if err != nil || returned.Stage != store.StageRework || !strings.Contains(returned.Reason, "reviewer: FAIL на "+headA) {
+		t.Fatalf("Recheck() = %+v, %v; want rework по вердикту", returned, err)
+	}
+	if len(f.gh.unlabeled) != 1 || labelled(f) || len(f.gh.labeled) != labels || f.interruptions(cutOff.ID) != 1 {
+		t.Errorf("снятий %d, метка на месте %v, постановок %d (было %d), прерываний %d; want метка снята один раз без повторной постановки",
+			len(f.gh.unlabeled), labelled(f), len(f.gh.labeled), labels, f.interruptions(cutOff.ID))
+	}
+	if roles := f.rolesOfCommands(); len(roles) != 1 {
+		t.Errorf("роли = %q; want без второго reviewer", roles)
+	}
+}
+
+func TestACallLeftWithoutAnEntryIsNotCalledInterrupted(t *testing.T) {
+	// Первый вызов developer завершился штатно, шаг упал на запросе к GitHub: сверки не было.
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	f.gh.headErr = fmt.Errorf("PR по ветке: %w", github.ErrUnavailable)
+	if _, err := f.d.Step(ctx, f.task.ID); !errors.Is(err, github.ErrUnavailable) {
+		t.Fatalf("Step() при отказе GitHub error = %v; want %v", err, github.ErrUnavailable)
+	}
+	call := f.roles.calls[0]
+	if saved, err := f.st.Call(ctx, call.ID); err != nil || saved.State != store.CallStopped {
+		t.Fatalf("Call() = %+v, %v; want штатно завершённый вызов", saved, err)
+	}
+	f.gh.headErr = nil
+	f.openPull(headA)
+	f.trace = nil
+
+	result := f.step()
+	if result.Stage != store.StageWaitingPRCI || result.SHA != headA || len(f.roles.commands) != 1 {
+		t.Fatalf("Step() = %+v, команд %d; want %s на %s без новой выдачи", result, len(f.roles.commands),
+			store.StageWaitingPRCI, headA)
+	}
+	// Вызов найден по записям вызовов; в журнале — нейтральная запись без слова «прерван».
+	var kept store.Event
+	for _, event := range events(t, f) {
+		if event.CallID == call.ID && event.Kind == store.EventInterrupt {
+			kept = event
+		}
+	}
+	if kept.ID == 0 || kept.Stage != store.StageDeveloping || strings.Contains(kept.Reason, "прерван") ||
+		!strings.Contains(kept.Reason, "шаг повторён после сбоя") {
+		t.Errorf("запись о вызове без записи = %+v; want нейтральная запись «шаг повторён после сбоя»", kept)
+	}
+	for _, request := range f.trace {
+		if request == "executor: check of the call" {
+			t.Errorf("запросы = %q; want без сверки: вызов завершился штатно", f.trace)
+		}
+	}
+}
