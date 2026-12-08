@@ -172,10 +172,14 @@ type fakeRoles struct {
 	calls      []store.Call
 	rechecks   []int64
 	recheckErr error
-	refuse     error
-	unknown    bool
-	nextOutput string
-	afterCall  func(call store.Call)
+	// recheckOther makes the check name another call; recheckSilent confirms the stop without
+	// keeping it in the store.
+	recheckOther  int64
+	recheckSilent bool
+	refuse        error
+	unknown       bool
+	nextOutput    string
+	afterCall     func(call store.Call)
 }
 
 func (f *fakeRoles) Assign(ctx context.Context, taskID int64, path, branch string) (store.Workspace, error) {
@@ -235,6 +239,12 @@ func (f *fakeRoles) Recheck(ctx context.Context, call store.Call) (store.Call, e
 	f.rechecks = append(f.rechecks, call.ID)
 	if f.recheckErr != nil {
 		return store.Call{}, f.recheckErr
+	}
+	if f.recheckOther != 0 {
+		return store.Call{ID: f.recheckOther, AttemptID: call.AttemptID, Role: call.Role, State: store.CallStopped}, nil
+	}
+	if f.recheckSilent {
+		return call, nil
 	}
 	// The executor confirms the stop: the call ends and the slot of its attempt goes free.
 	saved, err := f.st.Call(ctx, call.ID)

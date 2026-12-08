@@ -44,9 +44,10 @@ const LabelNeedsHuman = "status:needs-human"
 
 // Kinds of the entries of the journal. An entry without a kind is a common transition.
 const (
-	// EventInterrupt marks the entry about a call the restart of the coordinator interrupted: it
-	// names the call in the stage the attempt stood in when the call was cut off. The call gets
-	// one such entry.
+	// EventInterrupt marks the entry about a call the journal does not tell the end of, as a
+	// rule one the restart of the coordinator interrupted: it names the call in the stage the
+	// attempt stood in when the call was cut off, and the entry of the wait for the human that
+	// follows the unconfirmed stop of the call. The call gets one such entry per stage.
 	EventInterrupt = "interrupt"
 	// EventResume marks the entry about the continuation of an interrupted call: the call it
 	// names continues the work of the former one and is not a new issue.
@@ -238,6 +239,70 @@ func (s *Store) Resume(ctx context.Context, attemptID int64, stage, reason, sha 
 	return s.journal(ctx, attemptID, stage, reason, sha, callID, role, EventResume, "")
 }
 
+// Waited refreshes the cause of the wait for the human that follows the unconfirmed stop of
+// the call: the journal gets one more entry of the wait, of the kind of the interruption, with
+// the call and the cause.
+func (s *Store) Waited(ctx context.Context, attemptID, callID int64, cause string) (Event, error) {
+	return s.journal(ctx, attemptID, "", cause, "", callID, "", EventInterrupt)
+}
+
+// ToHuman moves the attempt to the human because the stop of the call is not confirmed, in one
+// transaction. The journal gets the entry about the interrupted call in the stage and on the
+// HEAD the attempt stood in, and then the entry of the wait with the cause; both are of the
+// kind of the interruption, so the wait is told apart from a wait for another reason. A call
+// gets one entry of the interruption per stage: a second one changes nothing and reports
+// ErrInvalid.
+func (s *Store) ToHuman(ctx context.Context, attemptID, callID int64, cause string) (Event, error) {
+	if attemptID < 1 {
+		return Event{}, fmt.Errorf("%w: попытка должна быть заполнена, получен %d", ErrInvalid, attemptID)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Event{}, fmt.Errorf("ожидание человека: %w", err)
+	}
+	defer tx.Rollback()
+	var stage, sha, role string
+	err = tx.QueryRowContext(ctx, `SELECT a.stage, a.sha, c.role FROM attempts a, calls c
+		WHERE a.id = ? AND c.id = ? AND c.attempt_id = a.id`, attemptID, callID).Scan(&stage, &sha, &role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Event{}, fmt.Errorf("попытка %d, вызов %d: %w", attemptID, callID, ErrNotFound)
+	}
+	if err != nil {
+		return Event{}, fmt.Errorf("ожидание человека: %w", err)
+	}
+	var recorded int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM events WHERE call_id = ? AND kind = ? AND stage = ?`,
+		callID, EventInterrupt, stage).Scan(&recorded); err != nil {
+		return Event{}, fmt.Errorf("ожидание человека: %w", err)
+	}
+	if recorded > 0 {
+		return Event{}, fmt.Errorf("%w: прерывание вызова %d уже записано", ErrInvalid, callID)
+	}
+	at := now()
+	stamp := formatTime(at)
+	var id int64
+	for _, entry := range []struct{ stage, reason string }{{stage, cause}, {StageNeedsHuman, cause}} {
+		inserted, err := tx.ExecContext(ctx, `INSERT INTO events (attempt_id, stage, reason, sha, call_id, role, created_at, kind)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, attemptID, entry.stage, entry.reason, sha, callID, role, stamp,
+			EventInterrupt)
+		if err != nil {
+			return Event{}, fmt.Errorf("ожидание человека: %w", err)
+		}
+		if id, err = inserted.LastInsertId(); err != nil {
+			return Event{}, fmt.Errorf("ожидание человека: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE attempts SET stage = ?, reason = ? WHERE id = ?`,
+		StageNeedsHuman, cause, attemptID); err != nil {
+		return Event{}, fmt.Errorf("ожидание человека: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return Event{}, fmt.Errorf("ожидание человека: %w", err)
+	}
+	return Event{ID: id, AttemptID: attemptID, Stage: StageNeedsHuman, Reason: cause, SHA: sha, CallID: callID,
+		Role: role, Kind: EventInterrupt, CreatedAt: at}, nil
+}
+
 // journal appends the entry of the kind to the journal of the attempt and updates the attempt
 // in one transaction. Without a stage the attempt keeps its stage and HEAD and only the reason
 // changes; the call then has to belong to the attempt and names the role of the entry. With a
@@ -262,10 +327,10 @@ func (s *Store) journal(ctx context.Context, attemptID int64, stage, reason, sha
 		if err != nil {
 			return Event{}, fmt.Errorf("запись стадии: %w", err)
 		}
-		if kind == EventInterrupt {
+		if kind == EventInterrupt && stage != StageNeedsHuman {
 			var recorded int
-			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM events WHERE call_id = ? AND kind = ?`,
-				callID, EventInterrupt).Scan(&recorded); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM events WHERE call_id = ? AND kind = ? AND stage = ?`,
+				callID, EventInterrupt, stage).Scan(&recorded); err != nil {
 				return Event{}, fmt.Errorf("запись стадии: %w", err)
 			}
 			if recorded > 0 {
@@ -330,14 +395,16 @@ func (s *Store) journal(ctx context.Context, attemptID int64, stage, reason, sha
 }
 
 // PendingResume returns the call of the role whose work is to be continued in the stage: the
-// last call the restart interrupted there, as long as no continuation of the role followed.
-// ErrNotFound means the stage has no such call.
+// last call the restart interrupted there on the HEAD the attempt stands on, as long as no
+// continuation of the role followed. An interruption on a former HEAD continues nothing: the
+// new commit starts the cycle again. ErrNotFound means the stage has no such call.
 func (s *Store) PendingResume(ctx context.Context, attemptID int64, stage, role string) (int64, error) {
 	var call sql.NullInt64
 	err := s.db.QueryRowContext(ctx, `SELECT call_id FROM events
 		WHERE attempt_id = ? AND kind = ? AND stage = ? AND role = ?
+			AND sha = (SELECT sha FROM attempts WHERE id = ?)
 			AND id > COALESCE((SELECT max(id) FROM events WHERE attempt_id = ? AND kind = ?), 0)
-		ORDER BY id DESC LIMIT 1`, attemptID, EventInterrupt, stage, role, attemptID, EventResume).Scan(&call)
+		ORDER BY id DESC LIMIT 1`, attemptID, EventInterrupt, stage, role, attemptID, attemptID, EventResume).Scan(&call)
 	if errors.Is(err, sql.ErrNoRows) || !call.Valid {
 		return 0, fmt.Errorf("попытка %d: %w", attemptID, ErrNotFound)
 	}
@@ -372,12 +439,19 @@ func (s *Store) Events(ctx context.Context, attemptID int64) ([]Event, error) {
 // IssuedCalls returns how many distinct calls of the role the journal of the attempt names for
 // the stage. Two entries of one call, such as the issue of a rework and its result, count once;
 // the entry about the interruption of the call keeps the issue counted. A continuation of an
-// interrupted call is not an issue and is not counted.
+// interrupted call is not an issue and is not counted, however many times the restart cuts the
+// continuation off: a call whose interruption follows an interrupted call of the same stage and
+// HEAD, with no ended continuation between them, continues that call.
 func (s *Store) IssuedCalls(ctx context.Context, attemptID int64, stage, role string) (int, error) {
 	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT count(DISTINCT call_id) FROM events
-		WHERE attempt_id = ? AND stage = ? AND role = ? AND call_id IS NOT NULL AND kind <> ?`,
-		attemptID, stage, role, EventResume).Scan(&count); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT count(DISTINCT e.call_id) FROM events e
+		WHERE e.attempt_id = ? AND e.stage = ? AND e.role = ? AND e.call_id IS NOT NULL AND e.kind <> ?
+			AND NOT (e.kind = ? AND EXISTS (
+				SELECT 1 FROM events p
+				WHERE p.attempt_id = e.attempt_id AND p.kind = ? AND p.stage = e.stage AND p.sha = e.sha AND p.id < e.id
+					AND NOT EXISTS (SELECT 1 FROM events r
+						WHERE r.attempt_id = e.attempt_id AND r.kind = ? AND r.id > p.id AND r.id < e.id)))`,
+		attemptID, stage, role, EventResume, EventInterrupt, EventInterrupt, EventResume).Scan(&count); err != nil {
 		return 0, fmt.Errorf("подсчёт вызовов роли %s в стадии %s попытки %d: %w", role, stage, attemptID, err)
 	}
 	return count, nil
@@ -635,9 +709,14 @@ func migrate(db *sql.DB) error {
 	if _, err := db.Exec(`UPDATE attempts SET stage = ? WHERE stage = ''`, StageDeveloping); err != nil {
 		return fmt.Errorf("стадия прежних попыток: %w", err)
 	}
-	// The entry about an interrupted call is written once: the index keeps the second one out.
-	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS events_interrupt ON events(call_id) WHERE kind = '` +
-		EventInterrupt + `'`); err != nil {
+	// The entry about an interrupted call is written once per stage: the index keeps the second
+	// one out. The entry of the wait for the human that follows the unconfirmed stop is of the
+	// same kind and keeps the attempt apart from a wait for another reason.
+	if _, err := db.Exec(`DROP INDEX IF EXISTS events_interrupt`); err != nil {
+		return fmt.Errorf("индекс прерываний: %w", err)
+	}
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS events_interrupt ON events(call_id)
+		WHERE kind = '` + EventInterrupt + `' AND stage <> '` + StageNeedsHuman + `'`); err != nil {
 		return fmt.Errorf("индекс прерываний: %w", err)
 	}
 	return nil

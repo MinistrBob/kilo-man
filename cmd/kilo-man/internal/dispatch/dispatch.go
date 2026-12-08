@@ -42,9 +42,10 @@ type GitHub interface {
 // Roles is what the dispatcher needs from the executor of the roles. Call continues the saved
 // session of the developer and starts the reviewer in a fresh one. Recheck checks the stop of
 // the process of the call: it returns the call in the state CallStopped when the stop is
-// confirmed; an error with store.ErrCallActive or store.ErrNoContainer when the stop is not
-// confirmed and only a human can confirm it; an error with store.ErrRoleRunning when the role
-// still works; and another error when the state of the process did not become known.
+// confirmed and keeps the call stopped in the store with its slot free; an error with
+// store.ErrCallActive or store.ErrNoContainer when the stop is not confirmed and only a human
+// can confirm it; an error with store.ErrRoleRunning when the role still works; and another
+// error when the state of the process did not become known.
 type Roles interface {
 	Assign(ctx context.Context, taskID int64, path, branch string) (store.Workspace, error)
 	Call(ctx context.Context, taskID int64, cmd runner.Command) (store.Call, error)
@@ -147,7 +148,7 @@ func (d *Dispatcher) Step(ctx context.Context, taskID int64) (Result, error) {
 	case check:
 		return d.settle(ctx, attempt, call)
 	default:
-		return d.settled(ctx, attempt, call)
+		return d.settled(ctx, attempt, recovery{call: call})
 	}
 	switch attempt.Stage {
 	case store.StageDeveloping:
@@ -210,7 +211,19 @@ func (d *Dispatcher) findPull(ctx context.Context, attempt store.Attempt, call s
 // pullOpened saves the pull request with the HEAD GitHub reports and starts the wait for the
 // checks of that commit.
 func (d *Dispatcher) pullOpened(ctx context.Context, attempt store.Attempt, pull github.PullRequest, call store.Call) (Result, error) {
-	if err := d.savePull(ctx, attempt.ID, pull); err != nil {
+	branch, err := d.github.BranchHead(ctx, d.config.Repo, d.config.Base)
+	if err != nil {
+		return Result{}, err
+	}
+	return d.opened(ctx, attempt, pull, branch, call)
+}
+
+// opened saves the pull request with the commit base of the working branch, read before, and
+// starts the wait for the checks of its HEAD: a recovery reads the branch before it changes
+// anything, so that a refusal of GitHub leaves the attempt and its label as they are.
+func (d *Dispatcher) opened(ctx context.Context, attempt store.Attempt, pull github.PullRequest, base string,
+	call store.Call) (Result, error) {
+	if err := d.pullSaved(ctx, attempt.ID, pull, base); err != nil {
 		return Result{}, err
 	}
 	reason := fmt.Sprintf("открыт PR #%d, HEAD %s", pull.Number, pull.HeadSHA)
@@ -261,8 +274,11 @@ func (d *Dispatcher) waitCI(ctx context.Context, attempt store.Attempt) (Result,
 			return Result{}, err
 		}
 		if !free {
-			if _, err := d.setStage(ctx, attempt, store.StageWaitingReview, NoSlot, store.Call{}); err != nil {
-				return Result{}, err
+			// A poll that finds the slot taken again leaves the entry it wrote before.
+			if attempt.Stage != store.StageWaitingReview || attempt.Reason != NoSlot {
+				if _, err := d.setStage(ctx, attempt, store.StageWaitingReview, NoSlot, store.Call{}); err != nil {
+					return Result{}, err
+				}
 			}
 			return Result{Stage: store.StageWaitingReview, Reason: NoSlot, SHA: attempt.SHA}, nil
 		}
@@ -338,14 +354,23 @@ func (d *Dispatcher) review(ctx context.Context, attempt store.Attempt) (Result,
 		}
 		return Result{Stage: store.StageReviewing, Reason: reason, SHA: attempt.SHA}, nil
 	}
-	return d.applyVerdict(ctx, attempt, pull, call, check)
+	return d.applyVerdict(ctx, attempt, pull, call, check, nil)
 }
 
 // applyVerdict saves the verdict the call of the reviewer confirmed on the commit of the
 // attempt, with its remarks, and moves the attempt by it as review says. The caller has made
-// sure that the HEAD of the pull request is still the issued one.
+// sure that the HEAD of the pull request is still the issued one. An attempt that comes back
+// from the wait for the human hands the function the way to take its label off the issue: the
+// label leaves only with a verdict that leads away from the human; a verdict that keeps the
+// attempt waiting leaves the label where it is.
 func (d *Dispatcher) applyVerdict(ctx context.Context, attempt store.Attempt, pull store.PullRequest,
-	call store.Call, check confirmation) (Result, error) {
+	call store.Call, check confirmation, unlabel func(context.Context) error) (Result, error) {
+	leaving := func() error {
+		if unlabel == nil {
+			return nil
+		}
+		return unlabel(ctx)
+	}
 	stored, err := d.store.Remarks(ctx, attempt.ID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return Result{}, err
@@ -391,6 +416,9 @@ func (d *Dispatcher) applyVerdict(ctx context.Context, attempt store.Attempt, pu
 	if check.verdict.Kind == Pass {
 		if open == 0 {
 			reason := "reviewer: PASS на " + check.verdict.Head + " (" + check.comment.URL + ")"
+			if err := leaving(); err != nil {
+				return Result{}, err
+			}
 			if _, err := d.setStage(ctx, attempt, store.StageReviewed, reason, call); err != nil {
 				return Result{}, err
 			}
@@ -399,6 +427,9 @@ func (d *Dispatcher) applyVerdict(ctx context.Context, attempt store.Attempt, pu
 		// An open item goes to the rework whatever the verdict says.
 		reason := fmt.Sprintf("reviewer: PASS на %s с открытым пунктом трактован как FAIL, замечаний %d (%s)",
 			check.verdict.Head, open, check.comment.URL)
+		if err := leaving(); err != nil {
+			return Result{}, err
+		}
 		if _, err := d.setStage(ctx, attempt, store.StageRework, reason, call); err != nil {
 			return Result{}, err
 		}
@@ -410,6 +441,9 @@ func (d *Dispatcher) applyVerdict(ctx context.Context, attempt store.Attempt, pu
 		return d.needsHuman(ctx, attempt, call, "reviewer: FAIL без открытого пункта на "+check.verdict.Head+" ("+check.comment.URL+")")
 	}
 	reason := fmt.Sprintf("reviewer: FAIL на %s, замечаний %d (%s)", check.verdict.Head, len(saved.remarks), check.comment.URL)
+	if err := leaving(); err != nil {
+		return Result{}, err
+	}
 	if _, err := d.setStage(ctx, attempt, store.StageRework, reason, call); err != nil {
 		return Result{}, err
 	}
@@ -566,7 +600,18 @@ func (d *Dispatcher) reworkInputs(ctx context.Context, attempt store.Attempt) ([
 // newCycle saves the new HEAD of the pull request and starts the wait for its checks. The
 // results of the former HEAD stay apart: checks and verdicts are kept per commit.
 func (d *Dispatcher) newCycle(ctx context.Context, attempt store.Attempt, pull github.PullRequest, call store.Call) (Result, error) {
-	if err := d.savePull(ctx, attempt.ID, pull); err != nil {
+	branch, err := d.github.BranchHead(ctx, d.config.Repo, d.config.Base)
+	if err != nil {
+		return Result{}, err
+	}
+	return d.cycle(ctx, attempt, pull, branch, call)
+}
+
+// cycle starts the wait for the checks of the new HEAD of the pull request with the commit base
+// of the working branch, read before: a recovery reads the branch before it changes anything.
+func (d *Dispatcher) cycle(ctx context.Context, attempt store.Attempt, pull github.PullRequest, base string,
+	call store.Call) (Result, error) {
+	if err := d.pullSaved(ctx, attempt.ID, pull, base); err != nil {
 		return Result{}, err
 	}
 	reason := "новый цикл проверок: HEAD " + pull.HeadSHA
@@ -589,7 +634,8 @@ func (d *Dispatcher) issued(ctx context.Context, attempt store.Attempt, what str
 		return store.Call{}, Result{}, err
 	}
 	if call.State != store.CallStopped {
-		done, err := d.needsHuman(ctx, attempt, call, what+" завершён без подтверждения остановки: "+call.Err)
+		// The entry of the interruption lets a later Recheck tell this wait from one for another reason.
+		done, err := d.toHuman(ctx, attempt, call, what+" завершён без подтверждения остановки: "+call.Err)
 		return store.Call{}, done, err
 	}
 	return call, Result{}, nil
@@ -686,8 +732,13 @@ func (d *Dispatcher) savePull(ctx context.Context, attemptID int64, pull github.
 	if err != nil {
 		return err
 	}
+	return d.pullSaved(ctx, attemptID, pull, branch)
+}
+
+// pullSaved stores the pull request of the attempt with the commit base of the working branch.
+func (d *Dispatcher) pullSaved(ctx context.Context, attemptID int64, pull github.PullRequest, base string) error {
 	return d.store.SavePullRequest(ctx, store.PullRequest{AttemptID: attemptID, Number: pull.Number, Repo: d.config.Repo,
-		HeadBranch: pull.HeadBranch, BaseBranch: pull.BaseBranch, HeadSHA: pull.HeadSHA, BaseSHA: branch, URL: pull.URL})
+		HeadBranch: pull.HeadBranch, BaseBranch: pull.BaseBranch, HeadSHA: pull.HeadSHA, BaseSHA: base, URL: pull.URL})
 }
 
 // failedChecks names the checks of the observation that completed with a failure: the name,
