@@ -26,12 +26,13 @@ func (f *fixture) interrupt(role string) store.Call {
 	return call
 }
 
-// interruptions counts the entries about the interrupted call in the journal of the attempt.
+// interruptions counts the entries about the interrupted call in the journal of the attempt,
+// the entries of the wait for the human apart.
 func (f *fixture) interruptions(callID int64) int {
 	f.t.Helper()
 	var count int
 	for _, event := range events(f.t, f) {
-		if event.Kind == store.EventInterrupt && event.CallID == callID {
+		if event.Kind == store.EventInterrupt && event.CallID == callID && event.Stage != store.StageNeedsHuman {
 			count++
 		}
 	}
@@ -393,9 +394,12 @@ func TestPassedChecksWaitForAFreeSlotBeforeTheReviewer(t *testing.T) {
 		t.Errorf("Step() = %+v; want %s на %s с причиной %q", result, store.StageWaitingReview, headB, NoSlot)
 	}
 	f.expectStage(store.StageWaitingReview, headB, NoSlot)
-	if again := f.step(); again != result || len(f.roles.commands) != 2 || len(f.gh.labeled) != 0 {
-		t.Errorf("повторный Step() = %+v, команд %d, меток %d; want то же ожидание без выдачи",
-			again, len(f.roles.commands), len(f.gh.labeled))
+	// Опрос при занятом слоте не дублирует одинаковую запись ожидания.
+	entries := len(events(t, f))
+	if again := f.step(); again != result || len(f.roles.commands) != 2 || len(f.gh.labeled) != 0 ||
+		len(events(t, f)) != entries {
+		t.Errorf("повторный Step() = %+v, команд %d, меток %d, записей %d (было %d); want то же ожидание без выдачи и новой записи",
+			again, len(f.roles.commands), len(f.gh.labeled), len(events(t, f)), entries)
 	}
 	if issued, err := f.st.IssuedCalls(ctx, f.attempt.ID, store.StageRework, runner.RoleDeveloper); err != nil || issued != 1 {
 		t.Errorf("IssuedCalls(rework, developer) = %d, %v; want 1: доработка не выдаётся повторно", issued, err)
