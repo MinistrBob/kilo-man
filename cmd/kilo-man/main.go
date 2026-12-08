@@ -418,6 +418,11 @@ func serveCoordinator(ctx context.Context, db string, interval time.Duration, ex
 	if _, err := st.UnconfirmedCalls(ctx); err != nil {
 		return storageFailed(ctx, stderr, err)
 	}
+	// The start of the service is the restart of the coordinator for the panel: until its next
+	// successful sync with GitHub the stage and the SHA are the last known ones.
+	if err := st.CoordinatorStarted(ctx); err != nil {
+		return storageFailed(ctx, stderr, err)
+	}
 	containers, spec, err := executor.boundary()
 	if err != nil {
 		fmt.Fprintln(stderr, err)

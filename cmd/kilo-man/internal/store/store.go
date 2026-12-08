@@ -203,13 +203,35 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("база %s: %w", path, err)
 	}
-	for _, part := range []string{schema, historySchema} {
+	for _, part := range []string{schema, historySchema, metaSchema} {
 		if _, err := db.Exec(part); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("база %s: схема: %w", path, err)
 		}
 	}
 	if err := migrate(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("база %s: %w", path, err)
+	}
+	return &Store{db: db}, nil
+}
+
+// OpenReadonly opens the database at path for reading only: the file is not created, the
+// tables of a former schema are not added, and every write fails. The panel of the owner reads
+// the stored state this way, apart from the coordinator that writes it. A database that cannot
+// be read is an error.
+func OpenReadonly(path string) (*Store, error) {
+	if path == "" {
+		return nil, fmt.Errorf("%w: путь к базе пуст", ErrInvalid)
+	}
+	dsn := "file:" + url.PathEscape(path) + "?mode=ro&_pragma=busy_timeout(5000)" +
+		"&_pragma=query_only(1)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("база %s: %w", path, err)
+	}
+	var objects int
+	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master`).Scan(&objects); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("база %s: %w", path, err)
 	}

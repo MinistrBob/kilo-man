@@ -97,7 +97,8 @@ func NewMerger(st *store.Store, gh GitHub, config MergeConfig) (*Dispatcher, err
 		return nil, fmt.Errorf("%w: метод мержа должен быть одним из %s, %s или %s",
 			ErrInvalid, github.MergeCommit, github.MergeSquash, github.MergeRebase)
 	}
-	return &Dispatcher{store: st, github: gh, admit: admit,
+	// The dispatcher and its admission share the adapter with the marks of the sync.
+	return &Dispatcher{store: st, github: admit.github, admit: admit,
 		config: Config{Repo: config.Repo, Base: config.Base, Checks: config.Checks, MergeMethod: method}}, nil
 }
 
