@@ -51,16 +51,13 @@ func TestReviewerVerdictIsRecordedOnlyWhenCommentMatchesTheCall(t *testing.T) {
 			author: reviewer, body: fail, stamp: after, wantError: "вне интервала вызова"},
 		{name: "comment names other HEAD", output: reviewerOutput(fail, commentA), comment: true,
 			author: reviewer, body: verdictBlock(Fail, headB, remarkScenario), stamp: inCall,
-			wantError: "с теми же VERDICT и HEAD"},
+			wantError: "HEAD вердикта " + headB + " отличается от SHA " + headA + ", на который выдан reviewer"},
 		{name: "comment without marker", output: reviewerOutput(fail, commentA), comment: true,
 			author: reviewer, body: "FAIL на " + headA, stamp: inCall, wantError: "не содержит маркер"},
 		{name: "comment is missing", output: reviewerOutput(fail, commentA), wantError: "отсутствует в PR #7"},
 		{name: "output names other HEAD", output: reviewerOutput(verdictBlock(Fail, headB, remarkScenario), commentA),
 			comment: true, author: reviewer, body: verdictBlock(Fail, headB, remarkScenario), stamp: inCall,
 			wantError: "HEAD вердикта " + headB + " отличается от SHA " + headA + ", на который выдан reviewer"},
-		{name: "output without block", output: reviewerOutput("готово", commentA), comment: true,
-			author: reviewer, body: fail, stamp: inCall, wantError: "не содержит блок вердикта"},
-		{name: "output without link", output: reviewerOutput(fail, ""), wantError: "не называет комментарий вердикта"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -88,18 +85,35 @@ func TestReviewerVerdictIsRecordedOnlyWhenCommentMatchesTheCall(t *testing.T) {
 		})
 	}
 
+	// The comment of the verdict in the pull request confirms the call by itself: the output of
+	// the call needs neither the block nor the link.
+	for _, tc := range []struct{ name, output string }{
+		{"output without block", reviewerOutput("готово", commentA)},
+		{"output without link", reviewerOutput(fail, "")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, 0)
+			result := f.reviewing(tc.output, func() {
+				f.publishComment(commentA, "IC_kwDAAA", reviewer, fail, inCall)
+			})
+			if result.Stage != store.StageRework || result.SHA != headA || !strings.Contains(result.Reason, "FAIL") {
+				t.Errorf("Step() = %+v; want rework на %s: комментарий в PR подтверждает вердикт", result, headA)
+			}
+		})
+	}
+
 	t.Run("PASS without a launched call", func(t *testing.T) {
-		// Комментарий PASS уже лежит в PR, но вызова reviewer не было: диспетчер запускает
-		// reviewer, а не верит комментарию, и вердикт не записывается.
+		// Комментарий PASS лежит в PR с минуты до запуска: вызова reviewer ещё не было, и
+		// диспетчер запускает reviewer, а не верит комментарию, и вердикт не записывается.
 		f := newFixture(t, 0)
 		f.openPull(headA)
 		f.step()
 		if _, err := f.st.SetStage(context.Background(), f.attempt.ID, store.StageReviewing, "обязательный CI успешен", headA, 0, ""); err != nil {
-			t.Fatalf("SetStage() error = %v", err)
+			t.Fatalf("SetStage(reviewing) error = %v", err)
 		}
 		pass := verdictBlock(Pass, headA)
 		f.gh.pull.Comments = []github.Comment{{ID: "IC_pass", Author: reviewer, Body: pass, URL: commentA,
-			CreatedAt: time.Now()}}
+			CreatedAt: time.Now().Add(-time.Minute)}}
 		result := f.step()
 		if result.Stage != store.StageReviewing || result.SHA != headA || !strings.Contains(result.Reason, "не подтверждён") {
 			t.Errorf("Step() = %+v; want reviewing на %s с неподтверждённым вердиктом", result, headA)
@@ -114,27 +128,89 @@ func TestReviewerVerdictIsRecordedOnlyWhenCommentMatchesTheCall(t *testing.T) {
 	})
 }
 
-func TestLastCommentLinkOfTheOutputNamesTheVerdictComment(t *testing.T) {
+func TestOutputLinksCorroborateTheVerdictComment(t *testing.T) {
 	const quoted = "https://github.com/example/tp/pull/7#issuecomment-9"
 	fail := verdictBlock(Fail, headA, remarkScenario)
-	// Вывод называет две ссылки: вердикт публикуется по последней, более ранняя — цитата.
+	// Вывод называет две ссылки: за комментарием вердикта — цитата прежнего пункта.
 	output := reviewerOutput(fail, commentA) + reviewerOutput("исходный пункт: "+quoted, "")
 	inCall := func(call store.Call) time.Time { return call.StartedAt }
 
+	// Комментарий вердикта есть в PR: цитате не нужно ни быть в PR, ни быть последней ссылкой.
 	f := newFixture(t, 0)
 	result := f.reviewing(output, func() {
 		f.publishComment(commentA, "IC_AAAA", reviewer, fail, inCall)
 	})
-	if result.Stage != store.StageReviewing || !strings.Contains(result.Reason, quoted+" отсутствует в PR #7") {
-		t.Errorf("Step() = %+v; want reviewing: последняя ссылка %s не найдена, прежняя не подставляется", result, quoted)
+	if result.Stage != store.StageRework || !strings.Contains(result.Reason, commentA) {
+		t.Errorf("Step() = %+v; want rework по комментарию вердикта %s, цитата %s не подставляется", result, commentA, quoted)
 	}
 
+	// Из двух кандидатов вывод называет тот, на который ссылается: цитата и есть вердикт.
 	f = newFixture(t, 0)
 	result = f.reviewing(output, func() {
 		f.publishComment(quoted, "IC_9999", reviewer, fail, inCall)
 	})
 	if result.Stage != store.StageRework || !strings.Contains(result.Reason, quoted) {
-		t.Errorf("Step() = %+v; want rework по комментарию последней ссылки %s", result, quoted)
+		t.Errorf("Step() = %+v; want rework по комментарию %s, который называет вывод", result, quoted)
+	}
+
+	// Вывод называет только чужой комментарий: кандидат в PR есть, но вывод его не подтверждает.
+	f = newFixture(t, 0)
+	result = f.reviewing(reviewerOutput("исходный пункт: "+quoted, ""), func() {
+		f.gh.pull.Comments = []github.Comment{{ID: "IC_9999", Author: "someone", Body: fail, URL: quoted,
+			CreatedAt: time.Now()}}
+		f.publishComment(commentA, "IC_AAAA", reviewer, fail, inCall)
+	})
+	if result.Stage != store.StageReviewing ||
+		!strings.Contains(result.Reason, "ни один из них не является комментарием вердикта") {
+		t.Errorf("Step() = %+v; want reviewing: вывод не называет комментарий вердикта в интервале вызова", result)
+	}
+}
+
+func TestVerdictCommentIsChosenFromThePullRequestNotFromTheLastLink(t *testing.T) {
+	const passB = prURL + "#issuecomment-31"
+	// Повторное ревью по образцу стенда: FAIL на A, доработка, push B, новый вызов reviewer. Он
+	// публикует PASS на B и в конце вывода ссылается на прежний пункт замечания — комментарий
+	// FAIL первого ревью; «последняя ссылка» вывода ведёт не на вердикт.
+	secondReview := func(t *testing.T, author string) (*fixture, Result) {
+		t.Helper()
+		f := newFixture(t, 1)
+		f.openPull(headA)
+		f.step()
+		f.failOn(headA, commentA)
+		earlier := f.gh.pull.Comments[0]
+		earlier.CreatedAt = time.Now().Add(-time.Hour)
+		if issued := f.step(); issued.Stage != store.StageRework {
+			t.Fatalf("Step() с выдачей доработки = %+v; want rework", issued)
+		}
+		f.openPull(headB)
+		f.gh.pull.Comments = []github.Comment{earlier}
+		if result := f.step(); result.Stage != store.StageWaitingPRCI || result.SHA != headB {
+			t.Fatalf("Step() после push B = %+v; want waiting-pr-ci на %s", result, headB)
+		}
+		pass := verdictBlock(Pass, headB, commentA+"#1 | FIXED | тест TestRework проходит на "+headB)
+		f.roles.nextOutput = reviewerOutput(pass, passB) + reviewerOutput("исправлен пункт "+commentA, "")
+		f.publishComment(passB, "IC_BBBB", author, pass, func(call store.Call) time.Time { return call.StartedAt })
+		return f, f.step()
+	}
+
+	f, result := secondReview(t, reviewer)
+	if result.Stage != store.StageReviewed || result.SHA != headB || !strings.Contains(result.Reason, "PASS") ||
+		!strings.Contains(result.Reason, passB) {
+		t.Errorf("Step() = %+v; want reviewed на %s по комментарию PASS %s в интервале вызова", result, headB, passB)
+	}
+	reviews, err := f.st.Reviews(context.Background(), f.attempt.ID)
+	if err != nil || len(reviews) != 2 || reviews[1].Verdict != Pass || reviews[1].CommentURL != passB ||
+		reviews[1].CallID != f.roles.calls[3].ID {
+		t.Errorf("Reviews() = %+v, %v; want FAIL первого ревью и PASS второго по комментарию %s", reviews, err, passB)
+	}
+
+	// Комментарий PASS другого автора не подходит, прежний FAIL вне интервала — тем более:
+	// попытка остаётся в reviewing, вердикт второго вызова не записывается.
+	if f, result := secondReview(t, "someone"); result.Stage != store.StageReviewing || result.SHA != headB ||
+		!strings.Contains(result.Reason, "автор комментария someone") {
+		t.Errorf("Step() = %+v; want reviewing: комментарий PASS опубликован другим автором", result)
+	} else if reviews, err := f.st.Reviews(context.Background(), f.attempt.ID); err != nil || len(reviews) != 1 {
+		t.Errorf("Reviews() = %+v, %v; want только ревью первого вызова", reviews, err)
 	}
 }
 

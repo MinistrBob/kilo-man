@@ -64,70 +64,89 @@ type confirmation struct {
 	reason  string
 }
 
-// confirm checks the verdict of the call of the reviewer against GitHub. The verdict and its
-// HEAD come from the last verdict block of the full output of the call, the comment from the
-// last link to a comment of the pull request in that output. The HEAD must equal both the
-// current HEAD of the pull request and the commit issued is, the one the reviewer was called
-// on with green checks. The comment must exist in the pull request, be written by the
-// configured account of the reviewer during the call and carry the marker with the same
-// verdict and HEAD. Only then the verdict is confirmed. A call without such a link or block
-// leaves the attempt in the reviewing: it is not a failure of the dispatcher.
+// confirm checks the verdict of the call of the reviewer against GitHub. The comment of the
+// verdict is chosen from the discussion of the pull request, not from the last link in the
+// output of the call: it is written by the configured account of the reviewer during the call
+// and carries the marker with a verdict on the HEAD the reviewer was called on, which must be
+// the current HEAD of the pull request; of several such comments the last one counts. The links
+// to comments in the output of the call only corroborate the choice: when the output names any,
+// the comment of the verdict is the last candidate the output names, so a link quoted from an
+// earlier remark does not turn into the verdict. Only then the verdict is confirmed. A call
+// without such a comment leaves the attempt in the reviewing: it is not a failure of the
+// dispatcher.
 func (d *Dispatcher) confirm(ctx context.Context, pull store.PullRequest, call store.Call, issued string) (confirmation, error) {
-	content, err := os.ReadFile(call.Output)
-	if err != nil {
-		return confirmation{reason: fmt.Sprintf("полный вывод вызова %d недоступен: %v", call.ID, err)}, nil
-	}
-	text := outputText(content)
-	verdict, ok := parseVerdict(text)
-	if !ok {
-		return confirmation{reason: fmt.Sprintf("вывод вызова %d не содержит блок вердикта с VERDICT и HEAD", call.ID)}, nil
-	}
 	current, err := d.github.PullRequest(ctx, pull.Repo, pull.Number)
 	if err != nil {
 		return confirmation{}, fmt.Errorf("PR %s#%d: %w", pull.Repo, pull.Number, err)
 	}
 	check := confirmation{pull: current}
-	switch {
-	case verdict.Head != issued:
-		check.reason = fmt.Sprintf("HEAD вердикта %s отличается от SHA %s, на который выдан reviewer",
-			verdict.Head, issued)
-	case verdict.Head != current.HeadSHA:
-		check.reason = fmt.Sprintf("HEAD вердикта %s отличается от HEAD PR %s", verdict.Head, current.HeadSHA)
-	case len(commentURLs(text)) == 0:
-		check.reason = "вывод вызова не называет комментарий вердикта"
-	default:
-		check = d.commentVerdict(check, verdict, current, call, commentURLs(text))
+	if current.HeadSHA != issued {
+		check.reason = fmt.Sprintf("HEAD PR %s отличается от SHA %s, на который выдан reviewer", current.HeadSHA, issued)
+		return check, nil
 	}
-	return check, nil
+	return d.commentVerdict(check, call, issued, outputLinks(call.Output)), nil
 }
 
-// commentVerdict finds the comment of the last link of the output in the discussion of the
-// pull request and checks that it carries the verdict of the call.
-func (d *Dispatcher) commentVerdict(check confirmation, verdict Verdict, pull github.PullRequest,
-	call store.Call, links []string) confirmation {
-	// The reviewer prints the link to its comment last; an earlier link may quote another comment.
-	link := links[len(links)-1]
-	var found *github.Comment
-	for i := range pull.Comments {
-		if pull.Comments[i].URL == link {
-			found = &pull.Comments[i]
-			break
+// commentVerdict finds the comment that carries the verdict of the call in the discussion of the
+// pull request and checks that it does. The candidates are the comments of the configured
+// account of the reviewer created during the call whose block names the HEAD issued; the last
+// of them is the comment of the verdict. With links to comments in the output of the call the
+// comment of the verdict is the last candidate the output names. Without a candidate the
+// reason names the comment that came closest — the latest one that failed —, or the link the
+// output named.
+func (d *Dispatcher) commentVerdict(check confirmation, call store.Call, issued string, links []string) confirmation {
+	var candidates []github.Comment
+	closest, closestAt := "", time.Time{}
+	for _, comment := range check.pull.Comments {
+		reason := checkComment(comment, call, d.config.Reviewer, issued)
+		switch {
+		case reason == "":
+			candidates = append(candidates, comment)
+		case !comment.CreatedAt.Before(closestAt):
+			// The latest comment that does not qualify says why better than an older one.
+			closest, closestAt = reason, comment.CreatedAt
 		}
 	}
-	if found == nil {
-		check.reason = fmt.Sprintf("комментарий %s отсутствует в PR #%d", link, pull.Number)
+	if len(candidates) == 0 {
+		switch {
+		case closest != "":
+			check.reason = closest
+		case len(links) > 0:
+			check.reason = fmt.Sprintf("комментарий %s отсутствует в PR #%d", links[len(links)-1], check.pull.Number)
+		default:
+			check.reason = fmt.Sprintf("в PR #%d нет комментария вердикта учётной записи %s, созданного в интервале вызова с маркером <!-- pipeline-verdict --> и HEAD %s",
+				check.pull.Number, d.config.Reviewer, issued)
+		}
 		return check
 	}
-	if reason := checkComment(*found, verdict, call, d.config.Reviewer); reason != "" {
-		check.reason = reason
-		return check
+	chosen := candidates[len(candidates)-1]
+	if len(links) > 0 {
+		named := map[string]bool{}
+		for _, link := range links {
+			named[link] = true
+		}
+		last := -1
+		for i, comment := range candidates {
+			if named[comment.URL] {
+				last = i
+			}
+		}
+		if last < 0 {
+			check.reason = fmt.Sprintf("вывод вызова называет комментарии %s, но ни один из них не является комментарием вердикта в интервале вызова",
+				strings.Join(links, ", "))
+			return check
+		}
+		chosen = candidates[last]
 	}
-	check.verdict, check.comment = verdict, *found
+	verdict, _ := parseVerdict(chosen.Body)
+	check.verdict, check.comment = verdict, chosen
 	return check
 }
 
-// checkComment reports why the comment cannot carry the verdict of the call, or nothing.
-func checkComment(comment github.Comment, verdict Verdict, call store.Call, reviewer string) string {
+// checkComment reports why the comment cannot carry the verdict of the call, or nothing: it has
+// to be written by the configured account of the reviewer during the call and to carry the
+// marker with a verdict on the HEAD issued.
+func checkComment(comment github.Comment, call store.Call, reviewer, issued string) string {
 	switch {
 	case comment.Author != reviewer:
 		return fmt.Sprintf("автор комментария %s, настроенная учётная запись reviewer %s", comment.Author, reviewer)
@@ -138,8 +157,11 @@ func checkComment(comment github.Comment, verdict Verdict, call store.Call, revi
 			call.FinishedAt.UTC().Format(time.RFC3339))
 	}
 	published, ok := parseVerdict(comment.Body)
-	if !ok || published.Kind != verdict.Kind || published.Head != verdict.Head {
-		return "тело комментария не содержит маркер <!-- pipeline-verdict --> с теми же VERDICT и HEAD"
+	switch {
+	case !ok:
+		return "комментарий не содержит маркер <!-- pipeline-verdict --> с VERDICT и HEAD"
+	case published.Head != issued:
+		return fmt.Sprintf("HEAD вердикта %s отличается от SHA %s, на который выдан reviewer", published.Head, issued)
 	}
 	return ""
 }
@@ -326,8 +348,7 @@ func digits(s string) bool {
 	return true
 }
 
-// commentURLs returns the links to comments of a pull request in text in order, repeats kept:
-// the verdict comment is the last link, not the last distinct one.
+// commentURLs returns the links to comments of a pull request in text in order, repeats kept.
 func commentURLs(text string) []string {
 	var links []string
 	for _, field := range strings.FieldsFunc(text, func(r rune) bool {
@@ -341,6 +362,17 @@ func commentURLs(text string) []string {
 		}
 	}
 	return links
+}
+
+// outputLinks returns the links to comments of the pull request in the full output of the call.
+// An output that cannot be read names none: the comment of the verdict is chosen from the pull
+// request all the same, and in the container mode the output stays in the container of the call.
+func outputLinks(path string) []string {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	return commentURLs(outputText(content))
 }
 
 // outputText reads the full output of a call: the texts of the JSON events of `kilo run` and
