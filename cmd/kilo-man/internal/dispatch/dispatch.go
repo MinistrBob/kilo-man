@@ -189,10 +189,27 @@ func (d *Dispatcher) develop(ctx context.Context, attempt store.Attempt) (Result
 	if err != nil || call.ID == 0 {
 		return done, err
 	}
-	if call.Err != "" && call.Session == "" {
-		return d.needsHuman(ctx, attempt, call, "вызов developer первой выдачи завершён с ошибкой: "+call.Err)
+	if failedBeforeStart(call) {
+		return d.failedFirstCall(ctx, attempt, call)
 	}
 	return d.findPull(ctx, attempt, call)
+}
+
+// failedFirstCall sends the attempt to the human with the cause of its first call that failed
+// before the role started. The step that saw the failure may not have got that far — GitHub
+// refused the label, or the process was cut off after the call ended —, so the settled check
+// that finds the call again comes here too.
+func (d *Dispatcher) failedFirstCall(ctx context.Context, attempt store.Attempt, call store.Call) (Result, error) {
+	return d.needsHuman(ctx, attempt, call, "вызов developer первой выдачи завершён с ошибкой: "+call.Err)
+}
+
+// failedBeforeStart says the call ended before the role produced anything, as when the worktree
+// could not be prepared: it stopped with a failure and without a session. A call whose stop a
+// check confirmed after an interruption is not one: the role may have worked before the restart,
+// and the reason of such a call ends with the confirmation of the check.
+func failedBeforeStart(call store.Call) bool {
+	return call.State == store.CallStopped && call.Err != "" && call.Session == "" &&
+		!strings.Contains(call.Err, runner.ConfirmedStop)
 }
 
 // findPull looks for the pull request of the task branch. Without one the attempt waits for it;

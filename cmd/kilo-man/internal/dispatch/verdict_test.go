@@ -153,16 +153,33 @@ func TestOutputLinksCorroborateTheVerdictComment(t *testing.T) {
 		t.Errorf("Step() = %+v; want rework по комментарию %s, который называет вывод", result, quoted)
 	}
 
-	// Вывод называет только чужой комментарий: кандидат в PR есть, но вывод его не подтверждает.
+	// Вывод называет только чужой комментарий: кандидат в PR подтверждается и без упоминания в
+	// выводе — тот же исход, что у вывода без ссылок и у непрочитанного вывода (рекомендация 1 раунда 3).
 	f = newFixture(t, 0)
 	result = f.reviewing(reviewerOutput("исходный пункт: "+quoted, ""), func() {
 		f.gh.pull.Comments = []github.Comment{{ID: "IC_9999", Author: "someone", Body: fail, URL: quoted,
 			CreatedAt: time.Now()}}
 		f.publishComment(commentA, "IC_AAAA", reviewer, fail, inCall)
 	})
-	if result.Stage != store.StageReviewing ||
-		!strings.Contains(result.Reason, "ни один из них не является комментарием вердикта") {
-		t.Errorf("Step() = %+v; want reviewing: вывод не называет комментарий вердикта в интервале вызова", result)
+	if result.Stage != store.StageRework || !strings.Contains(result.Reason, commentA) {
+		t.Errorf("Step() = %+v; want rework по кандидату %s из PR: вывод без ссылок на кандидата подтверждению не мешает",
+			result, commentA)
+	}
+
+	// Из двух кандидатов в PR вердиктом становится созданный последним, а не последний в ответе
+	// GitHub: здесь более поздний комментарий стоит первым, а второй создан раньше в той же секунде.
+	f = newFixture(t, 0)
+	later := verdictBlock(Fail, headA, remarkScenario)
+	result = f.reviewing(reviewerOutput(later, ""), func() {
+		f.roles.afterCall = func(call store.Call) {
+			f.gh.pull.Comments = []github.Comment{
+				{ID: "IC_9999", Author: reviewer, Body: later, URL: quoted, CreatedAt: call.StartedAt},
+				{ID: "IC_AAAA", Author: reviewer, Body: fail, URL: commentA, CreatedAt: call.StartedAt.Truncate(time.Second)},
+			}
+		}
+	})
+	if result.Stage != store.StageRework || !strings.Contains(result.Reason, quoted) {
+		t.Errorf("Step() = %+v; want rework по комментарию %s, созданному последним", result, quoted)
 	}
 }
 

@@ -68,12 +68,13 @@ type confirmation struct {
 // verdict is chosen from the discussion of the pull request, not from the last link in the
 // output of the call: it is written by the configured account of the reviewer during the call
 // and carries the marker with a verdict on the HEAD the reviewer was called on, which must be
-// the current HEAD of the pull request; of several such comments the last one counts. The links
-// to comments in the output of the call only corroborate the choice: when the output names any,
-// the comment of the verdict is the last candidate the output names, so a link quoted from an
-// earlier remark does not turn into the verdict. Only then the verdict is confirmed. A call
-// without such a comment leaves the attempt in the reviewing: it is not a failure of the
-// dispatcher.
+// the current HEAD of the pull request; of several such comments the last one by its time
+// counts. The links to comments in the output of the call only corroborate the choice: when the
+// output names candidates, the comment of the verdict is the last candidate the output names, so
+// a link quoted from an earlier remark does not turn into the verdict; an output that names no
+// candidate, with none or with links to other comments only, leaves the choice to the pull
+// request. Only then the verdict is confirmed. A call without such a comment leaves the attempt
+// in the reviewing: it is not a failure of the dispatcher.
 func (d *Dispatcher) confirm(ctx context.Context, pull store.PullRequest, call store.Call, issued string) (confirmation, error) {
 	current, err := d.github.PullRequest(ctx, pull.Repo, pull.Number)
 	if err != nil {
@@ -90,10 +91,10 @@ func (d *Dispatcher) confirm(ctx context.Context, pull store.PullRequest, call s
 // commentVerdict finds the comment that carries the verdict of the call in the discussion of the
 // pull request and checks that it does. The candidates are the comments of the configured
 // account of the reviewer created during the call whose block names the HEAD issued; the last
-// of them is the comment of the verdict. With links to comments in the output of the call the
-// comment of the verdict is the last candidate the output names. Without a candidate the
-// reason names the comment that came closest — the latest one that failed —, or the link the
-// output named.
+// of them by its time is the comment of the verdict. With links to comments in the output of the
+// call the comment of the verdict is the last candidate the output names, when the output names
+// any; otherwise the candidates stand as they are. Without a candidate the reason names the
+// comment that came closest — the latest one that failed —, or the link the output named.
 func (d *Dispatcher) commentVerdict(check confirmation, call store.Call, issued string, links []string) confirmation {
 	var candidates []github.Comment
 	closest, closestAt := "", time.Time{}
@@ -119,28 +120,40 @@ func (d *Dispatcher) commentVerdict(check confirmation, call store.Call, issued 
 		}
 		return check
 	}
-	chosen := candidates[len(candidates)-1]
+	chosen := latest(candidates)
 	if len(links) > 0 {
 		named := map[string]bool{}
 		for _, link := range links {
 			named[link] = true
 		}
-		last := -1
-		for i, comment := range candidates {
+		var corroborated []github.Comment
+		for _, comment := range candidates {
 			if named[comment.URL] {
-				last = i
+				corroborated = append(corroborated, comment)
 			}
 		}
-		if last < 0 {
-			check.reason = fmt.Sprintf("вывод вызова называет комментарии %s, но ни один из них не является комментарием вердикта в интервале вызова",
-				strings.Join(links, ", "))
-			return check
+		// The links only corroborate: when the output names none of the candidates — it quotes
+		// other comments only —, the candidate of the pull request stands all the same, as with an
+		// output without links.
+		if len(corroborated) > 0 {
+			chosen = latest(corroborated)
 		}
-		chosen = candidates[last]
 	}
 	verdict, _ := parseVerdict(chosen.Body)
 	check.verdict, check.comment = verdict, chosen
 	return check
+}
+
+// latest returns the comment created last of the given, by its time and not by its place in the
+// answer of GitHub.
+func latest(comments []github.Comment) github.Comment {
+	chosen := comments[0]
+	for _, comment := range comments[1:] {
+		if !comment.CreatedAt.Before(chosen.CreatedAt) {
+			chosen = comment
+		}
+	}
+	return chosen
 }
 
 // checkComment reports why the comment cannot carry the verdict of the call, or nothing: it has

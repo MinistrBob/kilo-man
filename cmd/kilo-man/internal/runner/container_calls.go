@@ -121,7 +121,7 @@ func (c *Calls) callInContainer(ctx context.Context, taskID, attemptID int64, cm
 		call.Err = reported.Error
 	default:
 		call.State = store.CallStopped
-		call.Err = text(withoutWaiting(reported.Error), notes, "остановка подтверждена: "+verdict)
+		call.Err = text(withoutWaiting(reported.Error), notes, ConfirmedStop+verdict)
 	}
 	if confirmed {
 		_ = c.containers.Remove(ctx, ContainerName(call.ID))
@@ -376,7 +376,7 @@ func (c *Calls) Recheck(ctx context.Context, call store.Call) (store.Call, error
 		call.State = store.CallStopped
 		// The reason that kept the call waits stays in the text, followed by the confirmation.
 		if reason := text(withoutWaiting(call.Err), noted); reason != "" || wasUnknown {
-			call.Err = text(reason, "остановка подтверждена: "+verdict)
+			call.Err = text(reason, ConfirmedStop+verdict)
 		}
 	}
 	if err := c.store.FinishCall(ctx, call); err != nil {
@@ -420,6 +420,11 @@ func withoutWaiting(part string) string {
 // unconfirmedLead opens the verdict of the coordinator in the reason of a call that stays
 // unconfirmed. The verdict ends the reason, so a repeated check can replace it.
 const unconfirmedLead = "остановка не подтверждена: "
+
+// ConfirmedStop closes the reason of a call whose stop a check confirmed: what kept the call
+// waiting stays in the text, followed by the verdict of the coordinator. The dispatcher reads
+// it to tell a call cut off by a restart from one that failed before the role started.
+const ConfirmedStop = "остановка подтверждена: "
 
 // unknownReason is the reason of a call whose stop stays unconfirmed: what was reported comes
 // first, the verdict of the coordinator ends it, and the task waits for a human.
