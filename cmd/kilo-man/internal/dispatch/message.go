@@ -21,7 +21,7 @@ CI: passed | failed | pending
 - [ ] <критерий> — <почему не покрыт>
 
 Существенные замечания:
-1. <ссылка на исходный пункт либо «новое»> | OPEN / FIXED / DISMISSED / NEEDS-HUMAN | <сценарий и доказательство или вопрос>
+1. <ссылка на исходный пункт либо «новое»> | OPEN / FIXED / DISMISSED / NEEDS-HUMAN | <сценарий и доказательство: для FIXED — полный SHA головного коммита PR, имя теста или команда воспроизведения; для DISMISSED — ссылка на требование; или вопрос>
 <«нет», если таких пунктов не было>`
 
 // firstMessage is what the developer gets with the first assignment: the issue with its
@@ -48,7 +48,9 @@ func reviewMessage(task store.Task, pull store.PullRequest, sha string, c Config
 		"Задача — issue #" + strconv.Itoa(task.Number) + " «" + task.Title + "», критерии приёмки:\n" +
 		task.Body + "\n\n" +
 		"Сверь дифф с критериями. Опубликуй вердикт комментарием в PR от учётной записи " + c.Reviewer +
-		" и выведи его в конце вызова вместе со ссылкой на комментарий в формате:\n" + VerdictFormat
+		" и выведи его в конце вызова вместе со ссылкой на комментарий в формате:\n" + VerdictFormat +
+		"\n\nВ свидетельстве FIXED указывай полный SHA головного коммита PR — тот же, что в HEAD, — " +
+		"плюс имя теста или команду воспроизведения."
 }
 
 // reworkMessage is what the developer gets after a failed check or a FAIL verdict: the pull

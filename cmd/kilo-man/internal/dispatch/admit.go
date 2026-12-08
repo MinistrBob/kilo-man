@@ -19,11 +19,15 @@ import (
 var gates = []string{"Makefile", ".github/", "AGENTS.md", ".kilo/", "docs/spec.md", "docs/changes/", "docs/design/"}
 
 // Patterns of a checkable evidence: a Go test by name, a `go test` invocation with -run, a
-// link and a path of the documents of the project.
+// command of reproduction, a run of CI by its link, a commit as git prints it shortly, a link
+// and a path of the documents of the project.
 var (
-	testNamed = regexp.MustCompile(`(^|[^A-Za-z0-9_])Test[A-Z][A-Za-z0-9_]*`)
-	linkGiven = regexp.MustCompile(`https?://[^ \t\n\r]+`)
-	docsNamed = regexp.MustCompile(`(^|[^A-Za-z0-9_./-])docs/[A-Za-z0-9_.-]+`)
+	testNamed    = regexp.MustCompile(`(^|[^A-Za-z0-9_])Test[A-Z][A-Za-z0-9_]*`)
+	reproduction = regexp.MustCompile(`(^|[^A-Za-z0-9_./-])(git (show|diff|log|apply|cherry-pick|revert|bisect|grep)|go test|make (test|check|lint))($|[^A-Za-z0-9_])`)
+	ciRun        = regexp.MustCompile(`https://github\.com/[^/\s]+/[^/\s]+/actions/(runs|job)/\d+`)
+	linkGiven    = regexp.MustCompile(`https?://[^ \t\n\r]+`)
+	docsNamed    = regexp.MustCompile(`(^|[^A-Za-z0-9_./-])docs/[A-Za-z0-9_.-]+`)
+	shortHead    = regexp.MustCompile(`(^|[^0-9a-fA-F])([0-9a-fA-F]{7,40})($|[^0-9a-fA-F])`)
 )
 
 // AdmissionConfig is what the admission of the merge reads from the target project.
@@ -418,10 +422,29 @@ func remarkOutcomes(remarks []store.Remark, head string) []string {
 }
 
 // fixedEvidence reports whether the scenario of a FIXED remark names a checkable evidence on
-// the commit: the commit itself, as a reproduction, or a test by name. A text that merely
-// mentions a test, such as «тест добавлен», names none.
+// the commit: the commit itself, by its full SHA or by a short prefix of at least seven
+// hexadecimal digits; a test by name, or a `go test` invocation with -run; or a reproduction — a
+// command of git that shows the change, `go test`, `make test`, `check` or `lint`, or a run of
+// CI by its link. A text that merely mentions a test, such as «тест добавлен», names none.
 func fixedEvidence(scenario, head string) bool {
-	return strings.Contains(scenario, head) || testNamed.MatchString(scenario) || strings.Contains(scenario, "-run")
+	return headNamed(scenario, head) || testNamed.MatchString(scenario) || strings.Contains(scenario, "-run") ||
+		reproduction.MatchString(scenario) || ciRun.MatchString(scenario)
+}
+
+// headNamed reports whether the text names the commit head: by its full SHA or by a prefix of
+// it of at least seven hexadecimal digits, as git prints it. The short form of another commit
+// names nothing.
+func headNamed(text, head string) bool {
+	if strings.Contains(text, head) {
+		return true
+	}
+	head = strings.ToLower(head)
+	for _, run := range shortHead.FindAllStringSubmatch(text, -1) {
+		if strings.HasPrefix(head, strings.ToLower(run[2])) {
+			return true
+		}
+	}
+	return false
 }
 
 // reasoned reports whether the scenario of a DISMISSED remark refers to a requirement or a
