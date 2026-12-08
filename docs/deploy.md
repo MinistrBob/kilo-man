@@ -173,7 +173,7 @@ docker compose exec coordinator kilo-man merge $A --merge-method squash $E
   KILO_MAN_KILO=/usr/local/bin/kilo
   ```
 
-- **Токен координатора — отдельный секрет.** Команды `connect`, `dispatch`, `admit` и `merge` обращаются к GitHub от имени координатора: клиент берёт токен из переменной `KILO_MAN_GITHUB_TOKEN` (если задана — заголовок `Authorization: Bearer` во всех запросах) и передаёт его в `github.NewClient`; в контейнере сервиса переменную задаёт `env_file: ${KILO_MAN_SECRETS_DIR:?}/coordinator.env` — файл `KEY=VALUE` вне Git с правами `600`, как `executor.env`:
+- **Токен координатора — отдельный секрет.** Команды `connect`, `dispatch`, `admit` и `merge` обращаются к GitHub от имени координатора: клиент берёт токен из переменной `KILO_MAN_GITHUB_TOKEN` (если задана — заголовок `Authorization: Bearer` во всех запросах) и передаёт его в `github.NewClient`; в контейнере сервиса переменную задаёт `env_file: ${KILO_MAN_SECRETS_DIR:?}/coordinator.env` — файл `KEY=VALUE` вне Git с правами `600`. В отличие от `executor.env` его читает Compose на хосте при старте проекта (владелец — пользователь, запускающий `docker compose`), а в контейнер попадают только значения:
 
   ```sh
   KILO_MAN_GITHUB_TOKEN=<токен координатора>
