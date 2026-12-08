@@ -582,6 +582,100 @@ func TestAdmitAndMergeAcceptTheExecutorFlags(t *testing.T) {
 	}
 }
 
+// TestGitHubClientTakesTheTokenFromTheEnvironment checks the client every command of the
+// dispatcher builds: with KILO_MAN_GITHUB_TOKEN the request carries the token as the bearer,
+// without the variable it stays anonymous.
+func TestGitHubClientTakesTheTokenFromTheEnvironment(t *testing.T) {
+	var authorization []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authorization = append(authorization, r.Header.Get("Authorization"))
+		io.WriteString(w, `{"name":"develop","commit":{"sha":"cccc0000"}}`)
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	t.Setenv(githubTokenEnv, " secret-example\n")
+	if _, err := githubClient().BranchHead(context.Background(), "example/tp", "develop"); err != nil {
+		t.Fatalf("BranchHead() с токеном error = %v", err)
+	}
+	t.Setenv(githubTokenEnv, "")
+	if _, err := githubClient().BranchHead(context.Background(), "example/tp", "develop"); err != nil {
+		t.Fatalf("BranchHead() без токена error = %v", err)
+	}
+	if got := strings.Join(authorization, "|"); got != "Bearer secret-example|" {
+		t.Errorf("Authorization = %q; want токен из переменной без окружающих пробелов, затем анонимный запрос", got)
+	}
+}
+
+// TestDispatchRecoverSendsTheTokenOfTheCoordinator runs the label of the human, the write the
+// anonymous coordinator of the stand could not make: GitHub refuses it without the token of
+// KILO_MAN_GITHUB_TOKEN and accepts it with the token.
+func TestDispatchRecoverSendsTheTokenOfTheCoordinator(t *testing.T) {
+	const token = "secret-example"
+	var authorization, paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authorization = append(authorization, r.Header.Get("Authorization"))
+		paths = append(paths, r.Method+" "+r.URL.RequestURI())
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			w.WriteHeader(http.StatusUnauthorized)
+			io.WriteString(w, `{"message":"Bad credentials"}`)
+			return
+		}
+		io.WriteString(w, `[{"name":"status:needs-human"}]`)
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+	t.Setenv(githubTokenEnv, token)
+
+	db, reserved := reservedTask(t)
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	unconfirmed(t, st, reserved.Attempt.ID, "остановка не подтверждена")
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	args := []string{"dispatch", "--db", db, "--task", strconv.Itoa(int(reserved.Task.ID)), "--github", "example/tp",
+		"--repo", "/work/tp", "--worktree", "/work/issue-9", "--branch", "feature/9-single-slot",
+		"--spec", "https://github.com/example/tp/blob/644fba9/docs/spec.md", "--checks", "check",
+		"--reviewer", "reviewer-bot", "--model", "provider/model", "--recover"}
+
+	// Without the token GitHub refuses the label: the check fails with its cause, as on the stand.
+	t.Setenv(githubTokenEnv, "")
+	var stdout, stderr bytes.Buffer
+	code := run(args, &stdout, &stderr)
+	if code != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "доступ к GitHub не разрешён: статус 401") ||
+		!strings.Contains(stderr.String(), "прежнее состояние сохранено") {
+		t.Errorf("dispatch --recover без токена = %d, stdout = %q, stderr = %q; want 1 и отказ GitHub",
+			code, stdout.String(), stderr.String())
+	}
+
+	// With the token the label is set and the attempt goes to the human.
+	t.Setenv(githubTokenEnv, token)
+	stdout.Reset()
+	stderr.Reset()
+	code = run(args, &stdout, &stderr)
+	var result dispatch.Result
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+		t.Fatalf("dispatch --recover с токеном = %d, stdout = %q, stderr = %q; want JSON результата",
+			code, stdout.String(), stderr.String())
+	}
+	if code != 0 || stderr.String() != "" || result.Stage != store.StageNeedsHuman {
+		t.Errorf("dispatch --recover с токеном = %d, %s, stderr = %q; want %s с поставленной меткой",
+			code, stdout.String(), stderr.String(), store.StageNeedsHuman)
+	}
+	if want := "POST /repos/example/tp/issues/9/labels|POST /repos/example/tp/issues/9/labels"; strings.Join(paths, "|") != want {
+		t.Errorf("GitHub = %q; want две попытки постановки метки: %q", paths, want)
+	}
+	if got := strings.Join(authorization, "|"); got != "|Bearer "+token {
+		t.Errorf("Authorization = %q; want анонимный запрос, затем Bearer с токеном координатора", got)
+	}
+	if strings.Contains(stdout.String()+stderr.String(), token) {
+		t.Errorf("токен попал в вывод команды: %q %q", stdout.String(), stderr.String())
+	}
+}
+
 func TestCoordinatorChecksTheStorageAndReportsEveryRecheck(t *testing.T) {
 	// The storage first: without it the service names the reason and exits.
 	var stderr syncBuffer

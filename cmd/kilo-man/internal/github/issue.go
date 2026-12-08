@@ -35,13 +35,22 @@ type Issue struct {
 
 // Client calls the GitHub REST API.
 type Client struct {
-	api  string
-	http *http.Client
+	api   string
+	http  *http.Client
+	token string
 }
 
 // NewClient returns a client for apiURL, the base URL of the GitHub REST API.
 func NewClient(apiURL string, httpClient *http.Client) *Client {
 	return &Client{api: strings.TrimRight(apiURL, "/"), http: httpClient}
+}
+
+// WithToken returns the client that sends token as the bearer of every request. Without a token
+// the requests are anonymous: GitHub serves them under the limit of the anonymous access and
+// refuses every write, such as the merge of a pull request or a label on an issue.
+func (c *Client) WithToken(token string) *Client {
+	c.token = token
+	return c
 }
 
 // Issue reads the issue number from the repository owner/name.
@@ -130,6 +139,9 @@ func (c *Client) send(ctx context.Context, method, path string, sent []byte) (in
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
 	if sent != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

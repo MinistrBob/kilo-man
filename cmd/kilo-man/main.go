@@ -38,6 +38,11 @@ const usage = "kilo-man — координатор разработки\n\nkilo-
 // githubAPIEnv overrides the GitHub REST API base URL.
 const githubAPIEnv = "KILO_MAN_GITHUB_API_URL"
 
+// githubTokenEnv names the variable with the token of the coordinator for the GitHub API. Without
+// it the requests are anonymous: a public repository is read under the limit of the anonymous
+// access, and GitHub refuses every write, such as the merge of a pull request or a label.
+const githubTokenEnv = "KILO_MAN_GITHUB_TOKEN"
+
 // roleTimeout is the time limit of one call when the role does not set its own.
 const roleTimeout = 30 * time.Minute
 
@@ -255,7 +260,7 @@ func runConnect(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	client := github.NewClient(githubAPIURL(), &http.Client{Timeout: 30 * time.Second})
+	client := githubClient()
 	prepared, err := client.Issue(context.Background(), *githubRepo, *issue)
 	if err != nil {
 		fmt.Fprintf(stderr, "Подключение остановлено: %v.\n", err)
@@ -556,6 +561,13 @@ func githubAPIURL() string {
 	return "https://api.github.com"
 }
 
+// githubClient returns the client of the GitHub API for the coordinator, with the base URL of
+// githubAPIURL and the token of KILO_MAN_GITHUB_TOKEN when the variable is set.
+func githubClient() *github.Client {
+	return github.NewClient(githubAPIURL(), &http.Client{Timeout: 30 * time.Second}).
+		WithToken(strings.TrimSpace(os.Getenv(githubTokenEnv)))
+}
+
 // runDispatch performs one step of the dispatcher for the task. The result goes to stdout as
 // JSON with the stage, the reason and the HEAD; a failed step leaves the attempt where it
 // stood and names the cause on stderr. With --recover the step is the check of the attempt
@@ -621,7 +633,7 @@ func runDispatch(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	dispatcher, err := dispatch.New(st, github.NewClient(githubAPIURL(), &http.Client{Timeout: 30 * time.Second}),
+	dispatcher, err := dispatch.New(st, githubClient(),
 		calls, dispatch.Config{Repo: *githubRepo, Base: prBranch(*base), Worktree: *worktree, Branch: *branch,
 			Spec: *spec, Checks: names, Reviewer: *reviewer, Model: *model, Timeout: *timeout, Reworks: *reworks,
 			Slots: *slots})
@@ -691,7 +703,7 @@ func runAdmit(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer st.Close()
-	admission, err := dispatch.NewAdmission(st, github.NewClient(githubAPIURL(), &http.Client{Timeout: 30 * time.Second}),
+	admission, err := dispatch.NewAdmission(st, githubClient(),
 		dispatch.AdmissionConfig{Repo: *githubRepo, Base: prBranch(*base), Checks: names, Allowed: allowed, Reviewer: *reviewer})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -752,7 +764,7 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer st.Close()
-	merger, err := dispatch.NewMerger(st, github.NewClient(githubAPIURL(), &http.Client{Timeout: 30 * time.Second}),
+	merger, err := dispatch.NewMerger(st, githubClient(),
 		dispatch.MergeConfig{Repo: *githubRepo, Base: prBranch(*base), Checks: names, Reviewer: *reviewer,
 			Allowed: allowed, Method: *method})
 	if err != nil {
