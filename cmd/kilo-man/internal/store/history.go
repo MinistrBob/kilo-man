@@ -243,7 +243,7 @@ func (s *Store) Resume(ctx context.Context, attemptID int64, stage, reason, sha 
 // the call: the journal gets one more entry of the wait, of the kind of the interruption, with
 // the call and the cause.
 func (s *Store) Waited(ctx context.Context, attemptID, callID int64, cause string) (Event, error) {
-	return s.journal(ctx, attemptID, "", cause, "", callID, "", EventInterrupt)
+	return s.journal(ctx, attemptID, "", cause, "", callID, "", EventInterrupt, "")
 }
 
 // ToHuman moves the attempt to the human because the stop of the call is not confirmed, in one
