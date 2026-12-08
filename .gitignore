@@ -4,7 +4,8 @@
 .kilo/agent-manager.json
 
 .env
-# Учётные данные роли и данные стенда — вне Git.
+# Учётные данные роли и пароль входа в панель — вне Git.
 *.env
+web.passwd
 /data/
 /bin/
