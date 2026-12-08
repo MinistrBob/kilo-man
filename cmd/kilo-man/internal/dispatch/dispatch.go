@@ -172,6 +172,9 @@ func (d *Dispatcher) Step(ctx context.Context, taskID int64) (Result, error) {
 }
 
 // develop assigns the worktree of the task and calls the developer with the first assignment.
+// A call that failed before the role produced anything, as when the worktree could not be
+// prepared, sends the attempt to the human: another step would fail the same way, and no pull
+// request will appear.
 func (d *Dispatcher) develop(ctx context.Context, attempt store.Attempt) (Result, error) {
 	task, err := d.store.TaskByID(ctx, attempt.TaskID)
 	if err != nil {
@@ -185,6 +188,9 @@ func (d *Dispatcher) develop(ctx context.Context, attempt store.Attempt) (Result
 		d.command(runner.RoleDeveloper, firstMessage(task, d.config), workspace))
 	if err != nil || call.ID == 0 {
 		return done, err
+	}
+	if call.Err != "" && call.Session == "" {
+		return d.needsHuman(ctx, attempt, call, "вызов developer первой выдачи завершён с ошибкой: "+call.Err)
 	}
 	return d.findPull(ctx, attempt, call)
 }

@@ -180,6 +180,10 @@ type fakeRoles struct {
 	unknown       bool
 	nextOutput    string
 	afterCall     func(call store.Call)
+	// failed ends the next call stopped with this error; bare also takes its session away, as a
+	// failure before the role started does.
+	failed string
+	bare   bool
 }
 
 func (f *fakeRoles) Assign(ctx context.Context, taskID int64, path, branch string) (store.Workspace, error) {
@@ -209,6 +213,12 @@ func (f *fakeRoles) Call(ctx context.Context, taskID int64, cmd runner.Command) 
 	call.State, call.Session = store.CallStopped, "ses_"+cmd.Role
 	if f.unknown {
 		call.State, call.Err = store.CallUnknown, "остановка процесса и его потомков не подтверждена"
+	}
+	if f.failed != "" {
+		call.Err, f.failed = f.failed, ""
+		if f.bare {
+			call.Session = ""
+		}
 	}
 	if f.nextOutput != "" {
 		path := filepath.Join(f.dir, fmt.Sprintf("call-%d.log", call.ID))
