@@ -40,8 +40,9 @@ const githubAPIEnv = "KILO_MAN_GITHUB_API_URL"
 
 // githubTokenEnv names the variable with the token of the coordinator for the GitHub API. Without
 // it the requests are anonymous: a public repository is read under the limit of the anonymous
-// access, and GitHub refuses every write, such as the merge of a pull request or a label.
-const githubTokenEnv = "KILO_MAN_GITHUB_TOKEN"
+// access, and GitHub refuses every write, such as the merge of a pull request or a label. The
+// runner keeps the variable out of the processes of the roles.
+const githubTokenEnv = runner.CoordinatorTokenEnv
 
 // roleTimeout is the time limit of one call when the role does not set its own.
 const roleTimeout = 30 * time.Minute

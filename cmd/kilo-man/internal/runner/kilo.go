@@ -78,10 +78,13 @@ func (k *Kilo) Check(ctx context.Context, dir, role string) error {
 }
 
 // output runs one CLI query in dir and returns its trimmed output. The query runs in dir:
-// `kilo agent list` has no --dir flag and reads the profile of its working directory.
+// `kilo agent list` has no --dir flag and reads the profile of its working directory. The query
+// gets the environment of a call without a mark: without the mark of another call and without
+// the token of the coordinator.
 func (k *Kilo) output(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, k.path, args...)
 	cmd.Dir = dir
+	cmd.Env = environment("")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("kilo %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
@@ -250,12 +253,13 @@ func leftOver(found []leftover, held bool) string {
 }
 
 // environment returns the environment of the call with the mark of the call as its only one: a
-// runner started inside another call of Kilo must not pass the mark of that call on.
+// runner started inside another call of Kilo must not pass the mark of that call on. The token
+// of the coordinator stays out of it: the agents have no credentials of the coordinator.
 func environment(mark string) []string {
-	entry := CallMark + "="
+	entry, secret := CallMark+"=", CoordinatorTokenEnv+"="
 	env := make([]string, 0, len(os.Environ())+1)
 	for _, value := range os.Environ() {
-		if !strings.HasPrefix(value, entry) {
+		if !strings.HasPrefix(value, entry) && !strings.HasPrefix(value, secret) {
 			env = append(env, value)
 		}
 	}

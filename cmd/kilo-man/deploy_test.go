@@ -276,6 +276,30 @@ func TestRunRefusesIncompleteExecutorSettings(t *testing.T) {
 	}
 }
 
+func TestRunRefusesTheCoordinatorTokenInTheEnvFileOfTheExecutor(t *testing.T) {
+	// Токен координатора — не учётные данные роли: файл окружения исполнителя с ним отклоняется
+	// до запуска чего-либо, чтобы в контейнерном режиме он не дошёл до агентов. Значение токена
+	// в сообщении об ошибке не называется.
+	db, _ := reservedTask(t)
+	envFile := filepath.Join(t.TempDir(), "executor.env")
+	if err := os.WriteFile(envFile, []byte("GH_TOKEN=role\nKILO_MAN_GITHUB_TOKEN=coordinator-secret\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"run", "--db", db, "--task", "1", "--repo", "/work/tp", "--worktree", "/work/issue-9",
+		"--branch", "feature/9", "--role", "developer", "--model", "provider/model", "--message", "Выполни issue #9",
+		"--executor-image", "kilo-man-executor:test", "--executor-network", "kilo-man_internal",
+		"--executor-env-file", envFile, "--docker", "/var/run/docker.sock"}, &stdout, &stderr)
+	if code != 2 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "KILO_MAN_GITHUB_TOKEN не передаётся ролям") ||
+		strings.Contains(stderr.String(), "coordinator-secret") {
+		t.Errorf("run() = %d, stdout = %q, stderr = %q; want 2 с отказом без значения токена",
+			code, stdout.String(), stderr.String())
+	}
+	if pending, err := countCalls(t, db); err != nil || pending != 0 {
+		t.Errorf("после отказа в базе %d вызовов, %v; want 0", pending, err)
+	}
+}
+
 // countCalls returns the number of the recorded calls.
 func countCalls(t *testing.T, path string) (int, error) {
 	t.Helper()

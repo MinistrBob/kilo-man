@@ -16,6 +16,8 @@ func TestReadEnvKeepsValuesAsTheyAre(t *testing.T) {
 	for _, tc := range []struct{ name, content, want string }{
 		{"no equals sign", "A=1\nBROKEN\n", "строка 2"},
 		{"empty key", "=value\n", "строка 1"},
+		{"coordinator token", "GH_TOKEN=role\nKILO_MAN_GITHUB_TOKEN=coordinator\n",
+			"строка 2: KILO_MAN_GITHUB_TOKEN не передаётся ролям"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := ReadEnv(strings.NewReader(tc.content)); err == nil || !strings.Contains(err.Error(), tc.want) {
