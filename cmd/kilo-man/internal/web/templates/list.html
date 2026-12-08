@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="{{.Refresh}}">
+<title>kilo-man — задачи</title>
+<style>
+body { font-family: system-ui, sans-serif; margin: 2rem; color: #1a1a1a; }
+table { border-collapse: collapse; margin: 1rem 0; }
+th, td { text-align: left; padding: 0.25rem 0.75rem; border-bottom: 1px solid #ddd; vertical-align: top; }
+.sync span { display: inline-block; margin: 0 1.5rem 0.5rem 0; padding: 0.25rem 0.5rem; border-radius: 4px; }
+.syncing { background: #fff3cd; }
+.failed { background: #f8d7da; }
+.stale { background: #e2e3e5; }
+.filters a { margin-right: 0.75rem; }
+.filters .active { font-weight: bold; }
+.sha { font-family: ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<p class="sync">
+{{- if .Sync.Syncing}}
+<span class="syncing">Идёт сверка с GitHub</span>
+{{- else if .Sync.Failure}}
+<span class="failed">Сверка с GitHub не удалась: {{.Sync.Failure.Cause}} ({{time .Sync.Failure.At}})</span>
+{{- end}}
+{{- if .Sync.LastOK.IsZero}}
+<span>Успешной сверки с GitHub ещё не было.</span>
+{{- else}}
+<span>Последняя успешная сверка с GitHub: {{time .Sync.LastOK}}</span>
+{{- end}}
+{{- if .Sync.LastKnown}}
+<span class="stale">Сведения GitHub могут быть устаревшими: стадия и SHA — последние известные.</span>
+{{- end}}
+</p>
+<h1>kilo-man</h1>
+<p>Активная веха: <strong>{{if .Milestone}}{{.Milestone}}{{else}}не названа{{end}}</strong>
+· Слоты: занято {{.Slots.Busy}} из {{.Slots.Limit}}, свободно {{.Slots.Free}}</p>
+
+<h2>Текущие запуски</h2>
+{{- if .Runs}}
+<table>
+<tr><th>Роль</th><th>Задача</th><th>Состояние</th><th>Начало</th></tr>
+{{- range .Runs}}
+<tr><td>{{.Role}}</td><td><a href="/tasks/{{.TaskID}}">#{{.Number}} {{.Title}}</a></td><td>{{call .State}}</td><td>{{time .StartedAt}}</td></tr>
+{{- end}}
+</table>
+{{- else}}
+<p>Роли не запущены.</p>
+{{- end}}
+
+<h2>Задачи</h2>
+<p class="filters">Веха: {{range .Milestones}}<a href="{{.URL}}"{{if .Active}} class="active"{{end}}>{{.Label}}</a> {{end}}</p>
+<p class="filters">Стадия: {{range .Stages}}<a href="{{.URL}}"{{if .Active}} class="active"{{end}}>{{.Label}}</a> {{end}}</p>
+<table>
+<tr><th>Задача</th><th>Веха</th><th>Стадия</th><th>Изменение</th><th>PR</th><th>SHA</th></tr>
+{{- range .Tasks}}
+<tr>
+<td><a href="/tasks/{{.TaskID}}">#{{.Number}} {{.Title}}</a></td>
+<td>{{if .Milestone}}{{.Milestone}}{{else}}—{{end}}</td>
+<td>{{stage .Stage}}</td>
+<td>{{time .ChangedAt}}</td>
+<td>{{if .Pull}}<a href="{{.PullURL}}">#{{.Pull}}</a>{{else}}—{{end}}</td>
+<td class="sha">{{if .SHA}}{{short .SHA}}{{else}}—{{end}}</td>
+</tr>
+{{- else}}
+<tr><td colspan="6">По фильтру задач нет.</td></tr>
+{{- end}}
+</table>
+<p>Решения владелец фиксирует в GitHub: панель только показывает сохранённое состояние.</p>
+</body>
+</html>

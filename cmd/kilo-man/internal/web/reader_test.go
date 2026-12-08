@@ -1,0 +1,349 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"reflect"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
+)
+
+// The commits of the fixed database: the HEAD of the pull requests, the commit of the merge and
+// the page of the job of the check that started.
+const (
+	head     = "bbbb000000000000000000000000000000000000"
+	mergeSHA = "dddd000000000000000000000000000000000000"
+	jobURL   = "https://github.com/example/tp/actions/runs/1/job/2"
+)
+
+// plan is the body of an issue the plan of the milestone M1 published.
+const plan = "<!-- kilo-man-plan:M1 -->\n\n## Цель\n\nПоказать стадию задачи.\n"
+
+// fixedStore fills a database with the state the tests read. Task 15 waits for the checks of its
+// pull request after an interrupted and continued rework and has a running call of the reviewer;
+// the stopped call of the developer carries the data that must not reach the owner. Task 16 is
+// merged and waits for the checks of the push to develop on the commit of the merge. Task 17
+// Task 17 has no milestone and holds no slot: two of the three slots are busy.
+func fixedStore(t *testing.T) (*store.Store, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "kilo-man.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	ctx := context.Background()
+	reserve := func(number int, body string) store.Reservation {
+		t.Helper()
+		link := "https://github.com/example/tp/issues/" + strconv.Itoa(number)
+		reserved, err := st.Reserve(ctx, github.Issue{RepoID: "R", IssueID: "I_" + strconv.Itoa(number), Number: number,
+			Title: "Задача " + strconv.Itoa(number), Body: body, URL: link}, 3)
+		if err != nil {
+			t.Fatalf("Reserve(%d) error = %v", number, err)
+		}
+		return reserved
+	}
+	waiting, merged, plain := reserve(15, plan), reserve(16, plan), reserve(17, "Без вехи")
+	savePull := func(reserved store.Reservation, number int, branch string) {
+		t.Helper()
+		link := "https://github.com/example/tp/pull/" + strconv.Itoa(number)
+		pull := store.PullRequest{AttemptID: reserved.Attempt.ID, Number: number, Repo: "example/tp",
+			HeadBranch: branch, BaseBranch: "develop", HeadSHA: head, BaseSHA: "cccc0000", URL: link}
+		if err := st.SavePullRequest(ctx, pull); err != nil {
+			t.Fatalf("SavePullRequest(%d) error = %v", number, err)
+		}
+	}
+	savePull(waiting, 35, "feature/15-owner-web-panel")
+	savePull(merged, 36, "feature/14-merge-and-target-ci")
+	attempt := waiting.Attempt.ID
+	lost, err := st.StartCall(ctx, attempt, "developer", "mark-1")
+	if err != nil {
+		t.Fatalf("StartCall(developer) error = %v", err)
+	}
+	lost.State, lost.Session, lost.Output, lost.Err = store.CallStopped, "ses_secret_1",
+		"/var/log/kilo-man/call-1.log", "секретный текст ошибки"
+	if err := st.FinishCall(ctx, lost); err != nil {
+		t.Fatalf("FinishCall(developer) error = %v", err)
+	}
+	if _, err := st.Interrupt(ctx, attempt, lost.ID, "вызов доработки 1 developer прерван перезапуском КМ"); err != nil {
+		t.Fatalf("Interrupt() error = %v", err)
+	}
+	if _, err := st.Resume(ctx, attempt, "", "доработка 1 продолжена, HEAD PR не изменился", "", lost.ID, "developer"); err != nil {
+		t.Fatalf("Resume() error = %v", err)
+	}
+	if _, err := st.SetStage(ctx, attempt, store.StageWaitingPRCI, "новый цикл проверок: HEAD "+head, head,
+		lost.ID, "developer"); err != nil {
+		t.Fatalf("SetStage(waiting-pr-ci) error = %v", err)
+	}
+	if err := st.SaveCheck(ctx, store.Check{AttemptID: attempt, Number: 35, Repo: "example/tp",
+		Branch: "feature/15-owner-web-panel", Event: github.EventPullRequest, SHA: head, State: github.CIPending,
+		Detail: `[{"name":"check","state":"pending","status":"in_progress","conclusion":"","url":""},` +
+			`{"name":"lint","state":"success","status":"completed","conclusion":"success","url":"` + jobURL + `"}]`}); err != nil {
+		t.Fatalf("SaveCheck(PR) error = %v", err)
+	}
+	if _, err := st.StartCall(ctx, attempt, "reviewer", "mark-2"); err != nil {
+		t.Fatalf("StartCall(reviewer) error = %v", err)
+	}
+	if _, err := st.Merged(ctx, merged.Attempt.ID, mergeSHA, store.StageTargetCI,
+		"Ожидание CI в develop на "+mergeSHA+": PR #36 слит с HEAD "+head, head); err != nil {
+		t.Fatalf("Merged() error = %v", err)
+	}
+	if err := st.SaveCheck(ctx, store.Check{AttemptID: merged.Attempt.ID, Number: 36, Repo: "example/tp",
+		Branch: "develop", Event: github.EventPush, SHA: mergeSHA, State: github.CIPending,
+		Detail: `[{"name":"check","state":"pending","status":"queued","conclusion":"","url":""}]`}); err != nil {
+		t.Fatalf("SaveCheck(push) error = %v", err)
+	}
+	if err := st.ReleaseSlot(ctx, plain.Attempt.ID); err != nil {
+		t.Fatalf("ReleaseSlot(17) error = %v", err)
+	}
+	return st, path
+}
+
+func TestOverviewReadsTheStoredState(t *testing.T) {
+	st, _ := fixedStore(t)
+	overview, err := New(st, 3, nil).Overview(context.Background(), Filter{})
+	if err != nil {
+		t.Fatalf("Overview() error = %v", err)
+	}
+	if overview.Sync.Syncing || !overview.Sync.LastOK.IsZero() || overview.Sync.Failure != nil ||
+		!overview.Sync.LastKnown {
+		t.Errorf("Sync = %+v; want без сверки в ходу, без успешной сверки и с последними известными", overview.Sync)
+	}
+	if overview.Milestone != "M1" || !reflect.DeepEqual(overview.Milestones, []string{"M1"}) {
+		t.Errorf("веха = %q, вехи = %q; want активная M1 и список [M1]", overview.Milestone, overview.Milestones)
+	}
+	if overview.Slots != (Slots{Limit: 3, Busy: 2, Free: 1}) {
+		t.Errorf("Slots = %+v; want 3, занято 2, свободно 1", overview.Slots)
+	}
+	if len(overview.Runs) != 1 || overview.Runs[0].Role != "reviewer" || overview.Runs[0].State != store.CallActive ||
+		overview.Runs[0].Number != 15 || overview.Runs[0].Title != "Задача 15" || overview.Runs[0].TaskID != 1 ||
+		overview.Runs[0].CallID != 2 || overview.Runs[0].StartedAt.IsZero() || !overview.Runs[0].FinishedAt.IsZero() {
+		t.Errorf("Runs = %+v; want работающий вызов reviewer задачи 15", overview.Runs)
+	}
+	if len(overview.Tasks) != 3 {
+		t.Fatalf("Tasks = %+v; want три задачи", overview.Tasks)
+	}
+	first, second, third := overview.Tasks[0], overview.Tasks[1], overview.Tasks[2]
+	if first.Number != 15 || first.URL != "https://github.com/example/tp/issues/15" || first.Milestone != "M1" ||
+		first.Stage != store.StageWaitingPRCI || first.Reason != "новый цикл проверок: HEAD "+head || first.SHA != head ||
+		first.Pull != 35 || first.PullURL != "https://github.com/example/tp/pull/35" || first.ChangedAt.IsZero() {
+		t.Errorf("задача 15 = %+v; want ожидание CI в PR с PR #35", first)
+	}
+	if second.Stage != store.StageTargetCI || second.Pull != 36 || second.SHA != head {
+		t.Errorf("задача 16 = %+v; want ожидание CI в целевой ветке", second)
+	}
+	if third.Stage != store.StageDeveloping || third.Milestone != "" || third.Pull != 0 || third.ChangedAt.IsZero() {
+		t.Errorf("задача 17 = %+v; want выполнение без вехи и PR", third)
+	}
+}
+
+func TestOverviewFiltersByMilestoneAndStage(t *testing.T) {
+	st, _ := fixedStore(t)
+	reader := New(st, 3, nil)
+	for _, tc := range []struct {
+		name   string
+		filter Filter
+		want   []int
+	}{
+		{name: "milestone", filter: Filter{Milestone: "M1"}, want: []int{15, 16}},
+		{name: "stage after merge", filter: Filter{Stage: store.StageTargetCI}, want: []int{16}},
+		{name: "stage in pull request", filter: Filter{Stage: store.StageWaitingPRCI}, want: []int{15}},
+		{name: "stage without attempt", filter: Filter{Stage: Queue}, want: []int{}},
+		{name: "both", filter: Filter{Milestone: "M1", Stage: store.StageWaitingPRCI}, want: []int{15}},
+		{name: "unknown milestone", filter: Filter{Milestone: "M2"}, want: []int{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			overview, err := reader.Overview(context.Background(), tc.filter)
+			if err != nil {
+				t.Fatalf("Overview(%+v) error = %v", tc.filter, err)
+			}
+			var numbers []int
+			for _, row := range overview.Tasks {
+				numbers = append(numbers, row.Number)
+			}
+			if len(numbers) != len(tc.want) || (len(tc.want) > 0 && !reflect.DeepEqual(numbers, tc.want)) ||
+				overview.Filter != tc.filter {
+				t.Errorf("Tasks = %v, фильтр = %+v; want %v", numbers, overview.Filter, tc.want)
+			}
+			if tc.filter.Milestone != "" && overview.Milestone != tc.filter.Milestone {
+				t.Errorf("веха = %q; want выбранная фильтром %q", overview.Milestone, tc.filter.Milestone)
+			}
+		})
+	}
+}
+
+func TestCardShowsTheAttemptWithItsHistoryAndChecks(t *testing.T) {
+	st, _ := fixedStore(t)
+	reader := New(st, 3, nil)
+	ctx := context.Background()
+	card, err := reader.Card(ctx, 1)
+	if err != nil {
+		t.Fatalf("Card(15) error = %v", err)
+	}
+	if card.Number != 15 || card.Title != "Задача 15" || card.URL != "https://github.com/example/tp/issues/15" ||
+		card.Milestone != "M1" || card.Stage != store.StageWaitingPRCI || card.Reason != "новый цикл проверок: HEAD "+head ||
+		card.SHA != head || card.MergeSHA != "" || card.BaseBranch != "develop" {
+		t.Errorf("Card(15) = %+v; want задача 15 в ожидании CI в PR на HEAD PR", card)
+	}
+	if card.Pull == nil || card.Pull.Number != 35 || card.Pull.URL != "https://github.com/example/tp/pull/35" ||
+		card.Pull.HeadSHA != head || card.Pull.HeadBranch != "feature/15-owner-web-panel" || card.Pull.BaseBranch != "develop" {
+		t.Errorf("PR = %+v; want PR #35 с HEAD PR", card.Pull)
+	}
+	if len(card.Checks) != 1 {
+		t.Fatalf("Checks = %+v; want одно наблюдение", card.Checks)
+	}
+	seen := card.Checks[0]
+	if seen.Event != github.EventPullRequest || seen.SHA != head || seen.State != github.CIPending ||
+		seen.ChecksURL != "https://github.com/example/tp/commit/"+head+"/checks" || seen.ObservedAt.IsZero() ||
+		!reflect.DeepEqual(seen.Checks, []Check{{Name: "check", State: github.CIPending}, {Name: "lint",
+			State: github.CISuccess, URL: jobURL}}) {
+		t.Errorf("наблюдение CI = %+v; want проверки с ссылкой на задание и на проверки коммита", seen)
+	}
+	if len(card.Events) != 3 || card.Events[0].Kind != store.EventInterrupt || card.Events[0].Reason !=
+		"вызов доработки 1 developer прерван перезапуском КМ" || card.Events[1].Kind != store.EventResume ||
+		card.Events[2].Stage != store.StageWaitingPRCI || card.Events[2].SHA != head || card.Events[2].Role != "developer" {
+		t.Errorf("Events = %+v; want прерывание, продолжение и новый цикл проверок", card.Events)
+	}
+	if len(card.Calls) != 2 || card.Calls[0].Role != "developer" || card.Calls[0].State != store.CallStopped ||
+		card.Calls[0].FinishedAt.IsZero() || card.Calls[1].Role != "reviewer" || card.Calls[1].State != store.CallActive ||
+		!card.Calls[1].FinishedAt.IsZero() {
+		t.Errorf("Calls = %+v; want остановленный developer и работающий reviewer", card.Calls)
+	}
+	shown, err := json.Marshal(card)
+	if err != nil {
+		t.Fatalf("Marshal(card) error = %v", err)
+	}
+	for _, secret := range []string{"/var/log/kilo-man/call-1.log", "ses_secret_1", "mark-1", "mark-2",
+		"секретный текст ошибки"} {
+		if strings.Contains(string(shown), secret) {
+			t.Errorf("карточка содержит %q: %s", secret, shown)
+		}
+	}
+
+	merged, err := reader.Card(ctx, 2)
+	if err != nil {
+		t.Fatalf("Card(16) error = %v", err)
+	}
+	if merged.Stage != store.StageTargetCI || merged.SHA != head || merged.MergeSHA != mergeSHA ||
+		merged.BaseBranch != "develop" || merged.Pull == nil || merged.Pull.Number != 36 {
+		t.Errorf("Card(16) = %+v; want ожидание CI в целевой ветке с SHA после мержа", merged)
+	}
+	if len(merged.Checks) != 1 || merged.Checks[0].Event != github.EventPush ||
+		merged.Checks[0].ChecksURL != "https://github.com/example/tp/commit/"+mergeSHA+"/checks" ||
+		merged.Checks[0].State != github.CIPending {
+		t.Errorf("наблюдения CI = %+v; want ожидание CI push на коммите мержа со ссылкой", merged.Checks)
+	}
+
+	plain, err := reader.Card(ctx, 3)
+	if err != nil || plain.Stage != store.StageDeveloping || plain.Pull != nil || len(plain.Checks) != 0 {
+		t.Errorf("Card(17) = %+v, %v; want выполнение без PR и CI", plain, err)
+	}
+	if _, err := reader.Card(ctx, 999); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("Card(999) error = %v; want %v", err, store.ErrNotFound)
+	}
+	if _, err := reader.Card(ctx, 0); !errors.Is(err, store.ErrInvalid) {
+		t.Errorf("Card(0) error = %v; want %v", err, store.ErrInvalid)
+	}
+}
+
+func TestSyncMarksReadAsFreshness(t *testing.T) {
+	st, _ := fixedStore(t)
+	reader := New(st, 3, nil)
+	ctx := context.Background()
+	sync := func() Sync {
+		t.Helper()
+		got, err := reader.sync(ctx)
+		if err != nil {
+			t.Fatalf("sync() error = %v", err)
+		}
+		return got
+	}
+	if got := sync(); got.Syncing || !got.LastOK.IsZero() || got.Failure != nil || !got.LastKnown {
+		t.Errorf("свежесть без отметок = %+v; want последних известных данных без сверки", got)
+	}
+
+	// Рестарт до первой сверки: сверка идёт, успешной ещё не было, стадия и SHA — последние известные.
+	if err := st.CoordinatorStarted(ctx); err != nil {
+		t.Fatalf("CoordinatorStarted() error = %v", err)
+	}
+	if err := st.SyncStarted(ctx); err != nil {
+		t.Fatalf("SyncStarted() error = %v", err)
+	}
+	if got := sync(); !got.Syncing || !got.LastOK.IsZero() || got.Failure != nil || !got.LastKnown {
+		t.Errorf("свежесть во время сверки = %+v; want сверка в ходу и последние известные", got)
+	}
+	if err := st.SyncSucceeded(ctx); err != nil {
+		t.Fatalf("SyncSucceeded() error = %v", err)
+	}
+	ok := sync()
+	if ok.Syncing || ok.LastOK.IsZero() || ok.Failure != nil || ok.LastKnown {
+		t.Errorf("свежесть после успеха = %+v; want время успеха и подтверждённые сведения", ok)
+	}
+
+	// Сбой GitHub: прежние данные с временем успеха помечаются устаревшими.
+	if err := st.SyncStarted(ctx); err != nil {
+		t.Fatalf("SyncStarted() перед сбоем error = %v", err)
+	}
+	if err := st.SyncFailed(ctx, "GitHub недоступен: статус 503"); err != nil {
+		t.Fatalf("SyncFailed() error = %v", err)
+	}
+	if got := sync(); got.Syncing || !got.LastKnown || got.Failure == nil || got.Failure.Cause != "GitHub недоступен: статус 503" ||
+		got.Failure.At.IsZero() || !got.LastOK.Equal(ok.LastOK) {
+		t.Errorf("свежесть после сбоя = %+v; want устаревшие данные, отметка сбоя и прежнее время успеха", got)
+	}
+	if err := st.SyncSucceeded(ctx); err != nil {
+		t.Fatalf("SyncSucceeded() после сбоя error = %v", err)
+	}
+	if got := sync(); got.Failure != nil || got.LastKnown || !got.LastOK.After(ok.LastOK) {
+		t.Errorf("свежесть после нового успеха = %+v; want сбой снят", got)
+	}
+
+	// Перезапуск после успешной сверки: до следующей успешной сведения последние известные.
+	time.Sleep(time.Millisecond)
+	if err := st.CoordinatorStarted(ctx); err != nil {
+		t.Fatalf("CoordinatorStarted() после успеха error = %v", err)
+	}
+	if got := sync(); !got.LastKnown || got.Syncing || got.Failure != nil {
+		t.Errorf("свежесть после перезапуска = %+v; want последние известные без сверки в ходу", got)
+	}
+	if err := st.SyncSucceeded(ctx); err != nil {
+		t.Fatalf("SyncSucceeded() после перезапуска error = %v", err)
+	}
+	if got := sync(); got.LastKnown {
+		t.Errorf("свежесть после первой сверки перезапуска = %+v; want подтверждённые сведения", got)
+	}
+
+	// Сверка, которую координатор не завершил: в пределах окна идёт, после окна — прервана.
+	if err := st.SyncStarted(ctx); err != nil {
+		t.Fatalf("SyncStarted() перед обрывом error = %v", err)
+	}
+	marks, err := st.Freshness(ctx)
+	if err != nil {
+		t.Fatalf("Freshness() error = %v", err)
+	}
+	if got := New(st, 3, time.Now).syncOf(t); !got.Syncing || !got.LastKnown {
+		t.Errorf("свежесть в окне сверки = %+v; want сверка в ходу", got)
+	}
+	late := New(st, 3, func() time.Time { return time.Now().Add(syncWindow + time.Minute) })
+	if got := late.syncOf(t); got.Syncing || got.Failure == nil || got.Failure.Cause != interrupted ||
+		!got.Failure.At.Equal(marks.SyncStarted) || !got.LastKnown {
+		t.Errorf("свежесть после окна сверки = %+v; want сверка прервана в %s", got, marks.SyncStarted)
+	}
+}
+
+// syncOf returns the freshness of the store the reader reads.
+func (r *Reader) syncOf(t *testing.T) Sync {
+	t.Helper()
+	got, err := r.sync(context.Background())
+	if err != nil {
+		t.Fatalf("sync() error = %v", err)
+	}
+	return got
+}
