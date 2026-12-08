@@ -631,6 +631,108 @@ func TestDispatch(t *testing.T) {
 		!strings.Contains(stderrHelp.String(), "kilo-man dispatch") {
 		t.Errorf("dispatch --help = %d, stdout = %q, stderr = %q; want 0 и справка", code, stdoutHelp.String(), stderrHelp.String())
 	}
+	if !strings.Contains(stderrHelp.String(), "--recover") || !strings.Contains(stderrHelp.String(), "--recheck") {
+		t.Errorf("справка dispatch не называет флаги сверки: %q", stderrHelp.String())
+	}
+}
+
+// TestDispatchRecoverAndRecheck runs the flags of the check after a restart through the CLI.
+// The executor of this build has no containers, so its check never confirms the stop: the
+// attempt goes to the human with the label on the issue, and nothing is issued.
+func TestDispatchRecoverAndRecheck(t *testing.T) {
+	root := t.TempDir()
+	// GitHub: the label is added and removed, everything else is refused.
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.RequestURI())
+		if r.Method == http.MethodDelete || strings.HasSuffix(r.URL.Path, "/labels") {
+			w.WriteHeader(http.StatusOK)
+			io.WriteString(w, `[{"name":"status:needs-human"}]`)
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	db := filepath.Join(root, "kilo-man.db")
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	ctx := context.Background()
+	first, err := st.Reserve(ctx, github.Issue{RepoID: "R", IssueID: "I_11", Number: 11,
+		Title: "Восстановление", Body: "Тело", URL: "https://github.com/example/tp/issues/11"}, 2)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	// The restart of the coordinator cut off the first call of the developer.
+	if _, err := st.StartCall(ctx, first.Attempt.ID, "developer", "mark-1"); err != nil {
+		t.Fatalf("StartCall() error = %v", err)
+	}
+	plain, err := st.Reserve(ctx, github.Issue{RepoID: "R", IssueID: "I_12", Number: 12,
+		Title: "Без вызова", Body: "Тело", URL: "https://github.com/example/tp/issues/12"}, 2)
+	if err != nil {
+		t.Fatalf("Reserve() второй задачи error = %v", err)
+	}
+	st.Close()
+
+	worktree := filepath.Join(root, "issue-11")
+	flags := func(task int64, extra ...string) (int, string, string) {
+		t.Helper()
+		args := []string{"dispatch", "--db", db, "--task", strconv.FormatInt(task, 10), "--github", "example/tp",
+			"--repo", root, "--worktree", worktree, "--branch", "feature/12-recover-after-push",
+			"--spec", "https://github.com/example/tp/blob/644fba9/docs/spec.md", "--checks", "check",
+			"--reviewer", "reviewer-bot", "--model", "provider/model"}
+		var stdout, stderr bytes.Buffer
+		code := run(append(args, extra...), &stdout, &stderr)
+		return code, stdout.String(), stderr.String()
+	}
+	// Kilo CLI is not on the path of the test: an issued role would fail the command.
+
+	// Both flags at once are refused with the usage, before anything is touched.
+	if code, out, errText := flags(first.Task.ID, "--recover", "--recheck"); code != 2 || out != "" ||
+		!strings.Contains(errText, "не оба вместе") || !strings.Contains(errText, "kilo-man dispatch") {
+		t.Errorf("dispatch --recover --recheck = %d, stdout = %q, stderr = %q; want 2 и справка", code, out, errText)
+	}
+	if len(requests) != 0 {
+		t.Errorf("до сверки GitHub получил %q; want без обращений", requests)
+	}
+
+	// --recover: the check does not confirm the stop, the task waits for the human with the label.
+	code, out, errText := flags(first.Task.ID, "--recover")
+	if code != 0 || errText != "" {
+		t.Fatalf("dispatch --recover = %d, stdout = %q, stderr = %q; want успех", code, out, errText)
+	}
+	var result dispatch.Result
+	if err := json.Unmarshal([]byte(out), &result); err != nil {
+		t.Fatalf("invalid result %q: %v", out, err)
+	}
+	if result.Stage != store.StageNeedsHuman || result.SHA != "" ||
+		!strings.Contains(result.Reason, "не подтверждена") || !strings.Contains(result.Reason, "нет контейнера") {
+		t.Errorf("result = %+v; want needs-human с причиной сверки", result)
+	}
+	if want := "POST /repos/example/tp/issues/11/labels"; len(requests) != 1 || requests[0] != want {
+		t.Errorf("GitHub = %q; want %q", requests, want)
+	}
+	// A repeated check and the step without a flag change nothing and turn to nobody.
+	requests = nil
+	for _, extra := range [][]string{nil, {"--recover"}, {"--recheck"}} {
+		code, out, errText = flags(first.Task.ID, extra...)
+		if code != 0 || errText != "" || !strings.Contains(out, `"stage":"needs-human"`) {
+			t.Errorf("dispatch(%q) = %d, stdout = %q, stderr = %q; want needs-human без ошибки", extra, code, out, errText)
+		}
+	}
+	if len(requests) != 0 {
+		t.Errorf("повторные сверки и шаг обратились к GitHub: %q; want без обращений", requests)
+	}
+
+	// --recheck of a task without a call to check is an error that changes nothing.
+	code, out, errText = flags(plain.Task.ID, "--recheck")
+	if code != 1 || out != "" || !strings.Contains(errText, "нет вызова без подтверждения остановки") ||
+		!strings.Contains(errText, "прежнее состояние сохранено") {
+		t.Errorf("dispatch --recheck без вызова = %d, stdout = %q, stderr = %q; want 1 и понятная ошибка", code, out, errText)
+	}
 }
 
 func TestAdmit(t *testing.T) {
