@@ -931,7 +931,7 @@ func TestCheckWithoutAContainerEndsInTheHuman(t *testing.T) {
 	}
 	interrupted := f.interrupt(runner.RoleDeveloper)
 	f.openPull(headB)
-	f.roles.recheckErr = fmt.Errorf("попытка %d: %w (вызов %d)", f.attempt.ID, store.ErrNoContainer, interrupted.ID)
+	f.roles.recheckErr = fmt.Errorf("попытка %d: %w (вызов %d)", f.attempt.ID, runner.ErrNoContainer, interrupted.ID)
 
 	result, err := f.d.Recover(ctx, f.task.ID)
 	if err != nil {
@@ -978,7 +978,7 @@ func TestRunningRoleIsReportedWithoutAChange(t *testing.T) {
 		t.Fatalf("TakeSlot() error = %v", err)
 	}
 	f.interrupt(runner.RoleDeveloper)
-	f.roles.recheckErr = fmt.Errorf("попытка %d: %w", f.attempt.ID, store.ErrRoleRunning)
+	f.roles.recheckErr = fmt.Errorf("попытка %d: %w", f.attempt.ID, runner.ErrRoleRunning)
 	want := Result{Stage: saved.Stage, Reason: RoleRunning, SHA: saved.SHA}
 
 	// Роль вызова ещё работает у исполнителя: не ошибка и не смена состояния, ничего не выдаётся.

@@ -34,14 +34,6 @@ var ErrWorkspaceAssigned = errors.New("у задачи уже назначены
 // ErrCallActive means an attempt has a call that is not confirmed stopped, so its slot stays reserved.
 var ErrCallActive = errors.New("по попытке есть незавершённый вызов, состояние процесса неизвестно")
 
-// ErrNoContainer means the call has no container the executor could look into, so only a human
-// confirms its stop.
-var ErrNoContainer = errors.New("у вызова нет контейнера: остановку подтверждает только человек")
-
-// ErrRoleRunning means the role of the call still works in the executor: its process was left
-// alone and nothing has to be issued until it ends.
-var ErrRoleRunning = errors.New("роль вызова ещё работает")
-
 // StateActive marks the one attempt that currently owns the task.
 const StateActive = "active"
 

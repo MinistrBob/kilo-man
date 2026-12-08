@@ -637,9 +637,10 @@ func TestDispatch(t *testing.T) {
 	}
 }
 
-// TestDispatchRecoverAndRecheck runs the flags of the check after a restart through the CLI.
-// The executor of this build has no containers, so its check never confirms the stop: the
-// attempt goes to the human with the label on the issue, and nothing is issued.
+// TestDispatchRecoverAndRecheck runs the flags of the check after a restart through the CLI
+// in the local mode: without the flags of the executor the roles run through the local Kilo
+// CLI, so the check never confirms the stop: the attempt goes to the human with the label on
+// the issue, and nothing is issued. The container mode is TestDispatchRecoverConfirmsTheStopByTheContainer.
 func TestDispatchRecoverAndRecheck(t *testing.T) {
 	root := t.TempDir()
 	// GitHub: the label is added and removed, everything else is refused.

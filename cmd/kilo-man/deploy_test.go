@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/dispatch"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/runner"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
@@ -341,7 +342,231 @@ func TestConfirmReportsTheRecheckOfTheTask(t *testing.T) {
 		t.Errorf("confirm() без неподтверждённого вызова = %d, %+v; want нулевой вызов с причиной", code, result)
 	}
 	if code, _, stderr := confirm("--task", strconv.Itoa(int(reserved.Task.ID+1))); code != 1 || !strings.Contains(stderr, "отсутствует") {
-		t.Errorf("confirm() неизвестной задачи = %d, stderr = %q; want 1 и причину", code, stderr)
+		t.Errorf("confirm неизвестной задачи = %d, stderr = %q; want 1 и причину", code, stderr)
+	}
+}
+
+// TestDispatchRecoverConfirmsTheStopByTheContainer runs the check after a restart through
+// dispatch in the container mode: the stand-in of Docker has the container of the call, not
+// running, so the inspection confirms the stop and the attempt goes on from the interrupted
+// first call. Without the flags of the executor the same check ends in the human
+// (TestDispatchRecoverAndRecheck).
+func TestDispatchRecoverConfirmsTheStopByTheContainer(t *testing.T) {
+	// GitHub: no pull request of the branch yet; everything else is refused.
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.RequestURI())
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/example/tp/pulls") {
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"message":"Not Found"}`)
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	db, reserved := reservedTask(t)
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	call := unconfirmed(t, st, reserved.Attempt.ID, "остановка не подтверждена: контейнер вызова kilo-man-call-1 работает")
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	docker := newFakeDocker(t)
+	docker.exited = true
+
+	args := []string{"dispatch", "--db", db, "--task", strconv.Itoa(int(reserved.Task.ID)), "--github", "example/tp",
+		"--repo", "/work/tp", "--worktree", "/work/issue-9", "--branch", "feature/9-single-slot",
+		"--spec", "https://github.com/example/tp/blob/644fba9/docs/spec.md", "--checks", "check",
+		"--reviewer", "reviewer-bot", "--model", "provider/model", "--recover",
+		"--executor-image", "kilo-man-executor:test", "--executor-network", "kilo-man_internal",
+		"--docker", docker.server.URL}
+	var stdout, stderr bytes.Buffer
+	code := run(args, &stdout, &stderr)
+	var result dispatch.Result
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+		t.Fatalf("dispatch --recover = %d, stdout = %q, stderr = %q; want JSON результата", code, stdout.String(), stderr.String())
+	}
+	// The inspection confirmed the stop: the first call is journalled as interrupted and the
+	// attempt waits for the pull request, as after the check in the tests of the dispatcher.
+	if code != 0 || stderr.String() != "" || result.Stage != store.StageWaitingPR || result.SHA != "" ||
+		!strings.Contains(result.Reason, "прерван перезапуском") || !strings.Contains(result.Reason, "feature/9-single-slot") {
+		t.Errorf("dispatch --recover = %d, %s, stderr = %q; want %s с причиной о прерванном вызове",
+			code, stdout.String(), stderr.String(), store.StageWaitingPR)
+	}
+	// Docker: the container of the call was inspected and removed; nothing was created.
+	docker.mu.Lock()
+	asked := append([]string(nil), docker.requests...)
+	docker.mu.Unlock()
+	if want := "GET /containers/kilo-man-call-1/json|DELETE /containers/kilo-man-call-1"; strings.Join(asked, "|") != want {
+		t.Errorf("Docker = %q; want %q", asked, want)
+	}
+	if want := "GET /repos/example/tp/pulls?base=develop&head=example%3Afeature%2F9-single-slot&page=1&per_page=100&state=open"; strings.Join(requests, "|") != want {
+		t.Errorf("GitHub = %q; want только поиск PR: %q", requests, want)
+	}
+	if st, err = store.Open(db); err != nil {
+		t.Fatalf("store.Open() после сверки error = %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	if saved, err := st.Call(context.Background(), call.ID); err != nil || saved.State != store.CallStopped ||
+		!strings.Contains(saved.Err, "остановка подтверждена: контейнер вызова kilo-man-call-1 не работает") {
+		t.Errorf("Call() = %+v, %v; want остановленный вызов с подтверждением осмотром", saved, err)
+	}
+	slotReleased(t, db, reserved.Attempt.ID)
+}
+
+// fixedRoles is an executor of the roles that answers every request with the same error.
+type fixedRoles struct{ err error }
+
+func (f fixedRoles) Assign(context.Context, int64, string, string) (store.Workspace, error) {
+	return store.Workspace{}, f.err
+}
+
+func (f fixedRoles) Call(context.Context, int64, runner.Command) (store.Call, error) {
+	return store.Call{}, f.err
+}
+
+func (f fixedRoles) Recheck(context.Context, store.Call) (store.Call, error) {
+	return store.Call{}, f.err
+}
+
+// TestDispatchBuildsTheRolesByTheExecutorFlags replaces the builder of the roles to see which
+// mode dispatch chose: with the image and the network of the executor the roles are built for
+// the containers of the calls, without them for the local Kilo CLI. The image without the
+// network is refused before the roles are built.
+func TestDispatchBuildsTheRolesByTheExecutorFlags(t *testing.T) {
+	db, reserved := reservedTask(t)
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	unconfirmed(t, st, reserved.Attempt.ID, "остановка не подтверждена")
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	// GitHub is asked for nothing while the role of the call still works.
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.RequestURI())
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	// The builder records the boundary it was given and returns an executor whose check
+	// reports the role of the call as still working.
+	type built struct {
+		containers bool
+		spec       runner.ExecutorSpec
+		workspace  runner.Workspace
+		kilo       string
+	}
+	var made []built
+	former := buildCalls
+	buildCalls = func(st *store.Store, containers runner.Containers, spec runner.ExecutorSpec,
+		workspace runner.Workspace, kilo string, slots int, logDir string) (dispatch.Roles, error) {
+		made = append(made, built{containers: containers != nil, spec: spec, workspace: workspace, kilo: kilo})
+		return fixedRoles{err: runner.ErrRoleRunning}, nil
+	}
+	t.Cleanup(func() { buildCalls = former })
+
+	step := func(extra ...string) (int, dispatch.Result, string) {
+		t.Helper()
+		args := []string{"dispatch", "--db", db, "--task", strconv.Itoa(int(reserved.Task.ID)), "--github", "example/tp",
+			"--repo", "/work/tp", "--worktree", "/work/issue-9", "--branch", "feature/9-single-slot",
+			"--spec", "https://github.com/example/tp/blob/644fba9/docs/spec.md", "--checks", "check",
+			"--reviewer", "reviewer-bot", "--model", "provider/model", "--recover"}
+		var stdout, stderr bytes.Buffer
+		code := run(append(args, extra...), &stdout, &stderr)
+		var result dispatch.Result
+		if err := json.Unmarshal(stdout.Bytes(), &result); err != nil && stdout.Len() > 0 {
+			t.Fatalf("dispatch(%q) = %d, stdout = %q, stderr = %q; want JSON результата", extra, code, stdout.String(), stderr.String())
+		}
+		return code, result, stderr.String()
+	}
+	// The check reached the stand-in of the executor both times: the role is reported as working.
+	want := dispatch.Result{Stage: store.StageDeveloping, Reason: dispatch.RoleRunning}
+
+	code, result, stderr := step("--executor-image", "kilo-man-executor:test", "--executor-network", "kilo-man_internal",
+		"--executor-user", "1000:1000")
+	if code != 0 || stderr != "" || result != want {
+		t.Errorf("dispatch --recover в контейнерном режиме = %d, %+v, stderr = %q; want %+v", code, result, stderr, want)
+	}
+	if len(made) != 1 || !made[0].containers || made[0].spec.Image != "kilo-man-executor:test" ||
+		made[0].spec.Network != "kilo-man_internal" || made[0].spec.User != "1000:1000" ||
+		made[0].workspace != (runner.Workspace{Repo: "/work/tp", Base: "origin/develop"}) {
+		t.Errorf("исполнитель ролей построен по %+v; want контейнеры с образом, сетью и пользователем из флагов", made)
+	}
+
+	code, result, stderr = step("--kilo", "/opt/kilo/bin/kilo")
+	if code != 0 || stderr != "" || result != want {
+		t.Errorf("dispatch --recover в локальном режиме = %d, %+v, stderr = %q; want %+v", code, result, stderr, want)
+	}
+	if local := made[len(made)-1]; len(made) != 2 || local.containers || local.spec.Image != "" || local.spec.Network != "" ||
+		local.spec.User != "" || len(local.spec.Binds) > 0 || len(local.spec.Env) > 0 || local.kilo != "/opt/kilo/bin/kilo" {
+		t.Errorf("исполнитель ролей построен по %+v; want без контейнеров, с путём к Kilo CLI из флага", made)
+	}
+
+	// The image without the network is a refusal before anything is built, as in run.
+	if code, _, stderr := step("--executor-image", "kilo-man-executor:test"); code != 2 ||
+		!strings.Contains(stderr, "с --executor-image нужен --executor-network") {
+		t.Errorf("dispatch с образом без сети = %d, stderr = %q; want 2 и причину", code, stderr)
+	}
+	if len(made) != 2 || len(requests) != 0 {
+		t.Errorf("после отказа построено %d исполнителей, обращений к GitHub %q; want без новых", len(made), requests)
+	}
+}
+
+// TestAdmitAndMergeAcceptTheExecutorFlags runs the two commands of the dispatcher that issue no
+// role with the flags of the executor: one set of the flags serves every command of the
+// dispatcher, and these two only accept them.
+func TestAdmitAndMergeAcceptTheExecutorFlags(t *testing.T) {
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.RequestURI())
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	db, reserved := reservedTask(t)
+	common := []string{"--db", db, "--task", strconv.Itoa(int(reserved.Task.ID)), "--github", "example/tp",
+		"--checks", "check", "--reviewer", "reviewer-bot", "--allow", "cmd/kilo-man/"}
+	executor := []string{"--executor-image", "kilo-man-executor:test", "--executor-network", "kilo-man_internal",
+		"--executor-user", "1000:1000", "--executor-binds", "/srv/work:/work", "--docker", "/var/run/docker.sock"}
+
+	// The pull request of the task is not found yet: the hold comes without GitHub.
+	var stdout, stderr bytes.Buffer
+	code := run(append(append([]string{"admit"}, common...), executor...), &stdout, &stderr)
+	var decision dispatch.Decision
+	if err := json.Unmarshal(stdout.Bytes(), &decision); err != nil {
+		t.Fatalf("admit() = %d, stdout = %q, stderr = %q; want JSON решения", code, stdout.String(), stderr.String())
+	}
+	if code != 0 || stderr.String() != "" || decision.Admitted ||
+		!strings.Contains(strings.Join(decision.Reasons, "\n"), "pull request задачи ещё не найден") {
+		t.Errorf("admit() с флагами исполнителя = %d, %s, stderr = %q; want удержание без HEAD", code, stdout.String(), stderr.String())
+	}
+	// The task is not reviewed yet: the step is refused by its own cause, not by the flags.
+	stdout.Reset()
+	stderr.Reset()
+	code = run(append(append([]string{"merge"}, common...), executor...), &stdout, &stderr)
+	if code != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "мерж запрашивается после ревью") ||
+		strings.Contains(stderr.String(), "not defined") {
+		t.Errorf("merge() с флагами исполнителя = %d, stdout = %q, stderr = %q; want 1 с причиной до ревью", code, stdout.String(), stderr.String())
+	}
+	if len(requests) != 0 {
+		t.Errorf("GitHub = %q; want без обращений", requests)
+	}
+	// The usage of every command of the dispatcher names the flags.
+	for _, command := range []string{"dispatch", "admit", "merge"} {
+		var out, usage bytes.Buffer
+		if code := run([]string{command, "--help"}, &out, &usage); code != 0 || out.Len() != 0 ||
+			!strings.Contains(usage.String(), "kilo-man "+command) || !strings.Contains(usage.String(), "--executor-image") {
+			t.Errorf("%s --help = %d, stdout = %q, stderr = %q; want 0 и справку с флагами исполнителя", command, code, out.String(), usage.String())
+		}
 	}
 }
 

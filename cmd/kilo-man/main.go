@@ -26,9 +26,9 @@ const checkSpecUsage = "kilo-man check-spec --repo <репозиторий> --pa
 const connectUsage = "kilo-man connect --repo <репозиторий> --path <путь в Git> --ref <ссылка> --accepted <SHA> --github <owner/name> --issue <номер>\n"
 const executorFlagsUsage = "[--executor-image <образ> --executor-network <сеть> [--executor-user uid:gid] [--executor-binds host:container[:mode]]... [--executor-env-file <файл>]... [--docker <сокет>]]"
 const runUsage = "kilo-man run --db <база SQLite> --task <id> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --role <роль> --model <модель> --timeout <длительность> --message <текст> " + executorFlagsUsage + "\n"
-const dispatchUsage = "kilo-man dispatch --db <база SQLite> --task <id> --github <owner/name> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --spec <ссылка> --checks <имена через запятую> --reviewer <учётная запись> --model <модель> [--base <ветка ТП>] [--timeout <длительность>] [--reworks <предел>] [--kilo <путь>] [--slots <предел>] [--recover | --recheck]\n"
-const admitUsage = "kilo-man admit --db <база SQLite> --task <id> --github <owner/name> --checks <имена через запятую> --reviewer <учётная запись> --allow <путь> [--base <ветка ТП>]\n"
-const mergeUsage = "kilo-man merge --db <база SQLite> --task <id> --github <owner/name> --checks <имена через запятую> --reviewer <учётная запись> --allow <путь> [--base <ветка ТП>] [--merge-method <merge|squash|rebase>]\n"
+const dispatchUsage = "kilo-man dispatch --db <база SQLite> --task <id> --github <owner/name> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --spec <ссылка> --checks <имена через запятую> --reviewer <учётная запись> --model <модель> [--base <ветка ТП>] [--timeout <длительность>] [--reworks <предел>] [--kilo <путь>] [--slots <предел>] [--recover | --recheck] " + executorFlagsUsage + "\n"
+const admitUsage = "kilo-man admit --db <база SQLite> --task <id> --github <owner/name> --checks <имена через запятую> --reviewer <учётная запись> --allow <путь> [--base <ветка ТП>] " + executorFlagsUsage + "\n"
+const mergeUsage = "kilo-man merge --db <база SQLite> --task <id> --github <owner/name> --checks <имена через запятую> --reviewer <учётная запись> --allow <путь> [--base <ветка ТП>] [--merge-method <merge|squash|rebase>] " + executorFlagsUsage + "\n"
 const executorUsage = "kilo-man executor --listen <адрес> --logs <каталог> [--kilo <путь>]\n"
 const coordinatorUsage = "kilo-man coordinator --db <база SQLite> [--interval <длительность>] " + executorFlagsUsage + "\n"
 const confirmUsage = "kilo-man confirm --db <база SQLite> --task <id> " + executorFlagsUsage + "\n"
@@ -168,12 +168,21 @@ func (e *executorFlags) boundary() (runner.Containers, runner.ExecutorSpec, erro
 // callsOf returns the calls of the coordinator for the store: through the containers of the calls
 // when the boundary is given, otherwise through the local Kilo CLI at kilo.
 func callsOf(st *store.Store, containers runner.Containers, spec runner.ExecutorSpec, workspace runner.Workspace,
-	kilo string, slots int, logDir string) (*runner.Calls, error) {
+	kilo string, slots int, logDir string) (dispatch.Roles, error) {
 	if containers != nil {
 		return runner.NewContainerCalls(st, containers, spec, workspace, slots)
 	}
 	return runner.NewCalls(st, runner.NewKilo(kilo), workspace, slots, logDir)
 }
+
+// callsBuilder builds the executor of the roles for the store by the boundary of the calls, as
+// callsOf does.
+type callsBuilder func(st *store.Store, containers runner.Containers, spec runner.ExecutorSpec,
+	workspace runner.Workspace, kilo string, slots int, logDir string) (dispatch.Roles, error)
+
+// buildCalls builds the executor of the roles for run, coordinator, confirm and dispatch. A test
+// replaces it to see which mode the flags chose and to stand in for the executor of the roles.
+var buildCalls callsBuilder = callsOf
 
 type specFlags struct {
 	repo, path, ref, accepted string
@@ -306,7 +315,7 @@ func runCall(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer st.Close()
-	calls, err := callsOf(st, containers, spec, runner.Workspace{Repo: *repo, Base: *base}, *kilo, *slots,
+	calls, err := buildCalls(st, containers, spec, runner.Workspace{Repo: *repo, Base: *base}, *kilo, *slots,
 		filepath.Join(filepath.Dir(*db), "logs"))
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -428,7 +437,7 @@ func serveCoordinator(ctx context.Context, db string, interval time.Duration, ex
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	calls, err := callsOf(st, containers, spec, runner.Workspace{}, "kilo", 1, "")
+	calls, err := buildCalls(st, containers, spec, runner.Workspace{}, "kilo", 1, "")
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -517,7 +526,7 @@ func runConfirm(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	calls, err := callsOf(st, containers, spec, runner.Workspace{}, "kilo", 1, "")
+	calls, err := buildCalls(st, containers, spec, runner.Workspace{}, "kilo", 1, "")
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -547,24 +556,13 @@ func githubAPIURL() string {
 	return "https://api.github.com"
 }
 
-// localRoles is the executor of this build for the dispatcher. The executor runs the roles
-// without containers here, so it cannot look into the process of a call of a former process:
-// its check does not confirm the stop of such a call, and the task waits for the human. The
-// wrapper stands in until the executor learns to check the call by its container; then
-// dispatch gets the executor itself, whose Recheck confirms the stop by the container.
-type localRoles struct {
-	*runner.Calls
-}
-
-func (l localRoles) Recheck(ctx context.Context, call store.Call) (store.Call, error) {
-	return store.Call{}, fmt.Errorf("попытка %d: %w (вызов %d)", call.AttemptID, store.ErrNoContainer, call.ID)
-}
-
 // runDispatch performs one step of the dispatcher for the task. The result goes to stdout as
 // JSON with the stage, the reason and the HEAD; a failed step leaves the attempt where it
 // stood and names the cause on stderr. With --recover the step is the check of the attempt
 // after a restart of the coordinator, with --recheck its repetition on request of the operator;
-// both issue no role.
+// both issue no role. With the flags of the executor the roles run in the containers of the
+// executor and the check confirms the stop of the call by its container; without them the roles
+// run through the local Kilo CLI and the check leaves the stop to the human.
 func runDispatch(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("dispatch", flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -572,7 +570,7 @@ func runDispatch(args []string, stdout, stderr io.Writer) int {
 	db := flags.String("db", "", "база SQLite КМ")
 	task := flags.Int64("task", 0, "идентификатор задачи в базе")
 	githubRepo := flags.String("github", "", "репозиторий GitHub ТП в виде owner/name")
-	repo := flags.String("repo", "", "локальный репозиторий ТП")
+	repo := flags.String("repo", "", "локальный репозиторий ТП; в контейнерном режиме — путь клона внутри контейнера")
 	base := flags.String("base", "origin/develop", "рабочая ветка ТП в виде origin/develop или develop")
 	worktree := flags.String("worktree", "", "абсолютный путь worktree первой выдачи")
 	branch := flags.String("branch", "", "ветка задачи")
@@ -586,6 +584,7 @@ func runDispatch(args []string, stdout, stderr io.Writer) int {
 	slots := flags.Int("slots", 1, "общий предел одновременно работающих агентов")
 	recover := flags.Bool("recover", false, "сверить попытку после перезапуска КМ до повторной выдачи")
 	recheck := flags.Bool("recheck", false, "повторить сверку вызова без подтверждения остановки по запросу оператора")
+	executor := parseExecutorFlags(flags)
 	if err := flags.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
@@ -604,6 +603,11 @@ func runDispatch(args []string, stdout, stderr io.Writer) int {
 		flags.Usage()
 		return 2
 	}
+	containers, boundary, err := executor.boundary()
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
 
 	st, err := store.Open(*db)
 	if err != nil {
@@ -611,15 +615,14 @@ func runDispatch(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer st.Close()
-	calls, err := runner.NewCalls(st, runner.NewKilo(*kilo), runner.Workspace{Repo: *repo, Base: *base},
-		*slots, filepath.Join(filepath.Dir(*db), "logs"))
+	calls, err := buildCalls(st, containers, boundary, runner.Workspace{Repo: *repo, Base: *base},
+		*kilo, *slots, filepath.Join(filepath.Dir(*db), "logs"))
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
 	dispatcher, err := dispatch.New(st, github.NewClient(githubAPIURL(), &http.Client{Timeout: 30 * time.Second}),
-		localRoles{calls},
-		dispatch.Config{Repo: *githubRepo, Base: prBranch(*base), Worktree: *worktree, Branch: *branch,
+		calls, dispatch.Config{Repo: *githubRepo, Base: prBranch(*base), Worktree: *worktree, Branch: *branch,
 			Spec: *spec, Checks: names, Reviewer: *reviewer, Model: *model, Timeout: *timeout, Reworks: *reworks,
 			Slots: *slots})
 	if err != nil {
@@ -666,6 +669,9 @@ func runAdmit(args []string, stdout, stderr io.Writer) int {
 		allowed = append(allowed, path)
 		return nil
 	})
+	// The admission issues no role and needs no executor: the flags are only accepted, so that
+	// one set of them serves every command of the dispatcher.
+	parseExecutorFlags(flags)
 	if err := flags.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
@@ -724,6 +730,9 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 		allowed = append(allowed, path)
 		return nil
 	})
+	// The merge step issues no role and needs no executor: the flags are only accepted, so that
+	// one set of them serves every command of the dispatcher.
+	parseExecutorFlags(flags)
 	if err := flags.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0

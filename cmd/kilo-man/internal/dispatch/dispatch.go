@@ -41,10 +41,10 @@ type GitHub interface {
 
 // Roles is what the dispatcher needs from the executor of the roles. Call continues the saved
 // session of the developer and starts the reviewer in a fresh one. Recheck checks the stop of
-// the process of the call: it returns the call in the state CallStopped when the stop is
-// confirmed; an error with store.ErrCallActive or store.ErrNoContainer when the stop is not
-// confirmed and only a human can confirm it; an error with store.ErrRoleRunning when the role
-// still works; and another error when the state of the process did not become known.
+// the call: it returns the call in the state CallStopped when the stop is confirmed; an error
+// with store.ErrCallActive or runner.ErrNoContainer when the stop is not confirmed and only a
+// human can confirm it; an error with runner.ErrRoleRunning when the role still works; and
+// another error when the state of the call did not become known.
 type Roles interface {
 	Assign(ctx context.Context, taskID int64, path, branch string) (store.Workspace, error)
 	Call(ctx context.Context, taskID int64, cmd runner.Command) (store.Call, error)

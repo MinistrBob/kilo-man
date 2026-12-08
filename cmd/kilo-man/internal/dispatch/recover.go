@@ -154,9 +154,9 @@ const RoleRunning = "роль вызова ещё работает"
 func (d *Dispatcher) settle(ctx context.Context, attempt store.Attempt, call store.Call) (Result, error) {
 	confirmed, err := d.roles.Recheck(ctx, call)
 	switch {
-	case errors.Is(err, store.ErrCallActive), errors.Is(err, store.ErrNoContainer):
+	case errors.Is(err, store.ErrCallActive), errors.Is(err, runner.ErrNoContainer):
 		return d.stopUnconfirmed(ctx, attempt, call, err)
-	case errors.Is(err, store.ErrRoleRunning):
+	case errors.Is(err, runner.ErrRoleRunning):
 		// The call goes on: its slot stays held and nothing is issued until it ends.
 		return Result{Stage: attempt.Stage, Reason: RoleRunning, SHA: attempt.SHA}, nil
 	case err != nil:
