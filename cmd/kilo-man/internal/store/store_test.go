@@ -711,3 +711,107 @@ func TestUnconfirmedCallsListsEveryAttemptAcrossReopen(t *testing.T) {
 		t.Errorf("в базе %d вызовов; want 3: список не добавляет записей", calls)
 	}
 }
+
+func TestSettleCallAndSaveCallReportKeepTheReportOfTheExecutor(t *testing.T) {
+	store, _ := open(t)
+	ctx := context.Background()
+	reserved, err := store.Reserve(ctx, issue("R", "I_3", 3, "Третья"), 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	start := func() Call {
+		t.Helper()
+		call, err := store.StartCall(ctx, reserved.Attempt.ID, "developer", "mark-1")
+		if err != nil {
+			t.Fatalf("StartCall() error = %v", err)
+		}
+		return call
+	}
+	const log = "/var/log/kilo-man/call-1.log"
+
+	// The report of the executor is saved while the call is not settled yet: the first report
+	// stands, and the state and the time of the end are not its business.
+	call := start()
+	report := call
+	report.Session, report.Output, report.Err = "ses_done", log, ""
+	if written, err := store.SaveCallReport(ctx, report); err != nil || !written {
+		t.Fatalf("SaveCallReport() = %t, %v; want записан", written, err)
+	}
+	other := report
+	other.Session, other.Output, other.Err = "ses_other", "/other.log", "другой отчёт"
+	if written, err := store.SaveCallReport(ctx, other); err != nil || written {
+		t.Errorf("SaveCallReport() повторно = %t, %v; want не записан: первый отчёт стоит", written, err)
+	}
+	if stored, err := store.Call(ctx, call.ID); err != nil || stored.State != CallActive || stored.Session != "ses_done" {
+		t.Errorf("Call() после отчёта = %+v, %v; want активный вызов с отчётом", stored, err)
+	}
+	// The settlement of a writer that learned less keeps the report and its text, and a stopped
+	// record stands as it is.
+	settled := call
+	settled.State, settled.Err = CallStopped, ""
+	if written, err := store.SettleCall(ctx, settled); err != nil || !written {
+		t.Fatalf("SettleCall() = %t, %v; want записан", written, err)
+	}
+	late := call
+	late.State, late.Err = CallUnknown, "остановка не подтверждена"
+	if written, err := store.SettleCall(ctx, late); err != nil || written {
+		t.Errorf("SettleCall() после подтверждения = %t, %v; want не записан", written, err)
+	}
+	if stored, err := store.Call(ctx, call.ID); err != nil || stored.State != CallStopped || stored.Session != "ses_done" ||
+		stored.Output != log || stored.Err != "" {
+		t.Errorf("Call() = %+v, %v; want остановленный вызов с отчётом без перезаписи", stored, err)
+	}
+
+	// The other order: a writer that learned less settles first, the report comes later and
+	// takes its place in the record, the state stays as it was settled.
+	call = start()
+	settled = call
+	settled.State, settled.Err = CallStopped, "контейнер вызова не работает: исполнитель исчез до конца вызова"
+	if written, err := store.SettleCall(ctx, settled); err != nil || !written {
+		t.Fatalf("SettleCall() первым = %t, %v; want записан", written, err)
+	}
+	report = call
+	report.Session, report.Output = "ses_done", log
+	if written, err := store.SaveCallReport(ctx, report); err != nil || !written {
+		t.Errorf("SaveCallReport() после записи = %t, %v; want записан: отчёта в записи не было", written, err)
+	}
+	if stored, err := store.Call(ctx, call.ID); err != nil || stored.State != CallStopped || stored.Session != "ses_done" ||
+		stored.Output != log || stored.Err != "" {
+		t.Errorf("Call() = %+v, %v; want остановленный вызов с отчётом", stored, err)
+	}
+
+	// An unknown record with a report becomes stopped by a later check and keeps the report.
+	call = start()
+	report = call
+	report.Session, report.Output = "ses_done", log
+	if _, err := store.SaveCallReport(ctx, report); err != nil {
+		t.Fatalf("SaveCallReport() unknown error = %v", err)
+	}
+	settled = call
+	settled.State, settled.Err = CallUnknown, "остановка не подтверждена: контейнер работает"
+	if written, err := store.SettleCall(ctx, settled); err != nil || !written {
+		t.Fatalf("SettleCall(unknown) = %t, %v; want записан", written, err)
+	}
+	settled.State, settled.Err = CallStopped, "остановка подтверждена"
+	if written, err := store.SettleCall(ctx, settled); err != nil || !written {
+		t.Fatalf("SettleCall(stopped) = %t, %v; want записан", written, err)
+	}
+	if stored, err := store.Call(ctx, call.ID); err != nil || stored.State != CallStopped || stored.Session != "ses_done" ||
+		stored.Output != log || stored.Err != "остановка подтверждена" {
+		t.Errorf("Call() = %+v, %v; want остановленный вызов с отчётом и новой причиной", stored, err)
+	}
+
+	missing := call
+	missing.ID, missing.State = call.ID+100, CallStopped
+	if _, err := store.SettleCall(ctx, missing); !errors.Is(err, ErrNotFound) {
+		t.Errorf("SettleCall() отсутствующего вызова error = %v; want %v", err, ErrNotFound)
+	}
+	if _, err := store.SaveCallReport(ctx, missing); !errors.Is(err, ErrNotFound) {
+		t.Errorf("SaveCallReport() отсутствующего вызова error = %v; want %v", err, ErrNotFound)
+	}
+	invalid := call
+	invalid.State = CallActive
+	if _, err := store.SettleCall(ctx, invalid); !errors.Is(err, ErrInvalid) {
+		t.Errorf("SettleCall() с состоянием active error = %v; want %v", err, ErrInvalid)
+	}
+}

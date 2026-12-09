@@ -5,7 +5,8 @@
 ## Что случилось
 
 При выполнении issue #8 в worktree под управлением КМ оболочка отклонила `gofmt -w`,
-`gofmt -d`, `go version`, `rm`, `git clean` и цепочки команд через `&&`. Прошли отдельные
+`gofmt -d`, `go version`, `rm`, `git clean` и цепочки команд через `&&`. При выполнении
+issue #16 так же отклонён `ls -la` даже для разрешённого каталога вне worktree. Прошли отдельные
 команды `git` (`fetch`, `status`, `log`, `show`, `merge-base`), `make deps`, `make check`,
 `make test` и `gh issue view`. `make lint` при этом выводит только имена файлов, которые
 нужно отформатировать, без diff.

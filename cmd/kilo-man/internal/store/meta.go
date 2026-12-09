@@ -8,8 +8,8 @@ import (
 
 // metaSchema keeps what the coordinator knows about itself and no task: the time of the last
 // start of a coordinator process and the state of its sync with GitHub. A database of a former
-// schema gets the table when the coordinator opens it; a connection for reading only finds
-// no marks there until then.
+// schema gets the table when the coordinator opens it; a connection for reading only reports
+// the database as one of a former schema until then.
 const metaSchema = `
 CREATE TABLE IF NOT EXISTS meta (
 	key   TEXT PRIMARY KEY,
@@ -94,17 +94,9 @@ func (s *Store) setMeta(ctx context.Context, values ...metaValue) error {
 	return nil
 }
 
-// Freshness returns the marks of the sync with GitHub. A database of the former schema without
-// the meta table has no marks: every time is zero.
+// Freshness returns the marks of the sync with GitHub; every time is zero until the
+// coordinator sets one.
 func (s *Store) Freshness(ctx context.Context) (Freshness, error) {
-	var present int
-	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'meta'`).
-		Scan(&present); err != nil {
-		return Freshness{}, fmt.Errorf("чтение отметок координатора: %w", err)
-	}
-	if present == 0 {
-		return Freshness{}, nil
-	}
 	rows, err := s.db.QueryContext(ctx, `SELECT key, value FROM meta`)
 	if err != nil {
 		return Freshness{}, fmt.Errorf("чтение отметок координатора: %w", err)

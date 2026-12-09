@@ -1,0 +1,18 @@
+# Точка входа панели kilo-man: HTTPS с самоподписанным сертификатом (локальный ЦС Caddy) и
+# вход по учётным данным владельца. Параметры приходят из .env сервиса entry:
+#   KILO_MAN_WEB_HOST        — домен, IP или localhost, по которому открывается панель;
+#   KILO_MAN_WEB_USER        — имя владельца;
+#   KILO_MAN_WEB_PASSWORD_HASH — bcrypt-хэш пароля из файла web.passwd; его считает сервис
+#                               entry при старте, в Git хэша нет.
+# После входа запросы проксируются сервису web внутренней сети; сервис web проверяет те же
+# учётные данные ещё раз.
+
+{$KILO_MAN_WEB_HOST} {
+	tls internal
+
+	basic_auth {
+		{$KILO_MAN_WEB_USER} {$KILO_MAN_WEB_PASSWORD_HASH}
+	}
+
+	reverse_proxy web:8080
+}
