@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
@@ -17,13 +18,20 @@ import (
 type callStarter func(ctx context.Context, attemptID int64, role, mark string) (store.Call, error)
 
 // Calls runs the roles of the tasks through their reserved slots and records what it observes.
+// Without containers the coordinator runs the Kilo CLI itself; with them every call goes through
+// the executor in the container of the call (NewContainerCalls).
 type Calls struct {
-	store     *store.Store
-	startCall callStarter
-	kilo      *Kilo
-	workspace Workspace
-	slots     int
-	logs      string
+	store      *store.Store
+	startCall  callStarter
+	kilo       *Kilo // nil in the container mode: the coordinator starts no process of a role
+	workspace  Workspace
+	slots      int
+	logs       string
+	containers Containers // nil in the local mode
+	executor   ExecutorSpec
+	address    func(callID int64) string // address of the executor of the call
+	pace       pace                      // bounds of the waits in the container mode
+	now        func() time.Time          // the time the window of a start is counted by
 }
 
 // NewCalls returns the calls for the store, the Kilo CLI, the workspace of the target project,
@@ -32,15 +40,18 @@ func NewCalls(st *store.Store, kilo *Kilo, workspace Workspace, slotLimit int, l
 	if slotLimit < 1 {
 		return nil, fmt.Errorf("%w: предел слотов должен быть положительным, получен %d", ErrInvalid, slotLimit)
 	}
-	if err := os.MkdirAll(logDir, 0755); err != nil {
-		return nil, fmt.Errorf("каталог полного вывода %s: %w", logDir, err)
+	if logDir != "" {
+		if err := os.MkdirAll(logDir, 0755); err != nil {
+			return nil, fmt.Errorf("каталог полного вывода %s: %w", logDir, err)
+		}
 	}
 	return &Calls{store: st, startCall: st.StartCall, kilo: kilo, workspace: workspace, slots: slotLimit,
-		logs: logDir}, nil
+		logs: logDir, now: time.Now}, nil
 }
 
 // Assign prepares the one worktree and branch of the task and saves them. A task that already
-// has them keeps them: the assigned pair must repeat the saved one.
+// has them keeps them: the assigned pair must repeat the saved one. In the container mode the
+// coordinator only saves the pair: the executor prepares the worktree in its container.
 func (c *Calls) Assign(ctx context.Context, taskID int64, path, branch string) (store.Workspace, error) {
 	saved, err := c.store.Workspace(ctx, taskID)
 	if err == nil {
@@ -53,8 +64,10 @@ func (c *Calls) Assign(ctx context.Context, taskID int64, path, branch string) (
 	if !errors.Is(err, store.ErrNotFound) {
 		return store.Workspace{}, err
 	}
-	if err := c.workspace.Prepare(ctx, path, branch); err != nil {
-		return store.Workspace{}, err
+	if c.containers == nil {
+		if err := c.workspace.Prepare(ctx, path, branch); err != nil {
+			return store.Workspace{}, err
+		}
 	}
 	return c.store.SetWorkspace(ctx, taskID, path, branch)
 }
@@ -87,15 +100,18 @@ func (c *Calls) Call(ctx context.Context, taskID int64, cmd Command) (store.Call
 		// The stop of the previous call is not confirmed: neither the slot nor the worktree goes
 		// to the next call. A search that finds no process of the call is not a confirmation.
 		return store.Call{}, fmt.Errorf("попытка %d: %w: %v", attempt.ID, store.ErrCallActive,
-			unconfirmed(previous, saved.Path))
+			c.unconfirmed(previous, saved.Path))
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return store.Call{}, err
 	}
-	if err := Verify(ctx, cmd.Worktree, cmd.Branch); err != nil {
-		return store.Call{}, err
-	}
-	if err := c.kilo.Check(ctx, cmd.Worktree, cmd.Role); err != nil {
-		return store.Call{}, err
+	if c.containers == nil {
+		// The executor verifies the worktree and the profile in the container mode.
+		if err := Verify(ctx, cmd.Worktree, cmd.Branch); err != nil {
+			return store.Call{}, err
+		}
+		if err := c.kilo.Check(ctx, cmd.Worktree, cmd.Role); err != nil {
+			return store.Call{}, err
+		}
 	}
 	session := ""
 	if cmd.Role == RoleDeveloper && !cmd.Fresh {
@@ -109,6 +125,9 @@ func (c *Calls) Call(ctx context.Context, taskID int64, cmd Command) (store.Call
 	took, err := c.hold(ctx, attempt.ID)
 	if err != nil {
 		return store.Call{}, err
+	}
+	if c.containers != nil {
+		return c.callsInContainer(ctx, taskID, attempt.ID, cmd, session, took)
 	}
 	for {
 		call, outcome, err := c.start(ctx, attempt.ID, cmd, session)
@@ -185,6 +204,16 @@ func unconfirmed(call store.Call, worktree string) error {
 	}
 	return fmt.Errorf("остановка вызова %d не подтверждена: сверка не нашла процессов вызова, "+
 		"но пустой поиск не подтверждает остановку%s", call.ID, waiting)
+}
+
+// unconfirmed names why the unconfirmed call keeps the slot of its attempt. In the container
+// mode the container alone confirms the stop: the search of the local mode is not made.
+func (c *Calls) unconfirmed(call store.Call, worktree string) error {
+	if c.containers != nil {
+		return fmt.Errorf("остановка вызова %d не подтверждена: сверьте контейнер вызова повторной сверкой%s",
+			call.ID, waiting)
+	}
+	return unconfirmed(call, worktree)
 }
 
 // newMark returns the mark of a call that no other call shares.

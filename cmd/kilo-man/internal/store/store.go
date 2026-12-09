@@ -532,6 +532,59 @@ func (s *Store) FinishCall(ctx context.Context, call Call) error {
 	return nil
 }
 
+// SettleCall records the state of the process of the call and the reason at its end unless its
+// stop is already confirmed: a record that is stopped stands as it is, whatever a later writer
+// learned. The report of the executor is saved apart (SaveCallReport) and is never touched here.
+// It reports whether the record was written.
+func (s *Store) SettleCall(ctx context.Context, call Call) (bool, error) {
+	if call.State != CallStopped && call.State != CallUnknown {
+		return false, fmt.Errorf("%w: состояние вызова должно быть %q или %q, получено %q",
+			ErrInvalid, CallStopped, CallUnknown, call.State)
+	}
+	updated, err := s.db.ExecContext(ctx, `UPDATE calls SET state = ?, error = ?, finished_at = ?
+		WHERE id = ? AND state <> ?`, call.State, call.Err, formatTime(now()), call.ID, CallStopped)
+	if err != nil {
+		return false, fmt.Errorf("завершение вызова %d: %w", call.ID, err)
+	}
+	count, err := updated.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("завершение вызова %d: %w", call.ID, err)
+	}
+	if count == 1 {
+		return true, nil
+	}
+	// Nothing was written: the call is gone, or another check confirmed its stop first.
+	if _, err := s.Call(ctx, call.ID); err != nil {
+		return false, fmt.Errorf("завершение вызова %d: %w", call.ID, err)
+	}
+	return false, nil
+}
+
+// SaveCallReport stores the report of the executor for the call — the session ID, the link to the
+// full output and the failure text of the role — unless a report is in the record already: the
+// first report stands, and a writer that learned less does not replace it. The state and the time
+// of the end are not touched: they are settled apart (SettleCall). It reports whether the record
+// was written.
+func (s *Store) SaveCallReport(ctx context.Context, call Call) (bool, error) {
+	updated, err := s.db.ExecContext(ctx, `UPDATE calls SET session_id = ?, output = ?, error = ?
+		WHERE id = ? AND session_id = '' AND output = ''`, call.Session, call.Output, call.Err, call.ID)
+	if err != nil {
+		return false, fmt.Errorf("отчёт вызова %d: %w", call.ID, err)
+	}
+	count, err := updated.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("отчёт вызова %d: %w", call.ID, err)
+	}
+	if count == 1 {
+		return true, nil
+	}
+	// Nothing was written: the call is gone, or its report is already there.
+	if _, err := s.Call(ctx, call.ID); err != nil {
+		return false, fmt.Errorf("отчёт вызова %d: %w", call.ID, err)
+	}
+	return false, nil
+}
+
 // Call returns the stored call, or ErrNotFound when it does not exist.
 func (s *Store) Call(ctx context.Context, id int64) (Call, error) {
 	call, err := scanCall(s.db.QueryRowContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at
@@ -551,6 +604,38 @@ func (s *Store) UnconfirmedCall(ctx context.Context, attemptID int64) (Call, err
 		return Call{}, fmt.Errorf("попытка %d: %w", attemptID, ErrNotFound)
 	}
 	return call, err
+}
+
+// UnconfirmedCalls lists the calls of every attempt whose process is not confirmed stopped,
+// oldest first. An empty list means that every call is confirmed stopped.
+func (s *Store) UnconfirmedCalls(ctx context.Context) ([]Call, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at
+		FROM calls WHERE state <> ? ORDER BY id`, CallStopped)
+	if err != nil {
+		return nil, fmt.Errorf("поиск вызовов без подтверждения: %w", err)
+	}
+	defer rows.Close()
+	var calls []Call
+	for rows.Next() {
+		call, err := scanCall(rows)
+		if err != nil {
+			return nil, fmt.Errorf("поиск вызовов без подтверждения: %w", err)
+		}
+		calls = append(calls, call)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("поиск вызовов без подтверждения: %w", err)
+	}
+	return calls, nil
+}
+
+// Attempt returns the attempt by its ID, or ErrNotFound when there is none.
+func (s *Store) Attempt(ctx context.Context, id int64) (Attempt, error) {
+	attempt, err := scanAttempt(s.db.QueryRowContext(ctx, `SELECT id, task_id, state, created_at, stage, reason, sha, issue_body, merge_sha FROM attempts WHERE id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Attempt{}, fmt.Errorf("попытка %d: %w", id, ErrNotFound)
+	}
+	return attempt, err
 }
 
 // FreeSlot reports whether a slot of the slotLimit is free for the attempt to take with its
@@ -661,7 +746,7 @@ func freeSlot(ctx context.Context, q querier, slotLimit int) (int, error) {
 	return free, nil
 }
 
-func scanTask(row *sql.Row) (Task, error) {
+func scanTask(row scanner) (Task, error) {
 	var task Task
 	var created, updated string
 	err := row.Scan(&task.ID, &task.RepoID, &task.IssueID, &task.Number, &task.Title, &task.Body, &task.URL, &created, &updated)
@@ -675,7 +760,7 @@ func scanTask(row *sql.Row) (Task, error) {
 	return task, err
 }
 
-func scanAttempt(row *sql.Row) (Attempt, error) {
+func scanAttempt(row scanner) (Attempt, error) {
 	var attempt Attempt
 	var created string
 	err := row.Scan(&attempt.ID, &attempt.TaskID, &attempt.State, &created, &attempt.Stage, &attempt.Reason, &attempt.SHA,
