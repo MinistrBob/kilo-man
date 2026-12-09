@@ -35,7 +35,7 @@ const coordinatorUsage = "kilo-man coordinator --db <база SQLite> [--interva
 const confirmUsage = "kilo-man confirm --db <база SQLite> --task <id> " + executorFlagsUsage + "\n"
 const webUsage = "kilo-man web --db <база SQLite> --listen <адрес> --user <имя> --password-file <файл> [--slots <предел>]\n"
 const usage = "kilo-man — координатор разработки\n\nkilo-man [--help]\n" + checkSpecUsage + connectUsage + runUsage +
-	dispatchUsage + admitUsage + mergeUsage + executorUsage + coordinatorUsage + confirmUsage + webUsage
+	dispatchUsage + admitUsage + mergeUsage + executorUsage + coordinatorUsage + confirmUsage
 
 // githubAPIEnv overrides the GitHub REST API base URL.
 const githubAPIEnv = "KILO_MAN_GITHUB_API_URL"

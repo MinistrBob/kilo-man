@@ -554,17 +554,17 @@ func (s *Store) FinishCall(ctx context.Context, call Call) error {
 	return nil
 }
 
-// FinishCallUnlessStopped stores what was observed at the end of the call like FinishCall, but
-// only while no other check has confirmed its stop: a record that is already stopped keeps the
-// report of the check that confirmed it, and a writer that learned less does not overwrite it.
+// SettleCall records the state of the process of the call and the reason at its end unless its
+// stop is already confirmed: a record that is stopped stands as it is, whatever a later writer
+// learned. The report of the executor is saved apart (SaveCallReport) and is never touched here.
 // It reports whether the record was written.
-func (s *Store) FinishCallUnlessStopped(ctx context.Context, call Call) (bool, error) {
+func (s *Store) SettleCall(ctx context.Context, call Call) (bool, error) {
 	if call.State != CallStopped && call.State != CallUnknown {
 		return false, fmt.Errorf("%w: состояние вызова должно быть %q или %q, получено %q",
 			ErrInvalid, CallStopped, CallUnknown, call.State)
 	}
-	updated, err := s.db.ExecContext(ctx, `UPDATE calls SET state = ?, session_id = ?, output = ?, error = ?, finished_at = ?
-		WHERE id = ? AND state <> ?`, call.State, call.Session, call.Output, call.Err, formatTime(now()), call.ID, CallStopped)
+	updated, err := s.db.ExecContext(ctx, `UPDATE calls SET state = ?, error = ?, finished_at = ?
+		WHERE id = ? AND state <> ?`, call.State, call.Err, formatTime(now()), call.ID, CallStopped)
 	if err != nil {
 		return false, fmt.Errorf("завершение вызова %d: %w", call.ID, err)
 	}
@@ -578,6 +578,31 @@ func (s *Store) FinishCallUnlessStopped(ctx context.Context, call Call) (bool, e
 	// Nothing was written: the call is gone, or another check confirmed its stop first.
 	if _, err := s.Call(ctx, call.ID); err != nil {
 		return false, fmt.Errorf("завершение вызова %d: %w", call.ID, err)
+	}
+	return false, nil
+}
+
+// SaveCallReport stores the report of the executor for the call — the session ID, the link to the
+// full output and the failure text of the role — unless a report is in the record already: the
+// first report stands, and a writer that learned less does not replace it. The state and the time
+// of the end are not touched: they are settled apart (SettleCall). It reports whether the record
+// was written.
+func (s *Store) SaveCallReport(ctx context.Context, call Call) (bool, error) {
+	updated, err := s.db.ExecContext(ctx, `UPDATE calls SET session_id = ?, output = ?, error = ?
+		WHERE id = ? AND session_id = '' AND output = ''`, call.Session, call.Output, call.Err, call.ID)
+	if err != nil {
+		return false, fmt.Errorf("отчёт вызова %d: %w", call.ID, err)
+	}
+	count, err := updated.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("отчёт вызова %d: %w", call.ID, err)
+	}
+	if count == 1 {
+		return true, nil
+	}
+	// Nothing was written: the call is gone, or its report is already there.
+	if _, err := s.Call(ctx, call.ID); err != nil {
+		return false, fmt.Errorf("отчёт вызова %d: %w", call.ID, err)
 	}
 	return false, nil
 }
@@ -657,6 +682,30 @@ func (s *Store) Attempt(ctx context.Context, id int64) (Attempt, error) {
 		return Attempt{}, fmt.Errorf("попытка %d: %w", id, ErrNotFound)
 	}
 	return attempt, err
+}
+
+// FreeSlot reports whether a slot of the slotLimit is free for the attempt to take with its
+// next call. The check takes nothing: the call itself reserves the slot.
+func (s *Store) FreeSlot(ctx context.Context, slotLimit int) (bool, error) {
+	if slotLimit < 1 {
+		return false, fmt.Errorf("%w: предел слотов должен быть положительным, получен %d", ErrInvalid, slotLimit)
+	}
+	number, err := freeSlot(ctx, s.db, slotLimit)
+	return number > 0, err
+}
+
+// UnjournaledCall returns the last call of the role of the attempt that no entry of the journal
+// names, or ErrNotFound when every call has its entry. The records of the calls are read apart
+// from the journal: a coordinator that stopped between the end of a call and its entry leaves
+// the call without one.
+func (s *Store) UnjournaledCall(ctx context.Context, attemptID int64, role string) (Call, error) {
+	call, err := scanCall(s.db.QueryRowContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at
+		FROM calls WHERE attempt_id = ? AND role = ? AND NOT EXISTS (SELECT 1 FROM events WHERE events.call_id = calls.id)
+		ORDER BY id DESC LIMIT 1`, attemptID, role))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Call{}, fmt.Errorf("попытка %d, роль %s: %w", attemptID, role, ErrNotFound)
+	}
+	return call, err
 }
 
 // SaveSession stores the session of the role for the task, replacing the former session of the same pair.
