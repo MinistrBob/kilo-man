@@ -203,7 +203,7 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("база %s: %w", path, err)
 	}
-	for _, part := range []string{schema, historySchema} {
+	for _, part := range []string{schema, historySchema, metaSchema} {
 		if _, err := db.Exec(part); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("база %s: схема: %w", path, err)
@@ -212,6 +212,28 @@ func Open(path string) (*Store, error) {
 	if err := migrate(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("база %s: %w", path, err)
+	}
+	return &Store{db: db}, nil
+}
+
+// OpenReadonly opens the database at path for reading only: the file is not created, the
+// tables of a former schema are not added, and every write fails. The panel of the owner reads
+// the stored state this way, apart from the coordinator that writes it. A database that cannot
+// be read is an error; a database of a former schema is ErrSchema, since only the coordinator
+// of the current version brings it to the current one.
+func OpenReadonly(path string) (*Store, error) {
+	if path == "" {
+		return nil, fmt.Errorf("%w: путь к базе пуст", ErrInvalid)
+	}
+	dsn := "file:" + url.PathEscape(path) + "?mode=ro&_pragma=busy_timeout(5000)" +
+		"&_pragma=query_only(1)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("база %s: %w", path, err)
+	}
+	if err := checkSchema(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("база %s: %w; запустите координатор этой версии, панель базу не обновляет", path, err)
 	}
 	return &Store{db: db}, nil
 }
@@ -602,6 +624,30 @@ func (s *Store) UnconfirmedCall(ctx context.Context, attemptID int64) (Call, err
 		FROM calls WHERE attempt_id = ? AND state <> ? ORDER BY id DESC LIMIT 1`, attemptID, CallStopped))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Call{}, fmt.Errorf("попытка %d: %w", attemptID, ErrNotFound)
+	}
+	return call, err
+}
+
+// FreeSlot reports whether a slot of the slotLimit is free for the attempt to take with its
+// next call. The check takes nothing: the call itself reserves the slot.
+func (s *Store) FreeSlot(ctx context.Context, slotLimit int) (bool, error) {
+	if slotLimit < 1 {
+		return false, fmt.Errorf("%w: предел слотов должен быть положительным, получен %d", ErrInvalid, slotLimit)
+	}
+	number, err := freeSlot(ctx, s.db, slotLimit)
+	return number > 0, err
+}
+
+// UnjournaledCall returns the last call of the role of the attempt that no entry of the journal
+// names, or ErrNotFound when every call has its entry. The records of the calls are read apart
+// from the journal: a coordinator that stopped between the end of a call and its entry leaves
+// the call without one.
+func (s *Store) UnjournaledCall(ctx context.Context, attemptID int64, role string) (Call, error) {
+	call, err := scanCall(s.db.QueryRowContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at
+		FROM calls WHERE attempt_id = ? AND role = ? AND NOT EXISTS (SELECT 1 FROM events WHERE events.call_id = calls.id)
+		ORDER BY id DESC LIMIT 1`, attemptID, role))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Call{}, fmt.Errorf("попытка %d, роль %s: %w", attemptID, role, ErrNotFound)
 	}
 	return call, err
 }

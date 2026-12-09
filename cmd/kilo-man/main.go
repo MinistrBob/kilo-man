@@ -20,6 +20,7 @@ import (
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/projectspec"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/runner"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/web"
 )
 
 const checkSpecUsage = "kilo-man check-spec --repo <репозиторий> --path <путь в Git> --ref <ссылка> --accepted <SHA>\n"
@@ -32,6 +33,7 @@ const mergeUsage = "kilo-man merge --db <база SQLite> --task <id> --github <
 const executorUsage = "kilo-man executor --listen <адрес> --logs <каталог> [--kilo <путь>]\n"
 const coordinatorUsage = "kilo-man coordinator --db <база SQLite> [--interval <длительность>] " + executorFlagsUsage + "\n"
 const confirmUsage = "kilo-man confirm --db <база SQLite> --task <id> " + executorFlagsUsage + "\n"
+const webUsage = "kilo-man web --db <база SQLite> --listen <адрес> --user <имя> --password-file <файл> [--slots <предел>]\n"
 const usage = "kilo-man — координатор разработки\n\nkilo-man [--help]\n" + checkSpecUsage + connectUsage + runUsage +
 	dispatchUsage + admitUsage + mergeUsage + executorUsage + coordinatorUsage + confirmUsage
 
@@ -108,6 +110,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runCoordinator(args[1:], stdout, stderr)
 	case "confirm":
 		return runConfirm(args[1:], stdout, stderr)
+	case "web":
+		return runWeb(args[1:], stdout, stderr)
 	}
 
 	fmt.Fprintf(stderr, "Неизвестный аргумент %q.\n", args[0])
@@ -418,6 +422,11 @@ func serveCoordinator(ctx context.Context, db string, interval time.Duration, ex
 	if _, err := st.UnconfirmedCalls(ctx); err != nil {
 		return storageFailed(ctx, stderr, err)
 	}
+	// The start of the service is the restart of the coordinator for the panel: until its next
+	// successful sync with GitHub the stage and the SHA are the last known ones.
+	if err := st.CoordinatorStarted(ctx); err != nil {
+		return storageFailed(ctx, stderr, err)
+	}
 	containers, spec, err := executor.boundary()
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -460,6 +469,64 @@ func storageFailed(ctx context.Context, stderr io.Writer, err error) int {
 	}
 	fmt.Fprintf(stderr, "Хранилище недоступно: %v\n", err)
 	return 1
+}
+
+// runWeb serves the panel of the owner until SIGINT or SIGTERM ends it.
+func runWeb(args []string, stdout, stderr io.Writer) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return serveWeb(ctx, args, stdout, stderr)
+}
+
+// serveWeb parses the flags and serves the panel over listen until ctx ends. The panel needs
+// the credentials of the owner: without a name, without a readable password or with an empty
+// one the service does not start. The database is opened for reading only on every request: a
+// database that cannot be opened is reported, the panel answers 503 with the cause and tries
+// again on the next request.
+func serveWeb(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("web", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.Usage = func() { fmt.Fprint(stderr, webUsage) }
+	db := flags.String("db", "", "база SQLite КМ, только для чтения")
+	listen := flags.String("listen", "", "адрес панели, например :8080")
+	user := flags.String("user", "", "имя владельца для входа")
+	passwordFile := flags.String("password-file", "", "файл с паролем владельца вне Git")
+	slots := flags.Int("slots", 1, "общий предел одновременно работающих агентов, как у dispatch")
+	if err := flags.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	if flags.NArg() != 0 || *db == "" || *listen == "" || *user == "" || *passwordFile == "" || *slots < 1 {
+		fmt.Fprintln(stderr, "Укажите --db, --listen, --user, --password-file и положительный --slots без позиционных аргументов: без учётных данных панель не стартует.")
+		flags.Usage()
+		return 2
+	}
+	auth, err := web.NewAuth(*user, *passwordFile)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		flags.Usage()
+		return 2
+	}
+	source := web.NewSource(*db)
+	if err := source.Available(); err != nil {
+		// The service stays: the panel answers 503 with the cause and opens the database
+		// again on every request, as soon as the coordinator makes it readable.
+		fmt.Fprintf(stderr, "База недоступна: %v; панель отвечает 503 и повторит открытие при следующем запросе\n", err)
+	}
+	server := &http.Server{Addr: *listen, Handler: web.Handler(web.New(source, *slots, nil), auth),
+		ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		<-ctx.Done()
+		_ = server.Close()
+	}()
+	fmt.Fprintf(stderr, "Панель слушает %s, база %s только для чтения\n", *listen, *db)
+	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		fmt.Fprintf(stderr, "Панель на %s: %v\n", *listen, err)
+		return 1
+	}
+	return 0
 }
 
 // runConfirm makes one recheck of the task: the call of its active attempt whose stop is not

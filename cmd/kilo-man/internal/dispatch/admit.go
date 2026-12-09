@@ -69,7 +69,7 @@ func NewAdmission(st *store.Store, gh GitHub, config AdmissionConfig) (*Admissio
 		allowed = append(allowed, path)
 	}
 	config.Allowed = allowed
-	return &Admission{store: st, github: gh, config: config}, nil
+	return &Admission{store: st, github: syncGitHub(st, gh), config: config}, nil
 }
 
 // Admit decides whether the pull request of the task may be merged as it is now. The decision

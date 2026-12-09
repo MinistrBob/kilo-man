@@ -121,7 +121,8 @@ func New(st *store.Store, gh GitHub, roles Roles, config Config) (*Dispatcher, e
 	if err != nil {
 		return nil, err
 	}
-	return &Dispatcher{store: st, github: gh, roles: roles, config: config, admit: admit}, nil
+	// The dispatcher and its admission share the adapter with the marks of the sync.
+	return &Dispatcher{store: st, github: admit.github, roles: roles, config: config, admit: admit}, nil
 }
 
 // Step reads the stage of the active attempt of the task, checks GitHub and performs the next

@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="{{.Refresh}}">
+<title>kilo-man — задача #{{.Number}}</title>
+<style>
+body { font-family: system-ui, sans-serif; margin: 2rem; color: #1a1a1a; }
+table { border-collapse: collapse; margin: 1rem 0; }
+th, td { text-align: left; padding: 0.25rem 0.75rem; border-bottom: 1px solid #ddd; vertical-align: top; }
+dt { font-weight: bold; margin-top: 0.75rem; }
+dd { margin-left: 0; }
+.sync span { display: inline-block; margin: 0 1.5rem 0.5rem 0; padding: 0.25rem 0.5rem; border-radius: 4px; }
+.syncing { background: #fff3cd; }
+.failed { background: #f8d7da; }
+.stale { background: #e2e3e5; }
+.sha { font-family: ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<p><a href="/">← Все задачи</a></p>
+<p class="sync">
+{{- if .Sync.Syncing}}
+<span class="syncing">Идёт сверка с GitHub</span>
+{{- else if .Sync.Failure}}
+<span class="failed">Сверка с GitHub не удалась: {{.Sync.Failure.Cause}} ({{time .Sync.Failure.At}})</span>
+{{- end}}
+{{- if .Sync.LastOK.IsZero}}
+<span>Успешной сверки с GitHub ещё не было.</span>
+{{- else}}
+<span>Последняя успешная сверка с GitHub: {{time .Sync.LastOK}}</span>
+{{- end}}
+{{- if .Sync.LastKnown}}
+<span class="stale">Сведения GitHub могут быть устаревшими: стадия и SHA — последние известные.</span>
+{{- end}}
+</p>
+<h1>Задача #{{.Number}}: {{.Title}}</h1>
+<dl>
+<dt>Issue</dt>
+<dd><a href="{{.URL}}">#{{.Number}} в GitHub</a></dd>
+<dt>Веха</dt>
+<dd>{{if .Milestone}}{{.Milestone}}{{else}}—{{end}}</dd>
+<dt>Стадия</dt>
+<dd><strong>{{stage .Stage}}</strong>{{if .Sync.LastKnown}} <span class="stale">последняя известная</span>{{end}}</dd>
+<dt>Причина</dt>
+<dd>{{if .Reason}}{{.Reason}}{{else}}—{{end}}</dd>
+<dt>Проверяемый SHA</dt>
+<dd>{{if .SHA}}<span class="sha">{{.SHA}}</span>{{if .Sync.LastKnown}} <span class="stale">последний известный</span>{{end}}{{else}}—{{end}}</dd>
+{{- if .Pull}}
+<dt>PR</dt>
+<dd><a href="{{.Pull.URL}}">#{{.Pull.Number}} в GitHub</a> ({{.Pull.HeadBranch}} → {{.Pull.BaseBranch}})</dd>
+<dt>HEAD PR</dt>
+<dd><span class="sha">{{.Pull.HeadSHA}}</span></dd>
+{{- end}}
+{{- if .MergeSHA}}
+<dt>SHA после мержа</dt>
+<dd><span class="sha">{{.MergeSHA}}</span> — коммит, попавший в {{.BaseBranch}}</dd>
+{{- end}}
+</dl>
+
+<h2>CI</h2>
+{{- if .Checks}}
+{{- range .Checks}}
+<p>{{if eq .Event "pull_request"}}Ожидание CI в PR{{else}}Ожидание CI в целевой ветке {{.Branch}}{{end}}:
+<span class="sha">{{.SHA}}</span> — {{ci .State}} (наблюдение {{time .ObservedAt}})
+{{- if .ChecksURL}} · <a href="{{.ChecksURL}}">проверки коммита в GitHub</a>{{end}}</p>
+<ul>
+{{- range .Checks}}
+<li>{{.Name}}: {{ci .State}}{{if .URL}} · <a href="{{.URL}}">задание CI</a>{{end}}</li>
+{{- end}}
+</ul>
+{{- end}}
+{{- else}}
+<p>Наблюдений CI ещё нет.</p>
+{{- end}}
+
+<h2>Запуски ролей</h2>
+{{- if .Calls}}
+<table>
+<tr><th>Роль</th><th>Состояние</th><th>Начало</th><th>Конец</th></tr>
+{{- range .Calls}}
+<tr><td>{{.Role}}</td><td>{{call .State}}</td><td>{{time .StartedAt}}</td><td>{{time .FinishedAt}}</td></tr>
+{{- end}}
+</table>
+{{- else}}
+<p>Вызовов ролей ещё не было.</p>
+{{- end}}
+
+<h2>История</h2>
+{{- if .Events}}
+<table>
+<tr><th>Время</th><th>Стадия</th><th>Причина</th><th>SHA</th><th>Роль</th></tr>
+{{- range .Events}}
+<tr><td>{{time .CreatedAt}}</td><td>{{if .Stage}}{{stage .Stage}}{{end}}{{if .Kind}} ({{kind .Kind}}){{end}}</td><td>{{.Reason}}</td><td class="sha">{{if .SHA}}{{short .SHA}}{{else}}—{{end}}</td><td>{{.Role}}</td></tr>
+{{- end}}
+</table>
+{{- else}}
+<p>Записей истории ещё нет.</p>
+{{- end}}
+<p>Решения владелец фиксирует в GitHub: панель только показывает сохранённое состояние.</p>
+</body>
+</html>
