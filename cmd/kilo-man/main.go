@@ -26,13 +26,14 @@ const checkSpecUsage = "kilo-man check-spec --repo <репозиторий> --pa
 const connectUsage = "kilo-man connect --repo <репозиторий> --path <путь в Git> --ref <ссылка> --accepted <SHA> --github <owner/name> --issue <номер>\n"
 const executorFlagsUsage = "[--executor-image <образ> --executor-network <сеть> [--executor-user uid:gid] [--executor-binds host:container[:mode]]... [--executor-env-file <файл>]... [--docker <сокет>]]"
 const runUsage = "kilo-man run --db <база SQLite> --task <id> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --role <роль> --model <модель> --timeout <длительность> --message <текст> " + executorFlagsUsage + "\n"
-const dispatchUsage = "kilo-man dispatch --db <база SQLite> --task <id> --github <owner/name> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --spec <ссылка> --checks <имена через запятую> --reviewer <учётная запись> --model <модель> [--base <ветка ТП>] [--timeout <длительность>] [--reworks <предел>] [--kilo <путь>] [--slots <предел>]\n"
+const dispatchUsage = "kilo-man dispatch --db <база SQLite> --task <id> --github <owner/name> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --spec <ссылка> --checks <имена через запятую> --reviewer <учётная запись> --model <модель> [--base <ветка ТП>] [--timeout <длительность>] [--reworks <предел>] [--kilo <путь>] [--slots <предел>] [--recover | --recheck]\n"
 const admitUsage = "kilo-man admit --db <база SQLite> --task <id> --github <owner/name> --checks <имена через запятую> --reviewer <учётная запись> --allow <путь> [--base <ветка ТП>]\n"
+const mergeUsage = "kilo-man merge --db <база SQLite> --task <id> --github <owner/name> --checks <имена через запятую> --reviewer <учётная запись> --allow <путь> [--base <ветка ТП>] [--merge-method <merge|squash|rebase>]\n"
 const executorUsage = "kilo-man executor --listen <адрес> --logs <каталог> [--kilo <путь>]\n"
 const coordinatorUsage = "kilo-man coordinator --db <база SQLite> [--interval <длительность>] " + executorFlagsUsage + "\n"
 const confirmUsage = "kilo-man confirm --db <база SQLite> --task <id> " + executorFlagsUsage + "\n"
 const usage = "kilo-man — координатор разработки\n\nkilo-man [--help]\n" + checkSpecUsage + connectUsage + runUsage +
-	dispatchUsage + admitUsage + executorUsage + coordinatorUsage + confirmUsage
+	dispatchUsage + admitUsage + mergeUsage + executorUsage + coordinatorUsage + confirmUsage
 
 // githubAPIEnv overrides the GitHub REST API base URL.
 const githubAPIEnv = "KILO_MAN_GITHUB_API_URL"
@@ -99,6 +100,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runDispatch(args[1:], stdout, stderr)
 	case "admit":
 		return runAdmit(args[1:], stdout, stderr)
+	case "merge":
+		return runMerge(args[1:], stdout, stderr)
 	case "executor":
 		return runExecutor(args[1:], stdout, stderr)
 	case "coordinator":
@@ -539,9 +542,24 @@ func githubAPIURL() string {
 	return "https://api.github.com"
 }
 
+// localRoles is the executor of this build for the dispatcher. The executor runs the roles
+// without containers here, so it cannot look into the process of a call of a former process:
+// its check does not confirm the stop of such a call, and the task waits for the human. The
+// wrapper stands in until the executor learns to check the call by its container; then
+// dispatch gets the executor itself, whose Recheck confirms the stop by the container.
+type localRoles struct {
+	*runner.Calls
+}
+
+func (l localRoles) Recheck(ctx context.Context, call store.Call) (store.Call, error) {
+	return store.Call{}, fmt.Errorf("попытка %d: %w (вызов %d)", call.AttemptID, store.ErrNoContainer, call.ID)
+}
+
 // runDispatch performs one step of the dispatcher for the task. The result goes to stdout as
 // JSON with the stage, the reason and the HEAD; a failed step leaves the attempt where it
-// stood and names the cause on stderr.
+// stood and names the cause on stderr. With --recover the step is the check of the attempt
+// after a restart of the coordinator, with --recheck its repetition on request of the operator;
+// both issue no role.
 func runDispatch(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("dispatch", flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -561,10 +579,17 @@ func runDispatch(args []string, stdout, stderr io.Writer) int {
 	reworks := flags.Int("reworks", 0, "предел доработок задачи, по умолчанию 3")
 	kilo := flags.String("kilo", "kilo", "путь к Kilo CLI")
 	slots := flags.Int("slots", 1, "общий предел одновременно работающих агентов")
+	recover := flags.Bool("recover", false, "сверить попытку после перезапуска КМ до повторной выдачи")
+	recheck := flags.Bool("recheck", false, "повторить сверку вызова без подтверждения остановки по запросу оператора")
 	if err := flags.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
 		}
+		return 2
+	}
+	if *recover && *recheck {
+		fmt.Fprintln(stderr, "Укажите --recover или --recheck, но не оба вместе.")
+		flags.Usage()
 		return 2
 	}
 	names := checkNames(*checks)
@@ -587,16 +612,25 @@ func runDispatch(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	dispatcher, err := dispatch.New(st, github.NewClient(githubAPIURL(), &http.Client{Timeout: 30 * time.Second}), calls,
+	dispatcher, err := dispatch.New(st, github.NewClient(githubAPIURL(), &http.Client{Timeout: 30 * time.Second}),
+		localRoles{calls},
 		dispatch.Config{Repo: *githubRepo, Base: prBranch(*base), Worktree: *worktree, Branch: *branch,
-			Spec: *spec, Checks: names, Reviewer: *reviewer, Model: *model, Timeout: *timeout, Reworks: *reworks})
+			Spec: *spec, Checks: names, Reviewer: *reviewer, Model: *model, Timeout: *timeout, Reworks: *reworks,
+			Slots: *slots})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	result, err := dispatcher.Step(context.Background(), *task)
+	lead, what, undone := dispatcher.Step, "Шаг", "не выполнен"
+	if *recover || *recheck {
+		lead, what, undone = dispatcher.Recheck, "Сверка", "не выполнена"
+		if *recover {
+			lead = dispatcher.Recover
+		}
+	}
+	result, err := lead(context.Background(), *task)
 	if err != nil {
-		fmt.Fprintf(stderr, "Шаг диспетчера не выполнен, прежнее состояние сохранено: %v.\n", err)
+		fmt.Fprintf(stderr, "%s диспетчера %s, прежнее состояние сохранено: %v.\n", what, undone, err)
 		return 1
 	}
 	if err := json.NewEncoder(stdout).Encode(result); err != nil {
@@ -659,6 +693,65 @@ func runAdmit(args []string, stdout, stderr io.Writer) int {
 	}
 	if err := json.NewEncoder(stdout).Encode(decision); err != nil {
 		fmt.Fprintf(stderr, "Задача %d: не удалось вывести решение: %v\n", *task, err)
+		return 1
+	}
+	return 0
+}
+
+// runMerge performs one merge step of the task: the admission for the current HEAD of its pull
+// request, the request to GitHub and the observation of the checks of the push to the working
+// branch. The result goes to stdout as JSON with the stage, the reason, the HEAD of the pull
+// request, the commit of the merge and the decision of the admission; a failed step leaves the
+// attempt where it stood and names the cause on stderr.
+func runMerge(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("merge", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.Usage = func() { fmt.Fprint(stderr, mergeUsage) }
+	db := flags.String("db", "", "база SQLite КМ")
+	task := flags.Int64("task", 0, "идентификатор задачи в базе")
+	githubRepo := flags.String("github", "", "репозиторий GitHub ТП в виде owner/name")
+	base := flags.String("base", "origin/develop", "рабочая ветка ТП в виде origin/develop или develop")
+	checks := flags.String("checks", "", "имена обязательных проверок через запятую")
+	reviewer := flags.String("reviewer", "", "учётная запись GitHub роли reviewer")
+	method := flags.String("merge-method", github.MergeCommit, "метод мержа: merge, squash или rebase")
+	var allowed []string
+	flags.Func("allow", "разрешённый путь ТП, файл или каталог; повторяется для каждого пути", func(path string) error {
+		allowed = append(allowed, path)
+		return nil
+	})
+	if err := flags.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	names := checkNames(*checks)
+	if flags.NArg() != 0 || *db == "" || *task <= 0 || *githubRepo == "" || *reviewer == "" || len(names) == 0 {
+		fmt.Fprintln(stderr, "Укажите --db, положительный --task, --github, --checks и --reviewer без позиционных аргументов.")
+		flags.Usage()
+		return 2
+	}
+
+	st, err := store.Open(*db)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer st.Close()
+	merger, err := dispatch.NewMerger(st, github.NewClient(githubAPIURL(), &http.Client{Timeout: 30 * time.Second}),
+		dispatch.MergeConfig{Repo: *githubRepo, Base: prBranch(*base), Checks: names, Reviewer: *reviewer,
+			Allowed: allowed, Method: *method})
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	result, err := merger.Merge(context.Background(), *task)
+	if err != nil {
+		fmt.Fprintf(stderr, "Шаг мержа диспетчера не выполнен, прежнее состояние сохранено: %v.\n", err)
+		return 1
+	}
+	if err := json.NewEncoder(stdout).Encode(result); err != nil {
+		fmt.Fprintf(stderr, "Задача %d: не удалось вывести результат: %v\n", *task, err)
 		return 1
 	}
 	return 0

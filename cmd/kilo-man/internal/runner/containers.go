@@ -106,7 +106,9 @@ const dockerSocket = "/var/run/docker.sock"
 const dockerTimeout = 30 * time.Second
 
 // Docker talks to the Docker Engine API: over the unix socket at address, or over HTTP when
-// the address is a URL (a stand-in of the Engine API in tests).
+// the address is a URL (a stand-in of the Engine API in tests). The paths carry no version of
+// the API: the daemon answers with its current one, checked on Docker 29.9.2 (API 1.56). The
+// answers of a daemon of another version may differ; the version goes into the paths then.
 type Docker struct {
 	address string
 	base    string

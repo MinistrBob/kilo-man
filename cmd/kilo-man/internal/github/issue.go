@@ -93,9 +93,40 @@ func (c *Client) post(ctx context.Context, path string, body []byte, target any)
 }
 
 func (c *Client) do(ctx context.Context, method, path string, sent []byte, target any) error {
+	status, header, body, err := c.send(ctx, method, path, sent)
+	if err != nil {
+		return err
+	}
+	switch {
+	case status == http.StatusOK || status == http.StatusNoContent:
+	case status == http.StatusNotFound:
+		return ErrNotFound
+	case status == http.StatusUnauthorized:
+		return fmt.Errorf("%w: статус %d", ErrUnauthorized, status)
+	case status == http.StatusForbidden && !rateLimited(header, body):
+		return fmt.Errorf("%w: статус %d", ErrUnauthorized, status)
+	case status == http.StatusForbidden:
+		return fmt.Errorf("%w: статус %d, исчерпан лимит запросов", ErrUnavailable, status)
+	default:
+		return fmt.Errorf("%w: статус %d", ErrUnavailable, status)
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		// An answer without a body, such as the one of a deletion, carries nothing to read.
+		return nil
+	}
+	if err := json.Unmarshal(body, target); err != nil {
+		return fmt.Errorf("%w: не удалось разобрать ответ: %v", ErrUnavailable, err)
+	}
+	return nil
+}
+
+// send performs the request to path with the headers of the API and the JSON body sent, nil
+// for none, and returns the status with the headers and the body of the answer. A request that
+// did not reach GitHub or whose answer could not be read is ErrUnavailable.
+func (c *Client) send(ctx context.Context, method, path string, sent []byte) (int, http.Header, []byte, error) {
 	req, err := http.NewRequestWithContext(ctx, method, c.api+path, bytes.NewReader(sent))
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return 0, nil, nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
@@ -104,30 +135,14 @@ func (c *Client) do(ctx context.Context, method, path string, sent []byte, targe
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return 0, nil, nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return 0, nil, nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
-	switch {
-	case resp.StatusCode == http.StatusOK:
-	case resp.StatusCode == http.StatusNotFound:
-		return ErrNotFound
-	case resp.StatusCode == http.StatusUnauthorized:
-		return fmt.Errorf("%w: статус %d", ErrUnauthorized, resp.StatusCode)
-	case resp.StatusCode == http.StatusForbidden && !rateLimited(resp.Header, body):
-		return fmt.Errorf("%w: статус %d", ErrUnauthorized, resp.StatusCode)
-	case resp.StatusCode == http.StatusForbidden:
-		return fmt.Errorf("%w: статус %d, исчерпан лимит запросов", ErrUnavailable, resp.StatusCode)
-	default:
-		return fmt.Errorf("%w: статус %d", ErrUnavailable, resp.StatusCode)
-	}
-	if err := json.Unmarshal(body, target); err != nil {
-		return fmt.Errorf("%w: не удалось разобрать ответ: %v", ErrUnavailable, err)
-	}
-	return nil
+	return resp.StatusCode, resp.Header, body, nil
 }
 
 // repoPath returns the escaped API path of the repository owner/name.

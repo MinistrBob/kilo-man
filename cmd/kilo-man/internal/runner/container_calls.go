@@ -22,9 +22,9 @@ var ErrRoleRunning = errors.New("роль вызова ещё работает �
 var ErrExecutorNotReady = errors.New("исполнитель ещё не ответил в окне запуска")
 
 // starting tells whether the call is still inside the window of its start, counted from the
-// moment the call was recorded: the executor gets the time to come up and to take the call, the
-// readiness wait and the grace of the pace, before not knowing the call or not answering
-// counts against the container.
+// moment the call was recorded: the one-shot run gets the time to ask Docker twice, to wait for
+// the readiness of the executor and to post the call, before not knowing the call or not
+// answering counts against the container.
 func (c *Calls) starting(call store.Call) bool {
 	return c.now().Before(call.StartedAt.Add(c.pace.ready + c.pace.grace))
 }
@@ -38,9 +38,16 @@ type pace struct {
 	request time.Duration // one request to the executor or to Docker
 }
 
-// containerPace is the pace of the deployed coordinator.
-var containerPace = pace{ready: 30 * time.Second, grace: time.Minute, stop: 10 * time.Second,
-	poll: time.Second, request: 30 * time.Second}
+// requestTimeout bounds one request to the executor of a call.
+const requestTimeout = 30 * time.Second
+
+// containerPace is the pace of the deployed coordinator. The grace covers the worst start of a
+// call before its executor has the call: two requests to Docker (create and start) and the
+// request that posts the call. Added to the readiness wait, it is the window of the start
+// (Calls.starting) inside which the periodic check leaves the container alone;
+// TestStartWindowCoversTheWorstStartOfTheRun ties the window to that path.
+var containerPace = pace{ready: 30 * time.Second, grace: 2*dockerTimeout + requestTimeout,
+	stop: 10 * time.Second, poll: time.Second, request: requestTimeout}
 
 // NewContainerCalls returns the calls that run every call through the executor in the container
 // of the call. containers creates, inspects, stops and removes the containers; executor names
@@ -74,7 +81,7 @@ func (c *Calls) callsInContainer(ctx context.Context, taskID, attemptID int64, c
 	for {
 		var unavailable bool
 		var err error
-		if call, unavailable, err = c.callInContainer(ctx, taskID, attemptID, cmd, session, took); err != nil ||
+		if call, unavailable, err = c.callInContainer(ctx, attemptID, cmd, session, took); err != nil ||
 			call.State != store.CallStopped {
 			return call, err
 		}
@@ -94,12 +101,14 @@ func (c *Calls) callsInContainer(ctx context.Context, taskID, attemptID int64, c
 
 // callInContainer runs one call through the executor in the container of the call and records
 // it. The call is recorded first. Then the container is created and started, the executor gets
-// the call and reports its end within the timeout of the command and a margin, the call is
-// stopped in the executor whatever came of it, and the container is killed and inspected. The
-// stop is confirmed only by the inspection (haltContainer). While the container runs or Docker
-// cannot tell, the call stays unknown and keeps the slot and the worktree. unavailable reports
-// that the executor could not continue the saved session; the slot stays for a repeated call.
-func (c *Calls) callInContainer(ctx context.Context, taskID, attemptID int64, cmd Command, session string,
+// the call and reports its end within the timeout of the command and a margin, the report of the
+// executor is saved, the call is stopped in the executor whatever came of it, and the container
+// is stopped and inspected. The stop is confirmed only by the inspection (haltContainer). While
+// the container runs or Docker cannot tell, the call stays unknown and keeps the slot and the
+// worktree. A record that another check confirmed in the meantime stands as it is. unavailable
+// reports that the executor could not continue the saved session; the slot stays for a repeated
+// call.
+func (c *Calls) callInContainer(ctx context.Context, attemptID int64, cmd Command, session string,
 	took bool) (call store.Call, unavailable bool, err error) {
 	mark, err := newMark()
 	if err != nil {
@@ -110,35 +119,87 @@ func (c *Calls) callInContainer(ctx context.Context, taskID, attemptID int64, cm
 		return store.Call{}, false, c.giveBack(ctx, attemptID, took, err)
 	}
 	reported, notes := c.runInContainer(ctx, call.ID, mark, attemptID, cmd, session)
-	confirmed, verdict := c.haltContainer(ctx, call.ID)
-	call.Session, call.Output = reported.Session, reported.Output
-	switch {
-	case !confirmed:
-		call.State = store.CallUnknown
-		call.Err = unknownReason(verdict, notes, reported.Error)
-	case reported.State == store.CallStopped && notes == "":
-		call.State = store.CallStopped
-		call.Err = reported.Error
-	default:
-		call.State = store.CallStopped
-		call.Err = text(withoutWaiting(reported.Error), notes, "остановка подтверждена: "+verdict)
+	// The report of the executor goes into the record before anything is stopped: the check of
+	// the service may stop the same container a moment later and knows nothing then.
+	if err := c.learn(ctx, call.ID, reported); err != nil {
+		return call, false, err
 	}
+	confirmed, verdict := c.haltContainer(ctx, call.ID)
 	if confirmed {
 		_ = c.containers.Remove(ctx, ContainerName(call.ID))
 	}
-	if err := c.store.FinishCall(ctx, call); err != nil {
-		return call, false, err
-	}
-	if call.Session != "" {
-		if err := c.store.SaveSession(ctx, taskID, call.Role, call.Session); err != nil {
-			return call, false, err
-		}
-	}
-	recorded, err := c.store.Call(ctx, call.ID)
+	settled, err := c.settle(ctx, call.ID, reported, confirmed, verdict, notes)
 	if err != nil {
-		return call, false, err
+		return settled, false, err
 	}
-	return recorded, confirmed && reported.SessionUnavailable, nil
+	return settled, confirmed && reported.SessionUnavailable, nil
+}
+
+// learn saves the report of the executor for the call as soon as the end of the role is known,
+// with the session of the role for its next call. A state that is not an end saves nothing; a
+// report that is in the record already stands.
+func (c *Calls) learn(ctx context.Context, callID int64, reported CallState) error {
+	if reported.State != store.CallStopped && reported.State != store.CallUnknown {
+		return nil
+	}
+	call, err := c.store.Call(ctx, callID)
+	if err != nil {
+		return err
+	}
+	// The reason is kept without the end for a human: the call does not wait for one anymore
+	// once another writer confirms its stop.
+	call.Session, call.Output, call.Err = reported.Session, reported.Output, withoutWaiting(reported.Error)
+	if _, err := c.store.SaveCallReport(ctx, call); err != nil {
+		return err
+	}
+	if call.Session == "" {
+		return nil
+	}
+	attempt, err := c.store.Attempt(ctx, call.AttemptID)
+	if err != nil {
+		return err
+	}
+	return c.store.SaveSession(ctx, attempt.TaskID, call.Role, call.Session)
+}
+
+// settle records the end of the call by the inspection of its container and returns the record
+// as it stands. A writer that got no report of the executor leaves the report that is in the
+// record with its text and adds only the reason of its inspection; a record whose stop another
+// writer confirmed already is not written over, whatever this one learned.
+func (c *Calls) settle(ctx context.Context, callID int64, reported CallState, confirmed bool, verdict, notes string) (store.Call, error) {
+	call, err := c.store.Call(ctx, callID)
+	if err != nil {
+		return call, err
+	}
+	informed := reported.State == store.CallStopped || reported.State == store.CallUnknown
+	switch {
+	case !confirmed && informed:
+		call.State, call.Err = store.CallUnknown, unknownReason(verdict, notes, reported.Error)
+	case !confirmed && call.State == store.CallActive:
+		call.State, call.Err = store.CallUnknown, unknownReason(verdict, notes, call.Err)
+	case !confirmed:
+		call.State, call.Err = store.CallUnknown, unknownReason(verdict, unreported(call.Err))
+	case informed && reported.State == store.CallStopped:
+		// The role ended and said how: its word stands, whatever troubled the coordinator after it.
+		call.State, call.Err = store.CallStopped, reported.Error
+	case informed:
+		call.State, call.Err = store.CallStopped, text(withoutWaiting(reported.Error), notes, "остановка подтверждена: "+verdict)
+	case call.State == store.CallActive && (call.Session != "" || call.Output != "" || call.Err != ""):
+		// The report of the executor is in the record already, with or without a session and a
+		// log: a role that ended before its process leaves only its reason, and while the call
+		// is active nothing but a report writes a reason into it. Its text stands, and the
+		// confirmation adds nothing to it.
+		call.State = store.CallStopped
+	case call.State == store.CallActive:
+		call.State, call.Err = store.CallStopped, text(notes, "остановка подтверждена: "+verdict)
+	default:
+		// The call was unknown: the reason that kept it waiting stays, followed by the confirmation.
+		call.State, call.Err = store.CallStopped, text(withoutWaiting(call.Err), "остановка подтверждена: "+verdict)
+	}
+	if _, err := c.store.SettleCall(ctx, call); err != nil {
+		return call, err
+	}
+	return c.store.Call(ctx, callID)
 }
 
 // runInContainer creates and starts the container of the call and runs the call in its executor.
@@ -338,21 +399,28 @@ func (c *Calls) Recheck(ctx context.Context, call store.Call) (store.Call, error
 			ErrNoContainer, reason, waiting)
 	}
 	var notes []string
+	var reported CallState // what the executor said about the end of the call, when it did
 	if call.State == store.CallActive {
-		reported, err := c.executorOf(call.ID).State(ctx, call.ID)
+		var err error
+		reported, err = c.executorOf(call.ID).State(ctx, call.ID)
 		switch {
 		case err == nil && reported.State == store.CallActive:
 			return call, fmt.Errorf("%w: контейнер вызова %s не тронут", ErrRoleRunning, ContainerName(call.ID))
 		case err == nil:
-			// The executor ended the call before the coordinator went away: take what it reported.
-			call.Session, call.Output, call.Err = reported.Session, reported.Output, reported.Error
+			// The executor ended the call: its report goes into the record before anything is
+			// stopped, as the one-shot run does it.
+			if err := c.learn(ctx, call.ID, reported); err != nil {
+				return call, err
+			}
 		case ctx.Err() != nil:
 			// The coordinator was stopped while asking: nothing is decided and the container stays.
 			return call, ctx.Err()
 		case c.starting(call):
-			// Inside the window of its start the call may not have been posted yet and its
-			// executor may not be listening yet: not knowing the call and not answering prove
-			// nothing, and the container stays. Past the window the container goes.
+			// Inside the window of its start the call may not have been posted yet, its executor
+			// may not be listening yet, and its container may be merely created or not created
+			// at all: not knowing the call and not answering prove nothing. The launch of the
+			// one-shot run is left alone whatever its container looks like, and only the word of
+			// the executor about the end of the call counts. Past the window the container goes.
 			return call, fmt.Errorf("%w: контейнер вызова %s не тронут до истечения срока запуска",
 				ErrExecutorNotReady, ContainerName(call.ID))
 		case errors.Is(err, ErrNoCall):
@@ -367,38 +435,22 @@ func (c *Calls) Recheck(ctx context.Context, call store.Call) (store.Call, error
 		// verdict of a cut request is written into the call.
 		return call, ctx.Err()
 	}
-	wasUnknown := call.State == store.CallUnknown
-	noted := text(notes...)
-	if !confirmed {
-		call.State = store.CallUnknown
-		call.Err = unknownReason(verdict, unreported(call.Err), noted)
-	} else {
-		call.State = store.CallStopped
-		// The reason that kept the call waits stays in the text, followed by the confirmation.
-		if reason := text(withoutWaiting(call.Err), noted); reason != "" || wasUnknown {
-			call.Err = text(reason, "остановка подтверждена: "+verdict)
-		}
+	// The one-shot run may be stopping the same container a moment earlier or later: the record
+	// keeps the report that is in it, and a stop that another writer confirmed already stands.
+	settled, err := c.settle(ctx, call.ID, reported, confirmed, verdict, text(notes...))
+	if err != nil {
+		return settled, err
 	}
-	if err := c.store.FinishCall(ctx, call); err != nil {
-		return call, err
-	}
-	if call.Session != "" {
-		attempt, err := c.store.Attempt(ctx, call.AttemptID)
-		if err != nil {
-			return call, err
-		}
-		if err := c.store.SaveSession(ctx, attempt.TaskID, call.Role, call.Session); err != nil {
-			return call, err
-		}
-	}
-	if !confirmed {
-		return call, fmt.Errorf("%w: %s", store.ErrCallActive, call.Err)
+	// The record decides, not this inspection alone: a stop that another writer confirmed
+	// already is confirmed, whatever this one saw.
+	if settled.State != store.CallStopped {
+		return settled, fmt.Errorf("%w: %s", store.ErrCallActive, settled.Err)
 	}
 	if err := c.store.ReleaseSlot(ctx, call.AttemptID); err != nil && !errors.Is(err, store.ErrNotFound) {
-		return call, err
+		return settled, err
 	}
 	_ = c.containers.Remove(ctx, ContainerName(call.ID))
-	return c.store.Call(ctx, call.ID)
+	return settled, nil
 }
 
 // text joins the parts that are not empty.

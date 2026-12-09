@@ -34,6 +34,14 @@ var ErrWorkspaceAssigned = errors.New("у задачи уже назначены
 // ErrCallActive means an attempt has a call that is not confirmed stopped, so its slot stays reserved.
 var ErrCallActive = errors.New("по попытке есть незавершённый вызов, состояние процесса неизвестно")
 
+// ErrNoContainer means the call has no container the executor could look into, so only a human
+// confirms its stop.
+var ErrNoContainer = errors.New("у вызова нет контейнера: остановку подтверждает только человек")
+
+// ErrRoleRunning means the role of the call still works in the executor: its process was left
+// alone and nothing has to be issued until it ends.
+var ErrRoleRunning = errors.New("роль вызова ещё работает")
+
 // StateActive marks the one attempt that currently owns the task.
 const StateActive = "active"
 
@@ -68,7 +76,8 @@ CREATE TABLE IF NOT EXISTS attempts (
 	stage       TEXT NOT NULL DEFAULT '',
 	reason      TEXT NOT NULL DEFAULT '',
 	sha         TEXT NOT NULL DEFAULT '',
-	issue_body  TEXT NOT NULL DEFAULT ''
+	issue_body  TEXT NOT NULL DEFAULT '',
+	merge_sha   TEXT NOT NULL DEFAULT ''
 );
 CREATE UNIQUE INDEX IF NOT EXISTS attempts_active ON attempts(task_id) WHERE state = 'active';
 CREATE TABLE IF NOT EXISTS slots (
@@ -116,9 +125,11 @@ type Task struct {
 }
 
 // Attempt is one reservation of a task by the coordinator. Stage is where the attempt stands,
-// Reason why it reached the stage, SHA the commit the stage belongs to and IssueBody the body of
-// the issue as it was when the attempt was reserved: the acceptance criteria the task was
-// assigned with. The body of the task is refreshed by every connection of the issue.
+// Reason why it reached the stage and SHA the commit the stage belongs to. IssueBody is the body
+// of the issue as it was when the attempt was reserved: the acceptance criteria the task was
+// assigned with; the body of the task is refreshed by every connection of the issue. MergeSHA
+// is the commit GitHub named as the result of the merge of the pull request of the attempt: it
+// is kept apart from the HEAD and stays empty until the merge is confirmed.
 type Attempt struct {
 	ID        int64
 	TaskID    int64
@@ -127,6 +138,7 @@ type Attempt struct {
 	Stage     string
 	Reason    string
 	SHA       string
+	MergeSHA  string
 	IssueBody string
 }
 
@@ -246,8 +258,8 @@ func (s *Store) Task(ctx context.Context, repoID, issueID string) (Task, error) 
 // ActiveAttempt returns the active attempt of the task with its stage, or ErrNotFound when it
 // has none.
 func (s *Store) ActiveAttempt(ctx context.Context, taskID int64) (Attempt, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT id, task_id, state, created_at, stage, reason, sha, issue_body FROM attempts
-		WHERE task_id = ? AND state = ?`, taskID, StateActive)
+	row := s.db.QueryRowContext(ctx, `SELECT id, task_id, state, created_at, stage, reason, sha, issue_body, merge_sha
+		FROM attempts WHERE task_id = ? AND state = ?`, taskID, StateActive)
 	attempt, err := scanAttempt(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Attempt{}, fmt.Errorf("задача %d: %w", taskID, ErrNotFound)
@@ -520,6 +532,59 @@ func (s *Store) FinishCall(ctx context.Context, call Call) error {
 	return nil
 }
 
+// SettleCall records the state of the process of the call and the reason at its end unless its
+// stop is already confirmed: a record that is stopped stands as it is, whatever a later writer
+// learned. The report of the executor is saved apart (SaveCallReport) and is never touched here.
+// It reports whether the record was written.
+func (s *Store) SettleCall(ctx context.Context, call Call) (bool, error) {
+	if call.State != CallStopped && call.State != CallUnknown {
+		return false, fmt.Errorf("%w: состояние вызова должно быть %q или %q, получено %q",
+			ErrInvalid, CallStopped, CallUnknown, call.State)
+	}
+	updated, err := s.db.ExecContext(ctx, `UPDATE calls SET state = ?, error = ?, finished_at = ?
+		WHERE id = ? AND state <> ?`, call.State, call.Err, formatTime(now()), call.ID, CallStopped)
+	if err != nil {
+		return false, fmt.Errorf("завершение вызова %d: %w", call.ID, err)
+	}
+	count, err := updated.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("завершение вызова %d: %w", call.ID, err)
+	}
+	if count == 1 {
+		return true, nil
+	}
+	// Nothing was written: the call is gone, or another check confirmed its stop first.
+	if _, err := s.Call(ctx, call.ID); err != nil {
+		return false, fmt.Errorf("завершение вызова %d: %w", call.ID, err)
+	}
+	return false, nil
+}
+
+// SaveCallReport stores the report of the executor for the call — the session ID, the link to the
+// full output and the failure text of the role — unless a report is in the record already: the
+// first report stands, and a writer that learned less does not replace it. The state and the time
+// of the end are not touched: they are settled apart (SettleCall). It reports whether the record
+// was written.
+func (s *Store) SaveCallReport(ctx context.Context, call Call) (bool, error) {
+	updated, err := s.db.ExecContext(ctx, `UPDATE calls SET session_id = ?, output = ?, error = ?
+		WHERE id = ? AND session_id = '' AND output = ''`, call.Session, call.Output, call.Err, call.ID)
+	if err != nil {
+		return false, fmt.Errorf("отчёт вызова %d: %w", call.ID, err)
+	}
+	count, err := updated.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("отчёт вызова %d: %w", call.ID, err)
+	}
+	if count == 1 {
+		return true, nil
+	}
+	// Nothing was written: the call is gone, or its report is already there.
+	if _, err := s.Call(ctx, call.ID); err != nil {
+		return false, fmt.Errorf("отчёт вызова %d: %w", call.ID, err)
+	}
+	return false, nil
+}
+
 // Call returns the stored call, or ErrNotFound when it does not exist.
 func (s *Store) Call(ctx context.Context, id int64) (Call, error) {
 	call, err := scanCall(s.db.QueryRowContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at
@@ -566,11 +631,35 @@ func (s *Store) UnconfirmedCalls(ctx context.Context) ([]Call, error) {
 
 // Attempt returns the attempt by its ID, or ErrNotFound when there is none.
 func (s *Store) Attempt(ctx context.Context, id int64) (Attempt, error) {
-	attempt, err := scanAttempt(s.db.QueryRowContext(ctx, `SELECT id, task_id, state, created_at, stage, reason, sha, issue_body FROM attempts WHERE id = ?`, id))
+	attempt, err := scanAttempt(s.db.QueryRowContext(ctx, `SELECT id, task_id, state, created_at, stage, reason, sha, issue_body, merge_sha FROM attempts WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Attempt{}, fmt.Errorf("попытка %d: %w", id, ErrNotFound)
 	}
 	return attempt, err
+}
+
+// FreeSlot reports whether a slot of the slotLimit is free for the attempt to take with its
+// next call. The check takes nothing: the call itself reserves the slot.
+func (s *Store) FreeSlot(ctx context.Context, slotLimit int) (bool, error) {
+	if slotLimit < 1 {
+		return false, fmt.Errorf("%w: предел слотов должен быть положительным, получен %d", ErrInvalid, slotLimit)
+	}
+	number, err := freeSlot(ctx, s.db, slotLimit)
+	return number > 0, err
+}
+
+// UnjournaledCall returns the last call of the role of the attempt that no entry of the journal
+// names, or ErrNotFound when every call has its entry. The records of the calls are read apart
+// from the journal: a coordinator that stopped between the end of a call and its entry leaves
+// the call without one.
+func (s *Store) UnjournaledCall(ctx context.Context, attemptID int64, role string) (Call, error) {
+	call, err := scanCall(s.db.QueryRowContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at
+		FROM calls WHERE attempt_id = ? AND role = ? AND NOT EXISTS (SELECT 1 FROM events WHERE events.call_id = calls.id)
+		ORDER BY id DESC LIMIT 1`, attemptID, role))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Call{}, fmt.Errorf("попытка %d, роль %s: %w", attemptID, role, ErrNotFound)
+	}
+	return call, err
 }
 
 // SaveSession stores the session of the role for the task, replacing the former session of the same pair.
@@ -626,8 +715,14 @@ func insertSlot(ctx context.Context, tx *sql.Tx, attemptID int64, slotLimit int,
 	return Slot{Number: number, AttemptID: attemptID, ReservedAt: now}, nil
 }
 
-func freeSlot(ctx context.Context, tx *sql.Tx, slotLimit int) (int, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT number FROM slots WHERE number <= ? ORDER BY number`, slotLimit)
+// querier is what a connection and a transaction have in common for a query.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// freeSlot returns the lowest free slot of the slotLimit inside q, 0 when every slot is busy.
+func freeSlot(ctx context.Context, q querier, slotLimit int) (int, error) {
+	rows, err := q.QueryContext(ctx, `SELECT number FROM slots WHERE number <= ? ORDER BY number`, slotLimit)
 	if err != nil {
 		return 0, fmt.Errorf("поиск свободного слота: %w", err)
 	}
@@ -669,12 +764,27 @@ func scanAttempt(row scanner) (Attempt, error) {
 	var attempt Attempt
 	var created string
 	err := row.Scan(&attempt.ID, &attempt.TaskID, &attempt.State, &created, &attempt.Stage, &attempt.Reason, &attempt.SHA,
-		&attempt.IssueBody)
+		&attempt.IssueBody, &attempt.MergeSHA)
 	if err != nil {
 		return Attempt{}, err
 	}
 	attempt.CreatedAt, err = parseTime(created)
 	return attempt, err
+}
+
+// Confirmed reports whether the result of the task is confirmed in the working branch: its
+// active attempt keeps the commit of the merge and reached the stage done, where the checks of
+// the push to the working branch passed on that commit. Until then the tasks that need the
+// result wait; a task without an active attempt has no confirmed result either.
+func (s *Store) Confirmed(ctx context.Context, taskID int64) (bool, error) {
+	attempt, err := s.ActiveAttempt(ctx, taskID)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return attempt.Stage == StageDone && attempt.MergeSHA != "", nil
 }
 
 func scanSlot(row *sql.Row) (Slot, error) {

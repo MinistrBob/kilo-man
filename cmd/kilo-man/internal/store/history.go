@@ -18,6 +18,9 @@ const (
 	// StageWaitingPRCI means the required checks of the current HEAD of the pull request are
 	// observed until they complete.
 	StageWaitingPRCI = "waiting-pr-ci"
+	// StageWaitingReview means the required checks of the current HEAD passed, but no slot is
+	// free for the reviewer: the stage reviewing follows the start of the call.
+	StageWaitingReview = "waiting-review"
 	// StageReviewing means the reviewer is called in a fresh session on the current HEAD, or its
 	// verdict is checked against GitHub.
 	StageReviewing = "reviewing"
@@ -26,12 +29,30 @@ const (
 	StageRework = "rework"
 	// StageReviewed means the reviewer confirmed PASS on the current HEAD.
 	StageReviewed = "reviewed"
+	// StageTargetCI means the pull request is merged and the required checks of the push to the
+	// working branch are observed on the commit of the merge until they complete.
+	StageTargetCI = "target-ci"
+	// StageDone means the required checks of the push to the working branch passed on the commit
+	// of the merge: the result of the task is confirmed in the working branch.
+	StageDone = "done"
 	// StageNeedsHuman means the task waits for a human decision; nothing is issued.
 	StageNeedsHuman = "needs-human"
 )
 
 // LabelNeedsHuman marks the issue of a task that waits for a human decision.
 const LabelNeedsHuman = "status:needs-human"
+
+// Kinds of the entries of the journal. An entry without a kind is a common transition.
+const (
+	// EventInterrupt marks the entry about a call the journal does not tell the end of, as a
+	// rule one the restart of the coordinator interrupted: it names the call in the stage the
+	// attempt stood in when the call was cut off, and the entry of the wait for the human that
+	// follows the unconfirmed stop of the call. The call gets one such entry per stage.
+	EventInterrupt = "interrupt"
+	// EventResume marks the entry about the continuation of an interrupted call: the call it
+	// names continues the work of the former one and is not a new issue.
+	EventResume = "resume"
+)
 
 const historySchema = `
 CREATE TABLE IF NOT EXISTS events (
@@ -42,7 +63,8 @@ CREATE TABLE IF NOT EXISTS events (
 	sha        TEXT NOT NULL,
 	call_id    INTEGER REFERENCES calls(id),
 	role       TEXT NOT NULL,
-	created_at TEXT NOT NULL
+	created_at TEXT NOT NULL,
+	kind       TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS events_attempt ON events(attempt_id, id);
 CREATE TABLE IF NOT EXISTS pull_requests (
@@ -95,7 +117,8 @@ CREATE TABLE IF NOT EXISTS remarks (
 
 // Event is one entry of the journal of an attempt: the stage the attempt reached, why, the
 // HEAD the entry belongs to and the call of the role that caused it. CallID is 0 when no call
-// caused the entry.
+// caused the entry. Kind is empty for a common transition, EventInterrupt for the entry about
+// an interrupted call and EventResume for the entry about its continuation.
 type Event struct {
 	ID        int64
 	AttemptID int64
@@ -104,6 +127,7 @@ type Event struct {
 	SHA       string
 	CallID    int64
 	Role      string
+	Kind      string
 	CreatedAt time.Time
 }
 
@@ -180,7 +204,112 @@ func (s *Store) TaskByID(ctx context.Context, id int64) (Task, error) {
 // that caused it: a call must exist and belong to the attempt with the same role. An attempt
 // without a call gets CallID 0.
 func (s *Store) SetStage(ctx context.Context, attemptID int64, stage, reason, sha string, callID int64, role string) (Event, error) {
-	if attemptID < 1 || stage == "" {
+	if stage == "" {
+		return Event{}, fmt.Errorf("%w: попытка и стадия должны быть заполнены, получены %d и %q",
+			ErrInvalid, attemptID, stage)
+	}
+	return s.journal(ctx, attemptID, stage, reason, sha, callID, role, "", "")
+}
+
+// Merged saves the commit GitHub named as the result of the merge of the pull request of the
+// attempt, moves the attempt to the stage and appends the entry to its journal in one
+// transaction, as SetStage does. The HEAD of the attempt stays the one the pull request had:
+// the commit of the merge is kept apart from it, and the later transitions leave it as it is.
+func (s *Store) Merged(ctx context.Context, attemptID int64, merge, stage, reason, sha string) (Event, error) {
+	if merge == "" {
+		return Event{}, fmt.Errorf("%w: коммит результата мержа должен быть заполнен", ErrInvalid)
+	}
+	return s.journal(ctx, attemptID, stage, reason, sha, 0, "", "", merge)
+}
+
+// Interrupt appends the entry about the interrupted call to the journal in one transaction and
+// makes its cause the reason of the attempt. The entry names the call in the stage and on the
+// HEAD the attempt stood in when the restart of the coordinator cut the call off; the stage
+// and the HEAD stay as they were. A call gets one such entry: a second one changes nothing
+// and reports ErrInvalid.
+func (s *Store) Interrupt(ctx context.Context, attemptID, callID int64, cause string) (Event, error) {
+	return s.journal(ctx, attemptID, "", cause, "", callID, "", EventInterrupt, "")
+}
+
+// Resume appends the entry about the continuation of an interrupted call to the journal and
+// updates the attempt in one transaction. Without a stage the attempt keeps its stage and HEAD
+// and only the reason changes; with a stage the attempt moves to it on the HEAD, as SetStage
+// says. IssuedCalls does not count the entry: the continuation is not a new issue.
+func (s *Store) Resume(ctx context.Context, attemptID int64, stage, reason, sha string, callID int64, role string) (Event, error) {
+	return s.journal(ctx, attemptID, stage, reason, sha, callID, role, EventResume, "")
+}
+
+// Waited refreshes the cause of the wait for the human that follows the unconfirmed stop of
+// the call: the journal gets one more entry of the wait, of the kind of the interruption, with
+// the call and the cause.
+func (s *Store) Waited(ctx context.Context, attemptID, callID int64, cause string) (Event, error) {
+	return s.journal(ctx, attemptID, "", cause, "", callID, "", EventInterrupt, "")
+}
+
+// ToHuman moves the attempt to the human because the stop of the call is not confirmed, in one
+// transaction. The journal gets the entry about the interrupted call in the stage and on the
+// HEAD the attempt stood in, and then the entry of the wait with the cause; both are of the
+// kind of the interruption, so the wait is told apart from a wait for another reason. A call
+// gets one entry of the interruption per stage: a second one changes nothing and reports
+// ErrInvalid.
+func (s *Store) ToHuman(ctx context.Context, attemptID, callID int64, cause string) (Event, error) {
+	if attemptID < 1 {
+		return Event{}, fmt.Errorf("%w: попытка должна быть заполнена, получен %d", ErrInvalid, attemptID)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Event{}, fmt.Errorf("ожидание человека: %w", err)
+	}
+	defer tx.Rollback()
+	var stage, sha, role string
+	err = tx.QueryRowContext(ctx, `SELECT a.stage, a.sha, c.role FROM attempts a, calls c
+		WHERE a.id = ? AND c.id = ? AND c.attempt_id = a.id`, attemptID, callID).Scan(&stage, &sha, &role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Event{}, fmt.Errorf("попытка %d, вызов %d: %w", attemptID, callID, ErrNotFound)
+	}
+	if err != nil {
+		return Event{}, fmt.Errorf("ожидание человека: %w", err)
+	}
+	var recorded int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM events WHERE call_id = ? AND kind = ? AND stage = ?`,
+		callID, EventInterrupt, stage).Scan(&recorded); err != nil {
+		return Event{}, fmt.Errorf("ожидание человека: %w", err)
+	}
+	if recorded > 0 {
+		return Event{}, fmt.Errorf("%w: прерывание вызова %d уже записано", ErrInvalid, callID)
+	}
+	at := now()
+	stamp := formatTime(at)
+	var id int64
+	for _, entry := range []struct{ stage, reason string }{{stage, cause}, {StageNeedsHuman, cause}} {
+		inserted, err := tx.ExecContext(ctx, `INSERT INTO events (attempt_id, stage, reason, sha, call_id, role, created_at, kind)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, attemptID, entry.stage, entry.reason, sha, callID, role, stamp,
+			EventInterrupt)
+		if err != nil {
+			return Event{}, fmt.Errorf("ожидание человека: %w", err)
+		}
+		if id, err = inserted.LastInsertId(); err != nil {
+			return Event{}, fmt.Errorf("ожидание человека: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE attempts SET stage = ?, reason = ? WHERE id = ?`,
+		StageNeedsHuman, cause, attemptID); err != nil {
+		return Event{}, fmt.Errorf("ожидание человека: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return Event{}, fmt.Errorf("ожидание человека: %w", err)
+	}
+	return Event{ID: id, AttemptID: attemptID, Stage: StageNeedsHuman, Reason: cause, SHA: sha, CallID: callID,
+		Role: role, Kind: EventInterrupt, CreatedAt: at}, nil
+}
+
+// journal appends the entry of the kind to the journal of the attempt and updates the attempt
+// in one transaction. Without a stage the attempt keeps its stage and HEAD and only the reason
+// changes; the call then has to belong to the attempt and names the role of the entry. With a
+// stage the attempt moves to it on the HEAD, as SetStage says, and a merge that is filled is
+// saved as the commit of the merge.
+func (s *Store) journal(ctx context.Context, attemptID int64, stage, reason, sha string, callID int64, role, kind, merge string) (Event, error) {
+	if attemptID < 1 || (stage == "" && kind == "") {
 		return Event{}, fmt.Errorf("%w: попытка и стадия должны быть заполнены, получены %d и %q",
 			ErrInvalid, attemptID, stage)
 	}
@@ -189,29 +318,58 @@ func (s *Store) SetStage(ctx context.Context, attemptID int64, stage, reason, sh
 		return Event{}, fmt.Errorf("запись стадии: %w", err)
 	}
 	defer tx.Rollback()
-	updated, err := tx.ExecContext(ctx, `UPDATE attempts SET stage = ?, reason = ?, sha = ? WHERE id = ?`,
-		stage, reason, sha, attemptID)
-	if err != nil {
-		return Event{}, fmt.Errorf("запись стадии: %w", err)
-	}
-	if count, err := updated.RowsAffected(); err != nil {
-		return Event{}, fmt.Errorf("запись стадии: %w", err)
-	} else if count == 0 {
-		return Event{}, fmt.Errorf("попытка %d: %w", attemptID, ErrNotFound)
-	}
-	if callID > 0 {
-		var owner int64
-		var callRole string
-		err := tx.QueryRowContext(ctx, `SELECT attempt_id, role FROM calls WHERE id = ?`, callID).Scan(&owner, &callRole)
+	if stage == "" {
+		err := tx.QueryRowContext(ctx, `SELECT a.stage, a.sha, c.role FROM attempts a, calls c
+			WHERE a.id = ? AND c.id = ? AND c.attempt_id = a.id`, attemptID, callID).Scan(&stage, &sha, &role)
 		if errors.Is(err, sql.ErrNoRows) {
-			return Event{}, fmt.Errorf("вызов %d: %w", callID, ErrNotFound)
+			return Event{}, fmt.Errorf("попытка %d, вызов %d: %w", attemptID, callID, ErrNotFound)
 		}
 		if err != nil {
 			return Event{}, fmt.Errorf("запись стадии: %w", err)
 		}
-		if owner != attemptID || callRole != role {
-			return Event{}, fmt.Errorf("%w: вызов %d принадлежит попытке %d роли %q, указаны попытка %d роль %q",
-				ErrInvalid, callID, owner, callRole, attemptID, role)
+		if kind == EventInterrupt && stage != StageNeedsHuman {
+			var recorded int
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM events WHERE call_id = ? AND kind = ? AND stage = ?`,
+				callID, EventInterrupt, stage).Scan(&recorded); err != nil {
+				return Event{}, fmt.Errorf("запись стадии: %w", err)
+			}
+			if recorded > 0 {
+				return Event{}, fmt.Errorf("%w: прерывание вызова %d уже записано", ErrInvalid, callID)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE attempts SET reason = ? WHERE id = ?`, reason, attemptID); err != nil {
+			return Event{}, fmt.Errorf("запись стадии: %w", err)
+		}
+	} else {
+		updated, err := tx.ExecContext(ctx, `UPDATE attempts SET stage = ?, reason = ?, sha = ? WHERE id = ?`,
+			stage, reason, sha, attemptID)
+		if err != nil {
+			return Event{}, fmt.Errorf("запись стадии: %w", err)
+		}
+		if count, err := updated.RowsAffected(); err != nil {
+			return Event{}, fmt.Errorf("запись стадии: %w", err)
+		} else if count == 0 {
+			return Event{}, fmt.Errorf("попытка %d: %w", attemptID, ErrNotFound)
+		}
+		if merge != "" {
+			if _, err := tx.ExecContext(ctx, `UPDATE attempts SET merge_sha = ? WHERE id = ?`, merge, attemptID); err != nil {
+				return Event{}, fmt.Errorf("запись стадии: %w", err)
+			}
+		}
+		if callID > 0 {
+			var owner int64
+			var callRole string
+			err := tx.QueryRowContext(ctx, `SELECT attempt_id, role FROM calls WHERE id = ?`, callID).Scan(&owner, &callRole)
+			if errors.Is(err, sql.ErrNoRows) {
+				return Event{}, fmt.Errorf("вызов %d: %w", callID, ErrNotFound)
+			}
+			if err != nil {
+				return Event{}, fmt.Errorf("запись стадии: %w", err)
+			}
+			if owner != attemptID || callRole != role {
+				return Event{}, fmt.Errorf("%w: вызов %d принадлежит попытке %d роли %q, указаны попытка %d роль %q",
+					ErrInvalid, callID, owner, callRole, attemptID, role)
+			}
 		}
 	}
 	at := now()
@@ -220,8 +378,8 @@ func (s *Store) SetStage(ctx context.Context, attemptID int64, stage, reason, sh
 	if callID > 0 {
 		call = callID
 	}
-	inserted, err := tx.ExecContext(ctx, `INSERT INTO events (attempt_id, stage, reason, sha, call_id, role, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`, attemptID, stage, reason, sha, call, role, stamp)
+	inserted, err := tx.ExecContext(ctx, `INSERT INTO events (attempt_id, stage, reason, sha, call_id, role, created_at, kind)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, attemptID, stage, reason, sha, call, role, stamp, kind)
 	if err != nil {
 		return Event{}, fmt.Errorf("запись стадии: %w", err)
 	}
@@ -233,12 +391,29 @@ func (s *Store) SetStage(ctx context.Context, attemptID int64, stage, reason, sh
 		return Event{}, fmt.Errorf("запись стадии: %w", err)
 	}
 	return Event{ID: id, AttemptID: attemptID, Stage: stage, Reason: reason, SHA: sha, CallID: callID,
-		Role: role, CreatedAt: at}, nil
+		Role: role, Kind: kind, CreatedAt: at}, nil
+}
+
+// PendingResume returns the call of the role whose work is to be continued in the stage: the
+// last call the restart interrupted there on the HEAD the attempt stands on, as long as no
+// continuation of the role followed. An interruption on a former HEAD continues nothing: the
+// new commit starts the cycle again. ErrNotFound means the stage has no such call.
+func (s *Store) PendingResume(ctx context.Context, attemptID int64, stage, role string) (int64, error) {
+	var call sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `SELECT call_id FROM events
+		WHERE attempt_id = ? AND kind = ? AND stage = ? AND role = ?
+			AND sha = (SELECT sha FROM attempts WHERE id = ?)
+			AND id > COALESCE((SELECT max(id) FROM events WHERE attempt_id = ? AND kind = ?), 0)
+		ORDER BY id DESC LIMIT 1`, attemptID, EventInterrupt, stage, role, attemptID, attemptID, EventResume).Scan(&call)
+	if errors.Is(err, sql.ErrNoRows) || !call.Valid {
+		return 0, fmt.Errorf("попытка %d: %w", attemptID, ErrNotFound)
+	}
+	return call.Int64, err
 }
 
 // Events returns the journal of the attempt in order, or ErrNotFound when it is empty.
 func (s *Store) Events(ctx context.Context, attemptID int64) ([]Event, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, attempt_id, stage, reason, sha, call_id, role, created_at
+	rows, err := s.db.QueryContext(ctx, `SELECT id, attempt_id, stage, reason, sha, call_id, role, created_at, kind
 		FROM events WHERE attempt_id = ? ORDER BY id`, attemptID)
 	if err != nil {
 		return nil, fmt.Errorf("чтение журнала попытки %d: %w", attemptID, err)
@@ -262,11 +437,21 @@ func (s *Store) Events(ctx context.Context, attemptID int64) ([]Event, error) {
 }
 
 // IssuedCalls returns how many distinct calls of the role the journal of the attempt names for
-// the stage. Two entries of one call, such as the issue of a rework and its result, count once.
+// the stage. Two entries of one call, such as the issue of a rework and its result, count once;
+// the entry about the interruption of the call keeps the issue counted. A continuation of an
+// interrupted call is not an issue and is not counted, however many times the restart cuts the
+// continuation off: a call whose interruption follows an interrupted call of the same stage and
+// HEAD, with no ended continuation between them, continues that call.
 func (s *Store) IssuedCalls(ctx context.Context, attemptID int64, stage, role string) (int, error) {
 	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT count(DISTINCT call_id) FROM events
-		WHERE attempt_id = ? AND stage = ? AND role = ? AND call_id IS NOT NULL`, attemptID, stage, role).Scan(&count); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT count(DISTINCT e.call_id) FROM events e
+		WHERE e.attempt_id = ? AND e.stage = ? AND e.role = ? AND e.call_id IS NOT NULL AND e.kind <> ?
+			AND NOT (e.kind = ? AND EXISTS (
+				SELECT 1 FROM events p
+				WHERE p.attempt_id = e.attempt_id AND p.kind = ? AND p.stage = e.stage AND p.sha = e.sha AND p.id < e.id
+					AND NOT EXISTS (SELECT 1 FROM events r
+						WHERE r.attempt_id = e.attempt_id AND r.kind = ? AND r.id > p.id AND r.id < e.id)))`,
+		attemptID, stage, role, EventResume, EventInterrupt, EventInterrupt, EventResume).Scan(&count); err != nil {
 		return 0, fmt.Errorf("подсчёт вызовов роли %s в стадии %s попытки %d: %w", role, stage, attemptID, err)
 	}
 	return count, nil
@@ -501,13 +686,14 @@ func (s *Store) Remarks(ctx context.Context, attemptID int64) ([]Remark, error) 
 	return remarks, nil
 }
 
-// migrate brings a database created by the former schema to the current one: the attempts get
-// their stage and the body of their issue, and an attempt that has none starts in the developing
-// stage. The pull requests get the commit of the base branch.
+// migrate brings a database created by a former schema to the current one: the attempts get
+// their stage, the body of their issue and the commit of the merge, an attempt that has no stage
+// starts in the developing stage, the pull requests get the commit of the base branch, and the
+// journal gets the kind of its entries.
 func migrate(db *sql.DB) error {
 	for _, column := range []struct{ table, name string }{
 		{"attempts", "stage"}, {"attempts", "reason"}, {"attempts", "sha"}, {"attempts", "issue_body"},
-		{"pull_requests", "base_sha"},
+		{"attempts", "merge_sha"}, {"pull_requests", "base_sha"}, {"events", "kind"},
 	} {
 		present, err := hasColumn(db, column.table, column.name)
 		if err != nil {
@@ -522,6 +708,16 @@ func migrate(db *sql.DB) error {
 	}
 	if _, err := db.Exec(`UPDATE attempts SET stage = ? WHERE stage = ''`, StageDeveloping); err != nil {
 		return fmt.Errorf("стадия прежних попыток: %w", err)
+	}
+	// The entry about an interrupted call is written once per stage: the index keeps the second
+	// one out. The entry of the wait for the human that follows the unconfirmed stop is of the
+	// same kind and keeps the attempt apart from a wait for another reason.
+	if _, err := db.Exec(`DROP INDEX IF EXISTS events_interrupt`); err != nil {
+		return fmt.Errorf("индекс прерываний: %w", err)
+	}
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS events_interrupt ON events(call_id)
+		WHERE kind = '` + EventInterrupt + `' AND stage <> '` + StageNeedsHuman + `'`); err != nil {
+		return fmt.Errorf("индекс прерываний: %w", err)
 	}
 	return nil
 }
@@ -559,7 +755,7 @@ func scanEvent(row scanner) (Event, error) {
 	var event Event
 	var call sql.NullInt64
 	var created string
-	err := row.Scan(&event.ID, &event.AttemptID, &event.Stage, &event.Reason, &event.SHA, &call, &event.Role, &created)
+	err := row.Scan(&event.ID, &event.AttemptID, &event.Stage, &event.Reason, &event.SHA, &call, &event.Role, &created, &event.Kind)
 	if err != nil {
 		return Event{}, err
 	}
