@@ -23,16 +23,18 @@ const RoleReviewer = "reviewer"
 // ErrIncompatible means the installed Kilo CLI or its profile cannot run the role.
 var ErrIncompatible = errors.New("установленный Kilo CLI или профиль не подходит для роли")
 
-// Command is one call of a role for a task. Every value reaches the CLI separately.
+// Command is one call of a role for a task. Every value reaches the CLI separately. The tags
+// name the fields on the way to the executor; the timeout travels in nanoseconds.
 type Command struct {
-	Role      string
-	Model     string
-	Reasoning string // reasoning level the model supports; empty leaves the choice to the CLI
-	Timeout   time.Duration
-	Worktree  string // absolute path of the worktree of the task
-	Branch    string // expected branch of the worktree
-	Message   string
-	Fresh     bool // start a fresh session even for the developer
+	Role      string        `json:"role"`
+	Model     string        `json:"model"`
+	Reasoning string        `json:"reasoning"` // reasoning level the model supports; empty leaves the choice to the CLI
+	Timeout   time.Duration `json:"timeout"`
+	Worktree  string        `json:"worktree"` // absolute path of the worktree of the task
+	Branch    string        `json:"branch"`   // expected branch of the worktree
+	Message   string        `json:"message"`
+	Fresh     bool          `json:"fresh"`   // start a fresh session even for the developer
+	Session   string        `json:"session"` // session to continue; the local call looks the saved one up itself
 }
 
 // Outcome is what the executor observed at the end of one call.
@@ -76,10 +78,13 @@ func (k *Kilo) Check(ctx context.Context, dir, role string) error {
 }
 
 // output runs one CLI query in dir and returns its trimmed output. The query runs in dir:
-// `kilo agent list` has no --dir flag and reads the profile of its working directory.
+// `kilo agent list` has no --dir flag and reads the profile of its working directory. The query
+// gets the environment of a call without a mark: without the mark of another call and without
+// the token of the coordinator.
 func (k *Kilo) output(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, k.path, args...)
 	cmd.Dir = dir
+	cmd.Env = environment("")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("kilo %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
@@ -248,12 +253,13 @@ func leftOver(found []leftover, held bool) string {
 }
 
 // environment returns the environment of the call with the mark of the call as its only one: a
-// runner started inside another call of Kilo must not pass the mark of that call on.
+// runner started inside another call of Kilo must not pass the mark of that call on. The token
+// of the coordinator stays out of it: the agents have no credentials of the coordinator.
 func environment(mark string) []string {
-	entry := CallMark + "="
+	entry, secret := CallMark+"=", CoordinatorTokenEnv+"="
 	env := make([]string, 0, len(os.Environ())+1)
 	for _, value := range os.Environ() {
-		if !strings.HasPrefix(value, entry) {
+		if !strings.HasPrefix(value, entry) && !strings.HasPrefix(value, secret) {
 			env = append(env, value)
 		}
 	}

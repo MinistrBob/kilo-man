@@ -2,6 +2,7 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,13 +35,22 @@ type Issue struct {
 
 // Client calls the GitHub REST API.
 type Client struct {
-	api  string
-	http *http.Client
+	api   string
+	http  *http.Client
+	token string
 }
 
 // NewClient returns a client for apiURL, the base URL of the GitHub REST API.
 func NewClient(apiURL string, httpClient *http.Client) *Client {
 	return &Client{api: strings.TrimRight(apiURL, "/"), http: httpClient}
+}
+
+// WithToken returns the client that sends token as the bearer of every request. Without a token
+// the requests are anonymous: GitHub serves them under the limit of the anonymous access and
+// refuses every write, such as the merge of a pull request or a label on an issue.
+func (c *Client) WithToken(token string) *Client {
+	c.token = token
+	return c
 }
 
 // Issue reads the issue number from the repository owner/name.
@@ -83,38 +93,68 @@ func (c *Client) Issue(ctx context.Context, repo string, number int) (Issue, err
 }
 
 func (c *Client) get(ctx context.Context, path string, target any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.api+path, nil)
+	return c.do(ctx, http.MethodGet, path, nil, target)
+}
+
+// post sends the JSON body to path and reads the answer into target.
+func (c *Client) post(ctx context.Context, path string, body []byte, target any) error {
+	return c.do(ctx, http.MethodPost, path, body, target)
+}
+
+func (c *Client) do(ctx context.Context, method, path string, sent []byte, target any) error {
+	status, header, body, err := c.send(ctx, method, path, sent)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrUnavailable, err)
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return fmt.Errorf("%w: %v", ErrUnavailable, err)
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return err
 	}
 	switch {
-	case resp.StatusCode == http.StatusOK:
-	case resp.StatusCode == http.StatusNotFound:
+	case status == http.StatusOK || status == http.StatusNoContent:
+	case status == http.StatusNotFound:
 		return ErrNotFound
-	case resp.StatusCode == http.StatusUnauthorized:
-		return fmt.Errorf("%w: статус %d", ErrUnauthorized, resp.StatusCode)
-	case resp.StatusCode == http.StatusForbidden && !rateLimited(resp.Header, body):
-		return fmt.Errorf("%w: статус %d", ErrUnauthorized, resp.StatusCode)
-	case resp.StatusCode == http.StatusForbidden:
-		return fmt.Errorf("%w: статус %d, исчерпан лимит запросов", ErrUnavailable, resp.StatusCode)
+	case status == http.StatusUnauthorized:
+		return fmt.Errorf("%w: статус %d", ErrUnauthorized, status)
+	case status == http.StatusForbidden && !rateLimited(header, body):
+		return fmt.Errorf("%w: статус %d", ErrUnauthorized, status)
+	case status == http.StatusForbidden:
+		return fmt.Errorf("%w: статус %d, исчерпан лимит запросов", ErrUnavailable, status)
 	default:
-		return fmt.Errorf("%w: статус %d", ErrUnavailable, resp.StatusCode)
+		return fmt.Errorf("%w: статус %d", ErrUnavailable, status)
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		// An answer without a body, such as the one of a deletion, carries nothing to read.
+		return nil
 	}
 	if err := json.Unmarshal(body, target); err != nil {
 		return fmt.Errorf("%w: не удалось разобрать ответ: %v", ErrUnavailable, err)
 	}
 	return nil
+}
+
+// send performs the request to path with the headers of the API and the JSON body sent, nil
+// for none, and returns the status with the headers and the body of the answer. A request that
+// did not reach GitHub or whose answer could not be read is ErrUnavailable.
+func (c *Client) send(ctx context.Context, method, path string, sent []byte) (int, http.Header, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.api+path, bytes.NewReader(sent))
+	if err != nil {
+		return 0, nil, nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	if sent != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return 0, nil, nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return 0, nil, nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	return resp.StatusCode, resp.Header, body, nil
 }
 
 // repoPath returns the escaped API path of the repository owner/name.

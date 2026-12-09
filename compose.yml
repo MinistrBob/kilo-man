@@ -1,0 +1,155 @@
+# kilo-man, каркас первой вехи: координатор и исполнитель в отдельных контейнерах.
+#
+# Параметры стенда — в .env рядом с этим файлом (образец — .env.example). Секреты в Git
+# не попадают: учётные данные роли лежат в файле executor.env, токен координатора для
+# GitHub — в файле coordinator.env, оба вне репозитория.
+#
+# Контейнер исполнителя создаётся на каждый вызов координатором через Docker Engine API.
+# Его монтирования координатор получает флагами --executor-binds: этот список и
+# x-executor-volumes должны совпадать. Сервис executor — тот же шаблон для ручных
+# проверок (docker compose --profile manual run --rm executor ...); сам он не запускается.
+# Сервисы web и entry — панель владельца и её точка входа (docs/deploy.md, «Панель владельца»).
+
+name: kilo-man
+
+x-executor: &executor
+  image: ${KILO_MAN_EXECUTOR_IMAGE:?}
+  user: ${KILO_MAN_UID:-1000}:${KILO_MAN_GID:-1000}
+  restart: "no"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  networks: [internal]
+  volumes: &executor-volumes
+    # Рабочие копии Git с worktree — один и тот же путь /work при пересоздании контейнеров.
+    - ${KILO_MAN_EXECUTOR_DATA:?}/work:/work
+    # Роли и настройки Kilo CLI, включая ключи провайдеров модели.
+    - ${KILO_MAN_EXECUTOR_DATA:?}/kilo-config:/home/kilo/.config/kilo
+    # Сессии Kilo переживают пересоздание контейнера и перезагрузку ВМ.
+    - ${KILO_MAN_EXECUTOR_DATA:?}/kilo-data:/home/kilo/.local/share/kilo
+    - ${KILO_MAN_EXECUTOR_DATA:?}/kilo-state:/home/kilo/.local/state/kilo
+    # Полные логи вызовов.
+    - ${KILO_MAN_EXECUTOR_DATA:?}/logs:/var/log/kilo-man
+    # Кэши стека тестового ТП: модули и сборка Go.
+    - ${KILO_MAN_EXECUTOR_DATA:?}/go:/home/kilo/go
+    - ${KILO_MAN_EXECUTOR_DATA:?}/go-build:/home/kilo/.cache
+
+services:
+  coordinator:
+    # Ссылка на образ — тег стенда или digest после зелёного CI SHA релиза (docs/deploy.md, «Прод»).
+    # Откат — предыдущая ссылка в .env и `up -d --force-recreate coordinator`; KILO_MAN_EXECUTOR_IMAGE
+    # меняется вместе с ней.
+    image: ${KILO_MAN_COORDINATOR_IMAGE:?}
+    # Пользователь и группа Docker хоста нужны для доступа к сокету и каталогу данных.
+    user: ${KILO_MAN_UID:-1000}:${KILO_MAN_GID:-1000}
+    group_add: ["${DOCKER_GID:?}"]
+    restart: unless-stopped
+    # Токен координатора для GitHub (KILO_MAN_GITHUB_TOKEN): файл KEY=VALUE вне Git, права 600.
+    # Без него координатор обращается к GitHub анонимно — читает публичный репозиторий в пределах
+    # лимита анонимного доступа, а запись (мерж, метки) получает отказ 401.
+    env_file:
+      - ${KILO_MAN_SECRETS_DIR:?}/coordinator.env
+    command:
+      - coordinator
+      - --db
+      - /data/km/km.sqlite
+      - --docker
+      - /var/run/docker.sock
+      - --executor-image
+      - ${KILO_MAN_EXECUTOR_IMAGE:?}
+      - --executor-network
+      - kilo-man_internal
+      - --executor-user
+      - ${KILO_MAN_UID:-1000}:${KILO_MAN_GID:-1000}
+      - --executor-binds
+      - ${KILO_MAN_EXECUTOR_DATA:?}/work:/work
+      - --executor-binds
+      - ${KILO_MAN_EXECUTOR_DATA:?}/kilo-config:/home/kilo/.config/kilo
+      - --executor-binds
+      - ${KILO_MAN_EXECUTOR_DATA:?}/kilo-data:/home/kilo/.local/share/kilo
+      - --executor-binds
+      - ${KILO_MAN_EXECUTOR_DATA:?}/kilo-state:/home/kilo/.local/state/kilo
+      - --executor-binds
+      - ${KILO_MAN_EXECUTOR_DATA:?}/logs:/var/log/kilo-man
+      - --executor-binds
+      - ${KILO_MAN_EXECUTOR_DATA:?}/go:/home/kilo/go
+      - --executor-binds
+      - ${KILO_MAN_EXECUTOR_DATA:?}/go-build:/home/kilo/.cache
+      - --executor-env-file
+      - /run/kilo-man/executor.env
+    volumes:
+      # База SQLite и журнал координатора. Исполнителю этот каталог недоступен.
+      - ${KILO_MAN_COORDINATOR_DATA:?}:/data/km
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${KILO_MAN_SECRETS_DIR:?}/executor.env:/run/kilo-man/executor.env:ro
+    networks: [internal]
+
+  executor:
+    <<: *executor
+    profiles: [manual]
+
+  # Панель владельца: читает базу координатора и ничего не пишет, поэтому каталог данных
+  # смонтирован только для чтения. Страницы и JSON требуют входа владельца; снаружи панель
+  # доступна только через сервис entry.
+  web:
+    image: ${KILO_MAN_COORDINATOR_IMAGE:?}
+    user: ${KILO_MAN_UID:-1000}:${KILO_MAN_GID:-1000}
+    restart: unless-stopped
+    command:
+      - web
+      - --db
+      - /data/km/km.sqlite
+      - --listen
+      - :8080
+      - --user
+      - ${KILO_MAN_WEB_USER:?}
+      - --password-file
+      - /run/kilo-man/web.passwd
+      - --slots
+      - ${KILO_MAN_SLOTS:-1}
+    volumes:
+      - ${KILO_MAN_COORDINATOR_DATA:?}:/data/km:ro
+      - ${KILO_MAN_SECRETS_DIR:?}/web.passwd:/run/kilo-man/web.passwd:ro
+    # Только в сети панели: контейнеры вызовов ролей из kilo-man_internal сюда не достают.
+    networks: [panel]
+
+  # Точка входа панели: HTTPS с самоподписанным сертификатом (tls internal) и вход по учётным
+  # данным владельца. Caddy принимает только bcrypt-хэш, поэтому хэш считается при старте из
+  # того же файла web.passwd, что читает сервис web: пароль хранится один раз, вне Git, и уходит
+  # caddy hash-password через stdin, а не аргументом командной строки. $$ в Compose даёт
+  # буквальный $ для sh. Публикуется только ${KILO_MAN_WEB_LISTEN}:8443.
+  entry:
+    image: ${KILO_MAN_CADDY_IMAGE:-caddy:2.8.4}
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "-c"]
+    # Сценарий — один элемент списка, одним аргументом sh -c: строковый command Compose разбил
+    # по пробелам, и оболочка получила бы только первое слово.
+    command:
+      - |-
+        export KILO_MAN_WEB_PASSWORD_HASH="$$(printf '%s\n' "$$(cat /run/kilo-man/web.passwd)" | caddy hash-password)"
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+    # .env служит только для подстановки в этот файл; в контейнер переменные передаёт environment,
+    # иначе Caddyfile развернёт {$KILO_MAN_WEB_HOST} в пустую строку.
+    environment:
+      KILO_MAN_WEB_HOST: ${KILO_MAN_WEB_HOST:?}
+      KILO_MAN_WEB_USER: ${KILO_MAN_WEB_USER:?}
+    ports:
+      - "${KILO_MAN_WEB_LISTEN:-127.0.0.1}:8443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${KILO_MAN_SECRETS_DIR:?}/web.passwd:/run/kilo-man/web.passwd:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [panel]
+
+networks:
+  # Внутренняя сеть Compose: координатор и исполнители. Порты наружу не публикуются,
+  # исходящие соединения исполнителя к GitHub и провайдеру модели остаются.
+  internal:
+    name: kilo-man_internal
+  # Сеть панели: web и entry. Контейнеры вызовов ролей в ней отсутствуют; 8443 публикует entry.
+  panel: {}
+
+volumes:
+  # Удостоверение локального ЦС Caddy и сертификат панели переживают пересоздание контейнера.
+  caddy_data:
+  caddy_config:

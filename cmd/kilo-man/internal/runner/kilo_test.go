@@ -65,6 +65,15 @@ func invocations(t *testing.T, dir string) []string {
 
 func fakeKiloMain(dir string) int {
 	args := fakeArgs()
+	// The token of the coordinator must not reach a process of the CLI: the scenario keeps what came.
+	presence := "absent"
+	if os.Getenv(CoordinatorTokenEnv) != "" {
+		presence = "present"
+	}
+	if file, err := os.OpenFile(filepath.Join(dir, "token"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644); err == nil {
+		fmt.Fprintf(file, "%s=%s\n", args[0], presence)
+		file.Close()
+	}
 	if args[0] == "heartbeat" || args[0] == "escape" {
 		if args[0] == "escape" {
 			// Leave the process group and the worktree: the mark of the call stays in the environment.
@@ -538,6 +547,7 @@ func TestRunReturnsWhileVanishedDescendantKeepsTheOutputPipes(t *testing.T) {
 func TestEnvironmentCarriesOnlyTheMarkOfTheCall(t *testing.T) {
 	t.Setenv(CallMark, "mark-of-another-call")
 	t.Setenv("KILO_MAN_TEST_VALUE", "kept")
+	t.Setenv(CoordinatorTokenEnv, "secret-example")
 	marks, kept := 0, false
 	for _, entry := range environment("mark") {
 		switch entry {
@@ -545,6 +555,8 @@ func TestEnvironmentCarriesOnlyTheMarkOfTheCall(t *testing.T) {
 			marks++
 		case "KILO_MAN_TEST_VALUE=kept":
 			kept = true
+		case CoordinatorTokenEnv + "=secret-example":
+			t.Errorf("environment() передаёт токен координатора роли: %q", entry)
 		}
 		if strings.HasPrefix(entry, CallMark+"=") && entry != CallMark+"=mark" {
 			t.Errorf("environment() держит прежнюю метку %q", entry)
@@ -552,6 +564,26 @@ func TestEnvironmentCarriesOnlyTheMarkOfTheCall(t *testing.T) {
 	}
 	if marks != 1 || !kept {
 		t.Errorf("environment(): меток вызова %d, прочие переменные сохранены %t; want одна метка и прежние переменные", marks, kept)
+	}
+}
+
+func TestTheCoordinatorTokenStaysOutOfTheProcessesOfTheCli(t *testing.T) {
+	// В локальном режиме runner работает в окружении самого координатора, а токен КМ приходит в
+	// него из KILO_MAN_GITHUB_TOKEN. Ни запрос проверки CLI, ни вызов роли не должны его получить:
+	// у агентов нет учётных данных КМ.
+	t.Setenv(CoordinatorTokenEnv, "secret-example")
+	dir := fakeKilo(t)
+	kilo := NewKilo(filepath.Join(dir, "kilo"))
+	if err := kilo.Check(context.Background(), dir, RoleDeveloper); err != nil {
+		t.Fatalf("Check() error = %v", err)
+	}
+	var output bytes.Buffer
+	if _, err := kilo.Run(context.Background(), testMark, dir, []string{"run", "--format", "json"}, &output); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if seen, err := os.ReadFile(filepath.Join(dir, "token")); err != nil ||
+		string(seen) != "--version=absent\nagent=absent\nrun=absent\n" {
+		t.Errorf("токен координатора в окружении процессов CLI = %q, %v; want absent во всех трёх", seen, err)
 	}
 }
 

@@ -1,0 +1,783 @@
+package dispatch
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/runner"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
+)
+
+// DefaultReworks is the limit of reworks of one task when the config sets none.
+const DefaultReworks = 3
+
+// ErrInvalid means the config cannot lead a task.
+var ErrInvalid = errors.New("недопустимые параметры диспетчера")
+
+// ErrNoInterruptedCall means the attempt has no call whose stop a check could confirm.
+var ErrNoInterruptedCall = errors.New("по попытке нет вызова без подтверждения остановки")
+
+// NoSlot is the reason of the wait for a free slot for the reviewer.
+const NoSlot = "Нет свободного слота"
+
+// GitHub is what the dispatcher needs from the GitHub adapter.
+type GitHub interface {
+	PullRequest(ctx context.Context, repo string, number int) (github.PullRequest, error)
+	PullRequestByHead(ctx context.Context, repo, head, base string) (github.PullRequest, error)
+	PullRequestFiles(ctx context.Context, repo string, number int) ([]string, error)
+	BranchHead(ctx context.Context, repo, branch string) (string, error)
+	Issue(ctx context.Context, repo string, number int) (github.Issue, error)
+	RequiredChecks(ctx context.Context, key github.CIKey, required []string) (github.CI, error)
+	Merge(ctx context.Context, repo string, number int, expectedHead, method string) (string, error)
+	AddLabels(ctx context.Context, repo string, issue int, labels []string) error
+	RemoveLabels(ctx context.Context, repo string, issue int, labels []string) error
+}
+
+// Roles is what the dispatcher needs from the executor of the roles. Call continues the saved
+// session of the developer and starts the reviewer in a fresh one. Recheck checks the stop of
+// the process of the call: it returns the call in the state CallStopped when the stop is
+// confirmed and keeps the call stopped in the store with its slot free; an error with
+// store.ErrCallActive or runner.ErrNoContainer when the stop is not confirmed and only a human
+// can confirm it; an error with runner.ErrRoleRunning when the role still works; and another
+// error when the state of the process did not become known.
+type Roles interface {
+	Assign(ctx context.Context, taskID int64, path, branch string) (store.Workspace, error)
+	Call(ctx context.Context, taskID int64, cmd runner.Command) (store.Call, error)
+	Recheck(ctx context.Context, call store.Call) (store.Call, error)
+}
+
+// Config is how one task is led.
+type Config struct {
+	Repo     string        // GitHub owner/name of the target project
+	Base     string        // working branch of the target project, the base of the pull request
+	Worktree string        // absolute path of the worktree of the first assignment
+	Branch   string        // branch of the task
+	Spec     string        // link to the accepted edition of the spec
+	Checks   []string      // names of the required checks
+	Allowed  []string      // paths of the project the pull request of the task may change
+	Reviewer string        // GitHub account that publishes the verdict of the reviewer
+	Model    string        // model of the roles in the form provider/model
+	Timeout  time.Duration // time limit of one call
+	Reworks  int           // limit of reworks of the task, DefaultReworks when zero
+	Slots    int           // common limit of simultaneously running agents
+
+	MergeMethod string // merge, squash or rebase; the merge commit by default
+}
+
+// Result is where the attempt stands after a step.
+type Result struct {
+	Stage  string `json:"stage"`
+	Reason string `json:"reason"`
+	SHA    string `json:"sha"`
+}
+
+// Dispatcher leads the tasks of one store through their attempts.
+type Dispatcher struct {
+	store  *store.Store
+	github GitHub
+	roles  Roles
+	config Config
+	admit  *Admission
+}
+
+// New returns the dispatcher for the store, the GitHub adapter, the executor of the roles and
+// the config.
+func New(st *store.Store, gh GitHub, roles Roles, config Config) (*Dispatcher, error) {
+	switch {
+	case st == nil || gh == nil || roles == nil:
+		return nil, fmt.Errorf("%w: хранилище, GitHub и исполнитель должны быть заданы", ErrInvalid)
+	case config.Repo == "" || config.Base == "" || config.Branch == "" || config.Spec == "" ||
+		config.Reviewer == "" || config.Model == "":
+		return nil, fmt.Errorf("%w: репозиторий, рабочая ветка, ветка задачи, ссылка на ТЗ, учётная запись reviewer и модель должны быть заполнены, получено %+v",
+			ErrInvalid, config)
+	case !filepath.IsAbs(config.Worktree):
+		return nil, fmt.Errorf("%w: путь worktree должен быть абсолютным, получен %q", ErrInvalid, config.Worktree)
+	case len(config.Checks) == 0:
+		return nil, fmt.Errorf("%w: список обязательных проверок пуст", ErrInvalid)
+	case config.Timeout <= 0:
+		return nil, fmt.Errorf("%w: таймаут должен быть положительным, получен %s", ErrInvalid, config.Timeout)
+	case config.Reworks < 0:
+		return nil, fmt.Errorf("%w: предел доработок не может быть отрицательным, получен %d", ErrInvalid, config.Reworks)
+	case config.Slots < 1:
+		return nil, fmt.Errorf("%w: предел слотов должен быть положительным, получен %d", ErrInvalid, config.Slots)
+	}
+	if config.Reworks == 0 {
+		config.Reworks = DefaultReworks
+	}
+	method, err := github.NormalizeMergeMethod(config.MergeMethod)
+	if err != nil {
+		return nil, fmt.Errorf("%w: метод мержа должен быть одним из %s, %s или %s",
+			ErrInvalid, github.MergeCommit, github.MergeSquash, github.MergeRebase)
+	}
+	config.MergeMethod = method
+	admit, err := NewAdmission(st, gh, AdmissionConfig{Repo: config.Repo, Base: config.Base,
+		Checks: config.Checks, Allowed: config.Allowed, Reviewer: config.Reviewer})
+	if err != nil {
+		return nil, err
+	}
+	// The dispatcher and its admission share the adapter with the marks of the sync.
+	return &Dispatcher{store: st, github: admit.github, roles: roles, config: config, admit: admit}, nil
+}
+
+// Step reads the stage of the active attempt of the task, checks GitHub and performs the next
+// action: a call of a role, a saved observation or a transition. A step that fails leaves the
+// attempt where it stood. The stages reviewed, needs-human and done issue nothing: the merge
+// is asked for by Merge, and after it the step observes the checks of the push to the working
+// branch. A call of the attempt whose stop nobody confirmed is checked first, as after a
+// restart: no role is issued before the check, and the attempt goes to the human only when
+// the check did not confirm the stop.
+func (d *Dispatcher) Step(ctx context.Context, taskID int64) (Result, error) {
+	attempt, err := d.store.ActiveAttempt(ctx, taskID)
+	if err != nil {
+		return Result{}, err
+	}
+	switch attempt.Stage {
+	case store.StageReviewed, store.StageNeedsHuman, store.StageDone:
+		return Result{Stage: attempt.Stage, Reason: attempt.Reason, SHA: attempt.SHA}, nil
+	}
+	call, check, err := d.unsettled(ctx, attempt)
+	switch {
+	case err != nil:
+		return Result{}, err
+	case call.ID == 0:
+	case check:
+		return d.settle(ctx, attempt, call)
+	default:
+		return d.settled(ctx, attempt, recovery{call: call})
+	}
+	switch attempt.Stage {
+	case store.StageDeveloping:
+		return d.develop(ctx, attempt)
+	case store.StageWaitingPR:
+		return d.findPull(ctx, attempt, store.Call{})
+	case store.StageWaitingPRCI, store.StageWaitingReview:
+		// The wait for a slot observes the checks again: the HEAD may have moved meanwhile.
+		return d.waitCI(ctx, attempt)
+	case store.StageReviewing:
+		return d.review(ctx, attempt)
+	case store.StageRework:
+		return d.rework(ctx, attempt)
+	case store.StageTargetCI:
+		// The wait for the checks of the push to the working branch goes on, as after a restart.
+		result, err := d.targetCI(ctx, attempt, nil)
+		return result.Result, err
+	}
+	return Result{}, fmt.Errorf("попытка %d: неизвестная стадия %q", attempt.ID, attempt.Stage)
+}
+
+// develop assigns the worktree of the task and calls the developer with the first assignment.
+// A call that failed before the role produced anything, as when the worktree could not be
+// prepared, sends the attempt to the human: another step would fail the same way, and no pull
+// request will appear.
+func (d *Dispatcher) develop(ctx context.Context, attempt store.Attempt) (Result, error) {
+	task, err := d.store.TaskByID(ctx, attempt.TaskID)
+	if err != nil {
+		return Result{}, err
+	}
+	workspace, err := d.roles.Assign(ctx, task.ID, d.config.Worktree, d.config.Branch)
+	if err != nil {
+		return Result{}, fmt.Errorf("задача %d: %w", task.ID, err)
+	}
+	call, done, err := d.issued(ctx, attempt, "вызов developer первой выдачи",
+		d.command(runner.RoleDeveloper, firstMessage(task, d.config), workspace))
+	if err != nil || call.ID == 0 {
+		return done, err
+	}
+	if failedBeforeStart(call) {
+		return d.failedFirstCall(ctx, attempt, call)
+	}
+	return d.findPull(ctx, attempt, call)
+}
+
+// failedFirstCall sends the attempt to the human with the cause of its first call that failed
+// before the role started. The step that saw the failure may not have got that far — GitHub
+// refused the label, or the process was cut off after the call ended —, so the settled check
+// that finds the call again comes here too.
+func (d *Dispatcher) failedFirstCall(ctx context.Context, attempt store.Attempt, call store.Call) (Result, error) {
+	return d.needsHuman(ctx, attempt, call, "вызов developer первой выдачи завершён с ошибкой: "+call.Err)
+}
+
+// failedBeforeStart says the call ended before the role produced anything, as when the worktree
+// could not be prepared: it stopped with a failure and without a session. A call whose stop a
+// check confirmed after an interruption is not one: the role may have worked before the restart,
+// and the reason of such a call ends with the confirmation of the check.
+func failedBeforeStart(call store.Call) bool {
+	return call.State == store.CallStopped && call.Err != "" && call.Session == "" &&
+		!strings.Contains(call.Err, runner.ConfirmedStop)
+}
+
+// findPull looks for the pull request of the task branch. Without one the attempt waits for it;
+// the step that ended the call of the developer records the cause in the journal.
+func (d *Dispatcher) findPull(ctx context.Context, attempt store.Attempt, call store.Call) (Result, error) {
+	pull, err := d.github.PullRequestByHead(ctx, d.config.Repo, d.config.Branch, d.config.Base)
+	if errors.Is(err, github.ErrNotFound) {
+		if call.ID == 0 {
+			return Result{Stage: store.StageWaitingPR, Reason: attempt.Reason, SHA: attempt.SHA}, nil
+		}
+		reason := "вызов developer завершён, PR с веткой " + d.config.Branch + " в " + d.config.Base + " не найден"
+		if _, err := d.setStage(ctx, attempt, store.StageWaitingPR, reason, call); err != nil {
+			return Result{}, err
+		}
+		return Result{Stage: store.StageWaitingPR, Reason: reason, SHA: attempt.SHA}, nil
+	}
+	if err != nil {
+		return Result{}, err
+	}
+	return d.pullOpened(ctx, attempt, pull, call)
+}
+
+// pullOpened saves the pull request with the HEAD GitHub reports and starts the wait for the
+// checks of that commit.
+func (d *Dispatcher) pullOpened(ctx context.Context, attempt store.Attempt, pull github.PullRequest, call store.Call) (Result, error) {
+	branch, err := d.github.BranchHead(ctx, d.config.Repo, d.config.Base)
+	if err != nil {
+		return Result{}, err
+	}
+	return d.opened(ctx, attempt, pull, branch, call)
+}
+
+// opened saves the pull request with the commit base of the working branch, read before, and
+// starts the wait for the checks of its HEAD: a recovery reads the branch before it changes
+// anything, so that a refusal of GitHub leaves the attempt and its label as they are.
+func (d *Dispatcher) opened(ctx context.Context, attempt store.Attempt, pull github.PullRequest, base string,
+	call store.Call) (Result, error) {
+	if err := d.pullSaved(ctx, attempt.ID, pull, base); err != nil {
+		return Result{}, err
+	}
+	reason := fmt.Sprintf("открыт PR #%d, HEAD %s", pull.Number, pull.HeadSHA)
+	if _, err := d.store.SetStage(ctx, attempt.ID, store.StageWaitingPRCI, reason, pull.HeadSHA, call.ID, call.Role); err != nil {
+		return Result{}, err
+	}
+	return Result{Stage: store.StageWaitingPRCI, Reason: reason, SHA: pull.HeadSHA}, nil
+}
+
+// waitCI observes the required checks of the current HEAD on the event of the pull request. A
+// pending check keeps the wait, a success calls the reviewer, a failure sends the attempt to
+// the rework with the failed checks.
+func (d *Dispatcher) waitCI(ctx context.Context, attempt store.Attempt) (Result, error) {
+	pull, err := d.store.PullRequest(ctx, attempt.ID)
+	if err != nil {
+		return Result{}, err
+	}
+	ci, err := d.github.RequiredChecks(ctx, github.CIKey{Repo: pull.Repo, Branch: pull.HeadBranch,
+		Event: github.EventPullRequest, SHA: attempt.SHA}, d.config.Checks)
+	if err != nil {
+		return Result{}, err
+	}
+	detail, err := json.Marshal(ci.Checks)
+	if err != nil {
+		return Result{}, fmt.Errorf("CI %s: не удалось собрать проверки: %w", attempt.SHA, err)
+	}
+	if err := d.store.SaveCheck(ctx, store.Check{AttemptID: attempt.ID, Number: pull.Number, Repo: pull.Repo,
+		Branch: pull.HeadBranch, Event: github.EventPullRequest, SHA: attempt.SHA, State: ci.State,
+		Detail: string(detail)}); err != nil {
+		return Result{}, err
+	}
+	switch ci.State {
+	case github.CIPending:
+		return Result{Stage: store.StageWaitingPRCI, Reason: "обязательный CI идёт", SHA: attempt.SHA}, nil
+	case github.CISuccess:
+		// The developer may have pushed while the checks ran: a new HEAD starts its own cycle.
+		current, err := d.currentPull(ctx, pull)
+		if err != nil {
+			return Result{}, err
+		}
+		if current.HeadSHA != attempt.SHA {
+			return d.newCycle(ctx, attempt, current, store.Call{})
+		}
+		// The stage reviewing follows the start of the call: without a free slot the attempt
+		// waits for one, and no rework is issued.
+		free, err := d.store.FreeSlot(ctx, d.config.Slots)
+		if err != nil {
+			return Result{}, err
+		}
+		if !free {
+			// A poll that finds the slot taken again leaves the entry it wrote before.
+			if attempt.Stage != store.StageWaitingReview || attempt.Reason != NoSlot {
+				if _, err := d.setStage(ctx, attempt, store.StageWaitingReview, NoSlot, store.Call{}); err != nil {
+					return Result{}, err
+				}
+			}
+			return Result{Stage: store.StageWaitingReview, Reason: NoSlot, SHA: attempt.SHA}, nil
+		}
+		if _, err := d.setStage(ctx, attempt, store.StageReviewing, "обязательный CI успешен", store.Call{}); err != nil {
+			return Result{}, err
+		}
+		attempt.Stage, attempt.Reason = store.StageReviewing, "обязательный CI успешен"
+		return d.review(ctx, attempt)
+	}
+	failed := failedChecks(ci)
+	reason := "упали проверки на " + attempt.SHA + ": " + strings.Join(failed, "; ")
+	if _, err := d.setStage(ctx, attempt, store.StageRework, reason, store.Call{}); err != nil {
+		return Result{}, err
+	}
+	return Result{Stage: store.StageRework, Reason: reason, SHA: attempt.SHA}, nil
+}
+
+// review calls the reviewer in a fresh session when the attempt has no call of the role
+// without a confirmed verdict, then checks the verdict of the call against GitHub. The HEAD
+// of the pull request is read before the call and with the verdict: a HEAD that moved from
+// the issued one starts the checks of the new cycle, and the verdict of the call is not used.
+// A confirmed PASS ends the work on the commit unless an open item is stored, from this
+// verdict or an earlier one: such a PASS counts as FAIL. An item whose FIXED names no
+// checkable evidence, or whose DISMISSED names no reason, is stored open. A confirmed FAIL
+// saves its remarks and sends the attempt to the rework. A remark with a question for the
+// owner, an item that cannot be tied to its record, a FAIL without a single item and a FAIL
+// without a single open item send the attempt to the human; a verdict that is not confirmed
+// changes nothing.
+func (d *Dispatcher) review(ctx context.Context, attempt store.Attempt) (Result, error) {
+	pull, err := d.store.PullRequest(ctx, attempt.ID)
+	if err != nil {
+		return Result{}, err
+	}
+	current, err := d.currentPull(ctx, pull)
+	if err != nil {
+		return Result{}, err
+	}
+	if current.HeadSHA != attempt.SHA {
+		return d.newCycle(ctx, attempt, current, store.Call{})
+	}
+	call, err := d.unverifiedReview(ctx, attempt)
+	if errors.Is(err, store.ErrNotFound) {
+		task, err := d.store.TaskByID(ctx, attempt.TaskID)
+		if err != nil {
+			return Result{}, err
+		}
+		workspace, err := d.store.Workspace(ctx, attempt.TaskID)
+		if err != nil {
+			return Result{}, err
+		}
+		fresh, done, err := d.issued(ctx, attempt, "вызов reviewer",
+			d.command(runner.RoleReviewer, reviewMessage(task, pull, attempt.SHA, d.config), workspace))
+		if err != nil || fresh.ID == 0 {
+			return done, err
+		}
+		call = fresh
+	} else if err != nil {
+		return Result{}, err
+	}
+	check, err := d.confirm(ctx, pull, call, attempt.SHA)
+	if err != nil {
+		return Result{}, err
+	}
+	if check.pull.HeadSHA != "" && check.pull.HeadSHA != attempt.SHA {
+		// The HEAD moved while the reviewer ran: the verdict of this call is not used, and the
+		// entry of the new cycle keeps the call so the journal says what became of it.
+		return d.newCycle(ctx, attempt, check.pull, call)
+	}
+	if check.reason != "" {
+		reason := "вердикт reviewer не подтверждён: " + check.reason
+		if _, err := d.setStage(ctx, attempt, store.StageReviewing, reason, call); err != nil {
+			return Result{}, err
+		}
+		return Result{Stage: store.StageReviewing, Reason: reason, SHA: attempt.SHA}, nil
+	}
+	return d.applyVerdict(ctx, attempt, pull, call, check, nil)
+}
+
+// applyVerdict saves the verdict the call of the reviewer confirmed on the commit of the
+// attempt, with its remarks, and moves the attempt by it as review says. The caller has made
+// sure that the HEAD of the pull request is still the issued one. An attempt that comes back
+// from the wait for the human hands the function the way to take its label off the issue: the
+// label leaves only with a verdict that leads away from the human; a verdict that keeps the
+// attempt waiting leaves the label where it is.
+func (d *Dispatcher) applyVerdict(ctx context.Context, attempt store.Attempt, pull store.PullRequest,
+	call store.Call, check confirmation, unlabel func(context.Context) error) (Result, error) {
+	leaving := func() error {
+		if unlabel == nil {
+			return nil
+		}
+		return unlabel(ctx)
+	}
+	stored, err := d.store.Remarks(ctx, attempt.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return Result{}, err
+	}
+	saved, err := recordVerdict(ctx, d.store, attempt.ID, pull.Number, call, check.verdict, check.comment, stored)
+	if err != nil {
+		return Result{}, err
+	}
+	if len(saved.ambiguous) > 0 {
+		// The verdict is confirmed, but its items cannot be placed: nothing is applied to remarks.
+		var items []string
+		for _, remark := range saved.ambiguous {
+			items = append(items, fmt.Sprintf("пункт %d (%s)", remark.Number, remark.Source))
+		}
+		return d.needsHuman(ctx, attempt, call, "reviewer: неоднозначные пункты вердикта, ключ не построен: "+
+			strings.Join(items, "; ")+" ("+check.comment.URL+")")
+	}
+	// The outcome is decided by every stored remark of the attempt, not only by the items of
+	// this verdict: an item of an earlier round that the verdict does not name keeps its status.
+	stored, err = d.store.Remarks(ctx, attempt.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return Result{}, err
+	}
+	// A remark that carries a question for the owner waits for the human, also next to open ones.
+	var questions []string
+	open := 0
+	for _, remark := range stored {
+		switch remark.Status {
+		case Open:
+			open++
+		case NeedsHuman:
+			questions = append(questions, remark.Scenario)
+		}
+	}
+	if len(questions) > 0 {
+		return d.needsHuman(ctx, attempt, call, "reviewer: вопрос к владельцу на "+check.verdict.Head+" ("+
+			check.comment.URL+"): "+strings.Join(questions, "; "))
+	}
+	if check.verdict.Kind == Fail && len(saved.remarks) == 0 {
+		return d.needsHuman(ctx, attempt, call, "reviewer: FAIL на "+check.verdict.Head+
+			" без разобранного пункта ("+check.comment.URL+")")
+	}
+	if check.verdict.Kind == Pass {
+		if open == 0 {
+			reason := "reviewer: PASS на " + check.verdict.Head + " (" + check.comment.URL + ")"
+			if err := leaving(); err != nil {
+				return Result{}, err
+			}
+			if _, err := d.setStage(ctx, attempt, store.StageReviewed, reason, call); err != nil {
+				return Result{}, err
+			}
+			return Result{Stage: store.StageReviewed, Reason: reason, SHA: check.verdict.Head}, nil
+		}
+		// An open item goes to the rework whatever the verdict says.
+		reason := fmt.Sprintf("reviewer: PASS на %s с открытым пунктом трактован как FAIL, замечаний %d (%s)",
+			check.verdict.Head, open, check.comment.URL)
+		if err := leaving(); err != nil {
+			return Result{}, err
+		}
+		if _, err := d.setStage(ctx, attempt, store.StageRework, reason, call); err != nil {
+			return Result{}, err
+		}
+		return Result{Stage: store.StageRework, Reason: reason, SHA: check.verdict.Head}, nil
+	}
+	if open == 0 {
+		// A FAIL whose every stored item is resolved names nothing to rework: the verdict and the
+		// records disagree, which is the human's to settle.
+		return d.needsHuman(ctx, attempt, call, "reviewer: FAIL без открытого пункта на "+check.verdict.Head+" ("+check.comment.URL+")")
+	}
+	reason := fmt.Sprintf("reviewer: FAIL на %s, замечаний %d (%s)", check.verdict.Head, len(saved.remarks), check.comment.URL)
+	if err := leaving(); err != nil {
+		return Result{}, err
+	}
+	if _, err := d.setStage(ctx, attempt, store.StageRework, reason, call); err != nil {
+		return Result{}, err
+	}
+	return Result{Stage: store.StageRework, Reason: reason, SHA: check.verdict.Head}, nil
+}
+
+// currentPull reads the pull request of the task branch from GitHub as it is now.
+func (d *Dispatcher) currentPull(ctx context.Context, pull store.PullRequest) (github.PullRequest, error) {
+	return d.github.PullRequestByHead(ctx, pull.Repo, pull.HeadBranch, pull.BaseBranch)
+}
+
+// rework calls the developer with the open remarks and the failed checks in the same branch,
+// worktree, pull request and session, up to the limit of reworks. A new HEAD of the pull
+// request starts the checks of the new cycle; the same HEAD leaves the attempt in the rework.
+// A rework the restart interrupted continues as the issue it already was: the call is made
+// again without a new issue, and its result is journalled as a continuation.
+func (d *Dispatcher) rework(ctx context.Context, attempt store.Attempt) (Result, error) {
+	pull, err := d.store.PullRequest(ctx, attempt.ID)
+	if err != nil {
+		return Result{}, err
+	}
+	// The developer may have pushed the rework before the step could see it.
+	current, err := d.github.PullRequest(ctx, pull.Repo, pull.Number)
+	if err != nil {
+		return Result{}, err
+	}
+	if current.HeadSHA != attempt.SHA {
+		return d.newCycle(ctx, attempt, current, store.Call{})
+	}
+	// A rework the restart interrupted continues in the same branch, pull request and session:
+	// it is the issue that was already counted, not a new one.
+	pending, err := d.store.PendingResume(ctx, attempt.ID, store.StageRework, runner.RoleDeveloper)
+	resuming := err == nil
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return Result{}, err
+	}
+	reworks, err := d.store.IssuedCalls(ctx, attempt.ID, store.StageRework, runner.RoleDeveloper)
+	if err != nil {
+		return Result{}, err
+	}
+	if !resuming && reworks >= d.config.Reworks {
+		return d.needsHuman(ctx, attempt, store.Call{}, fmt.Sprintf("исчерпан предел доработок: %d из %d",
+			reworks, d.config.Reworks))
+	}
+	var workspace store.Workspace
+	if workspace, err = d.store.Workspace(ctx, attempt.TaskID); err != nil {
+		return Result{}, err
+	}
+	remarks, failed, verdict, err := d.reworkInputs(ctx, attempt)
+	if err != nil {
+		return Result{}, err
+	}
+	what := fmt.Sprintf("вызов доработки %d developer", reworks+1)
+	if resuming {
+		what = fmt.Sprintf("продолжение доработки %d developer после прерывания (вызов %d)", reworks, pending)
+	}
+	call, done, err := d.issued(ctx, attempt, what,
+		d.command(runner.RoleDeveloper, reworkMessage(pull, attempt.SHA, verdict, remarks, failed, d.config), workspace))
+	if err != nil || call.ID == 0 {
+		return done, err
+	}
+	if resuming {
+		return d.continued(ctx, attempt, pull, call, reworks)
+	}
+	if _, err := d.setStage(ctx, attempt, store.StageRework, fmt.Sprintf("выдана доработка %d", reworks+1), call); err != nil {
+		return Result{}, err
+	}
+	current, err = d.github.PullRequest(ctx, pull.Repo, pull.Number)
+	if err != nil {
+		return Result{}, err
+	}
+	if current.HeadSHA == attempt.SHA {
+		reason := "доработка выдана, HEAD PR не изменился"
+		if _, err := d.setStage(ctx, attempt, store.StageRework, reason, call); err != nil {
+			return Result{}, err
+		}
+		return Result{Stage: store.StageRework, Reason: reason, SHA: attempt.SHA}, nil
+	}
+	return d.newCycle(ctx, attempt, current, call)
+}
+
+// continued saves how the continuation of the interrupted rework ended: the HEAD of the pull
+// request did not move and the rework keeps waiting, or the continuation pushed its fix and
+// the checks of the new commit start. Both entries say that the call continued the former one,
+// so the rework is not issued again.
+func (d *Dispatcher) continued(ctx context.Context, attempt store.Attempt, pull store.PullRequest,
+	call store.Call, reworks int) (Result, error) {
+	current, err := d.github.PullRequest(ctx, pull.Repo, pull.Number)
+	if err != nil {
+		return Result{}, err
+	}
+	if current.HeadSHA == attempt.SHA {
+		reason := fmt.Sprintf("доработка %d продолжена после прерывания, HEAD PR не изменился", reworks)
+		if _, err := d.store.Resume(ctx, attempt.ID, "", reason, "", call.ID, runner.RoleDeveloper); err != nil {
+			return Result{}, err
+		}
+		return Result{Stage: store.StageRework, Reason: reason, SHA: attempt.SHA}, nil
+	}
+	if err := d.savePull(ctx, attempt.ID, current); err != nil {
+		return Result{}, err
+	}
+	reason := "новый цикл проверок: HEAD " + current.HeadSHA
+	if _, err := d.store.Resume(ctx, attempt.ID, store.StageWaitingPRCI, reason, current.HeadSHA, call.ID,
+		runner.RoleDeveloper); err != nil {
+		return Result{}, err
+	}
+	return Result{Stage: store.StageWaitingPRCI, Reason: reason, SHA: current.HeadSHA}, nil
+}
+
+// reworkInputs collects the remarks of the attempt, the checks that failed on its current
+// commit and the comment of the verdict on that commit for the message of the rework.
+func (d *Dispatcher) reworkInputs(ctx context.Context, attempt store.Attempt) ([]store.Remark, []string, string, error) {
+	remarks, err := d.store.Remarks(ctx, attempt.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, nil, "", err
+	}
+	open := make([]store.Remark, 0, len(remarks))
+	for _, remark := range remarks {
+		if remark.Status == Open {
+			open = append(open, remark)
+		}
+	}
+	if len(open) == 0 {
+		open = remarks
+	}
+	checks, err := d.store.Checks(ctx, attempt.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, nil, "", err
+	}
+	var failed []string
+	for _, check := range checks {
+		if check.SHA != attempt.SHA {
+			continue
+		}
+		var observed []github.Check
+		if err := json.Unmarshal([]byte(check.Detail), &observed); err != nil {
+			return nil, nil, "", fmt.Errorf("CI %s: не удалось прочитать проверки: %w", attempt.SHA, err)
+		}
+		failed = append(failed, failedChecks(github.CI{Checks: observed})...)
+	}
+	reviews, err := d.store.Reviews(ctx, attempt.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, nil, "", err
+	}
+	verdict := ""
+	for _, review := range reviews {
+		if review.SHA == attempt.SHA {
+			verdict = review.CommentURL
+		}
+	}
+	return open, failed, verdict, nil
+}
+
+// newCycle saves the new HEAD of the pull request and starts the wait for its checks. The
+// results of the former HEAD stay apart: checks and verdicts are kept per commit.
+func (d *Dispatcher) newCycle(ctx context.Context, attempt store.Attempt, pull github.PullRequest, call store.Call) (Result, error) {
+	branch, err := d.github.BranchHead(ctx, d.config.Repo, d.config.Base)
+	if err != nil {
+		return Result{}, err
+	}
+	return d.cycle(ctx, attempt, pull, branch, call)
+}
+
+// cycle starts the wait for the checks of the new HEAD of the pull request with the commit base
+// of the working branch, read before: a recovery reads the branch before it changes anything.
+func (d *Dispatcher) cycle(ctx context.Context, attempt store.Attempt, pull github.PullRequest, base string,
+	call store.Call) (Result, error) {
+	if err := d.pullSaved(ctx, attempt.ID, pull, base); err != nil {
+		return Result{}, err
+	}
+	reason := "новый цикл проверок: HEAD " + pull.HeadSHA
+	if _, err := d.store.SetStage(ctx, attempt.ID, store.StageWaitingPRCI, reason, pull.HeadSHA, call.ID, call.Role); err != nil {
+		return Result{}, err
+	}
+	return Result{Stage: store.StageWaitingPRCI, Reason: reason, SHA: pull.HeadSHA}, nil
+}
+
+// issued calls the role for the task. When the call is refused because the attempt has a call
+// whose stop is not confirmed, or when the call ends without a confirmed stop, the attempt goes
+// to the human with the cause: no call comes back, and the slot and the worktree stay held.
+func (d *Dispatcher) issued(ctx context.Context, attempt store.Attempt, what string, cmd runner.Command) (store.Call, Result, error) {
+	call, err := d.roles.Call(ctx, attempt.TaskID, cmd)
+	if errors.Is(err, store.ErrCallActive) {
+		done, err := d.needsHuman(ctx, attempt, store.Call{}, what+" не выдан: "+err.Error())
+		return store.Call{}, done, err
+	}
+	if err != nil {
+		return store.Call{}, Result{}, err
+	}
+	if call.State != store.CallStopped {
+		// The entry of the interruption lets a later Recheck tell this wait from one for another reason.
+		done, err := d.toHuman(ctx, attempt, call, what+" завершён без подтверждения остановки: "+call.Err)
+		return store.Call{}, done, err
+	}
+	return call, Result{}, nil
+}
+
+// needsHuman moves the attempt to the human with the cause. The issue gets its label first:
+// while GitHub refuses, the attempt stays where it stood and the error comes back.
+func (d *Dispatcher) needsHuman(ctx context.Context, attempt store.Attempt, call store.Call, cause string) (Result, error) {
+	task, err := d.store.TaskByID(ctx, attempt.TaskID)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := d.github.AddLabels(ctx, d.config.Repo, task.Number, []string{store.LabelNeedsHuman}); err != nil {
+		return Result{}, fmt.Errorf("переход к ожиданию человека не сохранён, задача %d: %w", task.ID, err)
+	}
+	if _, err := d.setStage(ctx, attempt, store.StageNeedsHuman, cause, call); err != nil {
+		return Result{}, err
+	}
+	return Result{Stage: store.StageNeedsHuman, Reason: cause, SHA: attempt.SHA}, nil
+}
+
+// unverifiedReview returns the call of the reviewer that the journal of the attempt names for
+// the current commit without a confirmed verdict, or ErrNotFound when the commit has no such
+// call. A call of the reviewer belongs to the commit of the entry of the reviewing stage that
+// names it: a call issued on another commit is not reused, a new commit needs a new call. The
+// entry about an interrupted call names no verdict to check: the reviewer is called again. A
+// call whose entry is missing, as after a stop between the end of the call and its entry, is
+// read from the records of the calls, so no second reviewer starts blindly.
+func (d *Dispatcher) unverifiedReview(ctx context.Context, attempt store.Attempt) (store.Call, error) {
+	events, err := d.store.Events(ctx, attempt.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return store.Call{}, err
+	}
+	var issued store.Event
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Stage == store.StageReviewing && events[i].Role == runner.RoleReviewer && events[i].CallID > 0 &&
+			events[i].Kind != store.EventInterrupt {
+			issued = events[i]
+			break
+		}
+	}
+	if issued.ID == 0 || issued.SHA != attempt.SHA {
+		return d.unentered(ctx, attempt, events)
+	}
+	reviews, err := d.store.Reviews(ctx, attempt.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return store.Call{}, err
+	}
+	for _, review := range reviews {
+		if review.CallID == issued.CallID {
+			return store.Call{}, fmt.Errorf("попытка %d: %w", attempt.ID, store.ErrNotFound)
+		}
+	}
+	return d.store.Call(ctx, issued.CallID)
+}
+
+// unentered returns the last call of the reviewer that no entry of the journal names when it
+// started after the last entry: the coordinator stopped between the end of the call and its
+// entry, and the call belongs to the current commit. Otherwise, or without such a call, the
+// commit has no call to check and ErrNotFound comes back.
+func (d *Dispatcher) unentered(ctx context.Context, attempt store.Attempt, events []store.Event) (store.Call, error) {
+	lost, err := d.store.UnjournaledCall(ctx, attempt.ID, runner.RoleReviewer)
+	if errors.Is(err, store.ErrNotFound) {
+		return store.Call{}, fmt.Errorf("попытка %d на %s: %w", attempt.ID, attempt.SHA, store.ErrNotFound)
+	}
+	if err != nil {
+		return store.Call{}, err
+	}
+	for _, event := range events {
+		if event.CreatedAt.After(lost.StartedAt) {
+			// The attempt moved on after the call started: the call belongs to a former commit.
+			return store.Call{}, fmt.Errorf("попытка %d на %s: %w", attempt.ID, attempt.SHA, store.ErrNotFound)
+		}
+	}
+	return lost, nil
+}
+
+// command is the call of the role in the worktree of the task.
+func (d *Dispatcher) command(role, message string, workspace store.Workspace) runner.Command {
+	return runner.Command{Role: role, Model: d.config.Model, Timeout: d.config.Timeout,
+		Worktree: workspace.Path, Branch: workspace.Branch, Message: message}
+}
+
+// setStage moves the attempt to the stage with the HEAD it stands on and the call that caused
+// the move, if any.
+func (d *Dispatcher) setStage(ctx context.Context, attempt store.Attempt, stage, reason string, call store.Call) (store.Event, error) {
+	return d.store.SetStage(ctx, attempt.ID, stage, reason, attempt.SHA, call.ID, call.Role)
+}
+
+// savePull stores the pull request of the attempt with the commit the working branch of the
+// target project stands on, read as GitHub reports it now.
+func (d *Dispatcher) savePull(ctx context.Context, attemptID int64, pull github.PullRequest) error {
+	branch, err := d.github.BranchHead(ctx, d.config.Repo, d.config.Base)
+	if err != nil {
+		return err
+	}
+	return d.pullSaved(ctx, attemptID, pull, branch)
+}
+
+// pullSaved stores the pull request of the attempt with the commit base of the working branch.
+func (d *Dispatcher) pullSaved(ctx context.Context, attemptID int64, pull github.PullRequest, base string) error {
+	return d.store.SavePullRequest(ctx, store.PullRequest{AttemptID: attemptID, Number: pull.Number, Repo: d.config.Repo,
+		HeadBranch: pull.HeadBranch, BaseBranch: pull.BaseBranch, HeadSHA: pull.HeadSHA, BaseSHA: base, URL: pull.URL})
+}
+
+// failedChecks names the checks of the observation that completed with a failure: the name,
+// the state with the GitHub conclusion and the link to the job.
+func failedChecks(ci github.CI) []string {
+	var failed []string
+	for _, check := range ci.Checks {
+		if check.State != github.CIFailure {
+			continue
+		}
+		detail := check.State
+		if check.Conclusion != "" && check.Conclusion != check.State {
+			detail += " (" + check.Conclusion + ")"
+		}
+		failed = append(failed, strings.TrimSpace(check.Name+": "+detail+" "+check.URL))
+	}
+	return failed
+}

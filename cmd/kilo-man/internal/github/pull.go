@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -13,9 +15,11 @@ type PullRequest struct {
 	Number     int       `json:"number"`
 	State      string    `json:"state"` // open or closed
 	Merged     bool      `json:"merged"`
+	MergeSHA   string    `json:"merge_commit_sha"` // the commit GitHub named as the result of the merge, for a merged pull request
 	HeadBranch string    `json:"head_branch"`
 	HeadSHA    string    `json:"head_sha"` // the HEAD the next checks and reviews belong to
 	BaseBranch string    `json:"base_branch"`
+	BaseSHA    string    `json:"base_sha"` // the commit the base branch stood on when the pull request was read
 	URL        string    `json:"url"`
 	Comments   []Comment `json:"comments"`
 	Reviews    []Review  `json:"reviews"`
@@ -58,6 +62,7 @@ func (c *Client) PullRequest(ctx context.Context, repo string, number int) (Pull
 		Number  int    `json:"number"`
 		State   string `json:"state"`
 		Merged  bool   `json:"merged"`
+		Merge   string `json:"merge_commit_sha"`
 		HTMLURL string `json:"html_url"`
 		Head    struct {
 			Ref string `json:"ref"`
@@ -65,6 +70,7 @@ func (c *Client) PullRequest(ctx context.Context, repo string, number int) (Pull
 		} `json:"head"`
 		Base struct {
 			Ref string `json:"ref"`
+			SHA string `json:"sha"`
 		} `json:"base"`
 	}
 	if err := c.get(ctx, prefix+"/pulls/"+numberPath, &raw); err != nil {
@@ -74,8 +80,8 @@ func (c *Client) PullRequest(ctx context.Context, repo string, number int) (Pull
 		return PullRequest{}, fmt.Errorf("PR %s#%d: %w: неполный ответ", repo, number, ErrUnavailable)
 	}
 	pr := PullRequest{
-		Number: raw.Number, State: raw.State, Merged: raw.Merged,
-		HeadBranch: raw.Head.Ref, HeadSHA: raw.Head.SHA, BaseBranch: raw.Base.Ref, URL: raw.HTMLURL,
+		Number: raw.Number, State: raw.State, Merged: raw.Merged, MergeSHA: raw.Merge,
+		HeadBranch: raw.Head.Ref, HeadSHA: raw.Head.SHA, BaseBranch: raw.Base.Ref, BaseSHA: raw.Base.SHA, URL: raw.HTMLURL,
 	}
 
 	if err := c.forEachPage(ctx, prefix+"/issues/"+numberPath+"/comments", nil, "", func(item json.RawMessage) error {
@@ -121,4 +127,53 @@ func (c *Client) PullRequest(ctx context.Context, repo string, number int) (Pull
 		return PullRequest{}, fmt.Errorf("PR %s#%d: история ревью: %w", repo, number, err)
 	}
 	return pr, nil
+}
+
+// PullRequestByHead returns the open pull request of the repository owner/name whose head is
+// the branch head and whose base is the branch base, or ErrNotFound when GitHub shows none.
+// The discussion and the review history are not read: PullRequest number gives them.
+func (c *Client) PullRequestByHead(ctx context.Context, repo, head, base string) (PullRequest, error) {
+	prefix, err := repoPath(repo)
+	if err != nil {
+		return PullRequest{}, err
+	}
+	if head == "" || base == "" {
+		return PullRequest{}, fmt.Errorf("%w: ветки head и base должны быть заполнены, получены %q и %q", ErrNotFound, head, base)
+	}
+	owner, _, _ := strings.Cut(repo, "/")
+	query := url.Values{"state": {"open"}, "head": {owner + ":" + head}, "base": {base}}
+	var pulls []PullRequest
+	if err := c.forEachPage(ctx, prefix+"/pulls", query, "", func(item json.RawMessage) error {
+		var raw struct {
+			Number  int    `json:"number"`
+			HTMLURL string `json:"html_url"`
+			Head    struct {
+				Ref string `json:"ref"`
+				SHA string `json:"sha"`
+			} `json:"head"`
+			Base struct {
+				Ref string `json:"ref"`
+				SHA string `json:"sha"`
+			} `json:"base"`
+		}
+		if err := json.Unmarshal(item, &raw); err != nil {
+			return fmt.Errorf("%w: не удалось разобрать pull request: %v", ErrUnavailable, err)
+		}
+		// A pull request of another branch is ignored even when GitHub returns it.
+		if raw.Head.Ref != head || raw.Base.Ref != base {
+			return nil
+		}
+		if raw.Number <= 0 || raw.HTMLURL == "" || raw.Head.SHA == "" {
+			return fmt.Errorf("PR %s#%d: %w: неполный ответ", repo, raw.Number, ErrUnavailable)
+		}
+		pulls = append(pulls, PullRequest{Number: raw.Number, State: "open", HeadBranch: raw.Head.Ref,
+			HeadSHA: raw.Head.SHA, BaseBranch: raw.Base.Ref, BaseSHA: raw.Base.SHA, URL: raw.HTMLURL})
+		return nil
+	}); err != nil {
+		return PullRequest{}, fmt.Errorf("PR %s: %q → %q: %w", repo, head, base, err)
+	}
+	if len(pulls) == 0 {
+		return PullRequest{}, fmt.Errorf("PR %s: %q → %q: %w", repo, head, base, ErrNotFound)
+	}
+	return pulls[0], nil
 }

@@ -1,0 +1,243 @@
+package dispatch
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
+)
+
+// Leads of the reason of the attempt in the reviewed stage after a merge step that did not
+// merge: the admission held the merge and nothing was sent, GitHub refused the request, or the
+// request was sent and its outcome is not known, so the pull request is read before the next
+// request.
+const (
+	MergeHeld    = "мерж удержан"
+	MergeRefused = "запрос мержа отклонён"
+	MergeUnknown = "запрос мержа отправлен, результат неизвестен"
+)
+
+// TargetCIWait is the lead of the reason of the wait for the checks of the push to the working
+// branch: the branch and the commit of the merge follow it.
+const TargetCIWait = "Ожидание CI в "
+
+// TargetCIFailed is the lead of the reason of the wait for the human when the checks of the
+// push to the working branch did not pass on the commit of the merge.
+const TargetCIFailed = "CI целевой ветки на "
+
+// ErrNotReviewed means a merge step was asked for an attempt that does not wait for the merge.
+var ErrNotReviewed = errors.New("мерж запрашивается после ревью или в ожидании CI целевой ветки")
+
+// MergeResult is where the attempt stands after a merge step: the stage, the reason and the
+// HEAD of the pull request as after every step; Merge, the commit GitHub named as the result
+// of the merge, empty until the merge is confirmed; and the decision of the admission the step
+// was based on, nil when the step made no admission.
+type MergeResult struct {
+	Result
+	Merge     string    `json:"merge"`
+	Admission *Decision `json:"admission,omitempty"`
+}
+
+// Merge performs one merge step of the attempt. An attempt in the reviewed stage is admitted
+// for the current HEAD of its pull request first: a held decision sends nothing and names the
+// reasons, an admitted one asks GitHub to merge the pull request with the expected HEAD. A
+// merged pull request gives the commit of the merge M, an entry of the journal with it and the
+// stage target-ci, and the step goes on with the first observation of the checks of the push
+// to the working branch on M. A refusal keeps the attempt in reviewed with the cause, and the
+// next step repeats the admission and the request. An outcome that is not known is journalled
+// as such, and the next step reads the pull request before anything is asked again: a merged
+// one gives M without a second request, an open one is admitted and asked again. An attempt in
+// target-ci only observes the checks: a success completes the task with the stage done, a
+// failure sends it to the human, a cancelled run keeps the wait. The stages needs-human and
+// done return the saved state; any other stage is ErrNotReviewed. A step that fails leaves
+// the attempt where it stood.
+func (d *Dispatcher) Merge(ctx context.Context, taskID int64) (MergeResult, error) {
+	attempt, err := d.store.ActiveAttempt(ctx, taskID)
+	if err != nil {
+		return MergeResult{}, err
+	}
+	switch attempt.Stage {
+	case store.StageTargetCI:
+		return d.targetCI(ctx, attempt, nil)
+	case store.StageReviewed:
+		return d.mergePull(ctx, attempt)
+	case store.StageNeedsHuman, store.StageDone:
+		return MergeResult{Result: Result{Stage: attempt.Stage, Reason: attempt.Reason, SHA: attempt.SHA},
+			Merge: attempt.MergeSHA}, nil
+	}
+	return MergeResult{}, fmt.Errorf("попытка %d: %w: попытка в стадии %q", attempt.ID, ErrNotReviewed, attempt.Stage)
+}
+
+// MergeConfig is what the merge steps of the tasks read from the target project.
+type MergeConfig struct {
+	Repo     string   // GitHub owner/name of the target project
+	Base     string   // working branch of the target project, the base of the pull request
+	Checks   []string // names of the required checks
+	Reviewer string   // GitHub account that publishes the verdicts of the reviewer
+	Allowed  []string // paths a pull request may change: a file or a directory with its content
+	Method   string   // merge, squash or rebase; the merge commit by default
+}
+
+// NewMerger returns the dispatcher for the merge steps of the tasks of the store: the admission
+// of the merge, the request and the wait for the checks of the push to the working branch. It
+// needs neither the executor nor the parameters of the calls of the roles, so Step, Recover
+// and Recheck are not for the dispatcher it returns.
+func NewMerger(st *store.Store, gh GitHub, config MergeConfig) (*Dispatcher, error) {
+	admit, err := NewAdmission(st, gh, AdmissionConfig{Repo: config.Repo, Base: config.Base,
+		Checks: config.Checks, Allowed: config.Allowed, Reviewer: config.Reviewer})
+	if err != nil {
+		return nil, err
+	}
+	method, err := github.NormalizeMergeMethod(config.Method)
+	if err != nil {
+		return nil, fmt.Errorf("%w: метод мержа должен быть одним из %s, %s или %s",
+			ErrInvalid, github.MergeCommit, github.MergeSquash, github.MergeRebase)
+	}
+	return &Dispatcher{store: st, github: gh, admit: admit,
+		config: Config{Repo: config.Repo, Base: config.Base, Checks: config.Checks, MergeMethod: method}}, nil
+}
+
+// mergePull is the merge step of an attempt in the reviewed stage. GitHub is read before
+// anything is asked for: a pull request that is merged already — the former request ended
+// without a usable answer, or the coordinator stopped before its record — is not asked again.
+func (d *Dispatcher) mergePull(ctx context.Context, attempt store.Attempt) (MergeResult, error) {
+	pull, err := d.store.PullRequest(ctx, attempt.ID)
+	if err != nil {
+		return MergeResult{}, err
+	}
+	current, err := d.github.PullRequest(ctx, pull.Repo, pull.Number)
+	if err != nil {
+		return MergeResult{}, err
+	}
+	if current.Merged {
+		if current.HeadSHA != attempt.SHA {
+			// Somebody merged another commit than the one the reviewer passed: the result in
+			// the working branch does not confirm the review of the attempt.
+			done, err := d.needsHuman(ctx, attempt, store.Call{}, fmt.Sprintf("PR #%d слит с HEAD %s, а проверен и допущен %s: "+
+				"результат в %s не подтверждает ревью", pull.Number, current.HeadSHA, attempt.SHA, d.config.Base))
+			return MergeResult{Result: done}, err
+		}
+		if current.MergeSHA == "" {
+			return MergeResult{}, fmt.Errorf("PR %s#%d слит, но GitHub не назвал коммит результата: %w",
+				pull.Repo, pull.Number, github.ErrMergeUnknown)
+		}
+		return d.merged(ctx, attempt, pull, current.MergeSHA, nil)
+	}
+	decision, err := d.Admit(ctx, attempt.TaskID)
+	if err != nil {
+		return MergeResult{}, err
+	}
+	if !decision.Admitted {
+		return d.mergeHeld(ctx, attempt, decision)
+	}
+	merge, err := d.github.Merge(ctx, pull.Repo, pull.Number, decision.Expected, d.config.MergeMethod)
+	switch {
+	case err == nil:
+		return d.merged(ctx, attempt, pull, merge, &decision)
+	case errors.Is(err, github.ErrMergeRefused), errors.Is(err, github.ErrMergeUnknown):
+		outcome := MergeRefused
+		if errors.Is(err, github.ErrMergeUnknown) {
+			outcome = MergeUnknown
+		}
+		done, kept := d.mergeKept(ctx, attempt, decision.Expected, outcome, err)
+		if kept == nil {
+			done.Admission = &decision
+		}
+		return done, kept
+	}
+	return MergeResult{}, err
+}
+
+// merged saves the commit of the merge with the stage target-ci and observes the checks of the
+// push to the working branch on it, so one step merges and starts the wait.
+func (d *Dispatcher) merged(ctx context.Context, attempt store.Attempt, pull store.PullRequest, merge string,
+	decision *Decision) (MergeResult, error) {
+	reason := fmt.Sprintf("%s%s на %s: PR #%d слит с HEAD %s", TargetCIWait, d.config.Base, merge, pull.Number, attempt.SHA)
+	if _, err := d.store.Merged(ctx, attempt.ID, merge, store.StageTargetCI, reason, attempt.SHA); err != nil {
+		return MergeResult{}, err
+	}
+	attempt.Stage, attempt.Reason, attempt.MergeSHA = store.StageTargetCI, reason, merge
+	return d.targetCI(ctx, attempt, decision)
+}
+
+// mergeKept journals the outcome of a request that did not merge and keeps the attempt in the
+// reviewed stage with the cause.
+func (d *Dispatcher) mergeKept(ctx context.Context, attempt store.Attempt, expected, outcome string, cause error) (MergeResult, error) {
+	reason := fmt.Sprintf("%s (ожидаемый HEAD %s): %v", outcome, expected, cause)
+	if _, err := d.setStage(ctx, attempt, store.StageReviewed, reason, store.Call{}); err != nil {
+		return MergeResult{}, err
+	}
+	return MergeResult{Result: Result{Stage: store.StageReviewed, Reason: reason, SHA: attempt.SHA}}, nil
+}
+
+// mergeHeld keeps the attempt in the reviewed stage with the reasons of the admission: nothing
+// is sent to GitHub. The entry is written when the reasons changed, so a repeated step that
+// meets the same hold does not repeat the entry.
+func (d *Dispatcher) mergeHeld(ctx context.Context, attempt store.Attempt, decision Decision) (MergeResult, error) {
+	reason := MergeHeld + ": " + strings.Join(decision.Reasons, "; ")
+	if attempt.Reason != reason {
+		if _, err := d.setStage(ctx, attempt, store.StageReviewed, reason, store.Call{}); err != nil {
+			return MergeResult{}, err
+		}
+	}
+	return MergeResult{Result: Result{Stage: store.StageReviewed, Reason: reason, SHA: attempt.SHA},
+		Admission: &decision}, nil
+}
+
+// targetCI observes the required checks of the push to the working branch on the commit of the
+// merge M. Checks that are missing, queued, running or cancelled keep the wait, since a new
+// run decides; a success completes the task with the stage done; a failure sends the attempt
+// to the human, since the next issue waits for the result of this one in the working branch.
+func (d *Dispatcher) targetCI(ctx context.Context, attempt store.Attempt, decision *Decision) (MergeResult, error) {
+	pull, err := d.store.PullRequest(ctx, attempt.ID)
+	if err != nil {
+		return MergeResult{}, err
+	}
+	key := github.CIKey{Repo: pull.Repo, Branch: d.config.Base, Event: github.EventPush, SHA: attempt.MergeSHA}
+	ci, err := d.github.RequiredChecks(ctx, key, d.config.Checks)
+	if err != nil {
+		return MergeResult{}, err
+	}
+	detail, err := json.Marshal(ci.Checks)
+	if err != nil {
+		return MergeResult{}, fmt.Errorf("CI %s: не удалось собрать проверки: %w", attempt.MergeSHA, err)
+	}
+	if err := d.store.SaveCheck(ctx, store.Check{AttemptID: attempt.ID, Number: pull.Number, Repo: pull.Repo,
+		Branch: d.config.Base, Event: github.EventPush, SHA: attempt.MergeSHA, State: ci.State,
+		Detail: string(detail)}); err != nil {
+		return MergeResult{}, err
+	}
+	done := MergeResult{Result: Result{Stage: attempt.Stage, Reason: attempt.Reason, SHA: attempt.SHA},
+		Merge: attempt.MergeSHA, Admission: decision}
+	if failed := failedChecks(ci); len(failed) > 0 {
+		reason := fmt.Sprintf("%s%s не прошёл: %s", TargetCIFailed, attempt.MergeSHA, strings.Join(failed, "; "))
+		done.Result, err = d.needsHuman(ctx, attempt, store.Call{}, reason)
+		return done, err
+	}
+	if ci.State == github.CISuccess {
+		reason := fmt.Sprintf("CI целевой ветки в %s на %s успешен: задача выполнена", d.config.Base, attempt.MergeSHA)
+		if _, err := d.setStage(ctx, attempt, store.StageDone, reason, store.Call{}); err != nil {
+			return MergeResult{}, err
+		}
+		done.Result = Result{Stage: store.StageDone, Reason: reason, SHA: attempt.SHA}
+		return done, nil
+	}
+	var open []string
+	for _, check := range ci.Checks {
+		switch {
+		case check.State == github.CISuccess:
+		case check.Conclusion == github.ConclusionCancelled:
+			// A cancelled run neither passed nor failed: a new run decides, the wait is kept.
+			open = append(open, check.Name+": запуск отменён")
+		default:
+			open = append(open, check.Name+": "+checkDetail(check))
+		}
+	}
+	done.Reason = fmt.Sprintf("%s%s на %s: обязательный CI идёт, ещё не запущен или отменён: %s",
+		TargetCIWait, d.config.Base, attempt.MergeSHA, strings.Join(open, "; "))
+	return done, nil
+}

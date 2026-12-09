@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const pullRequestJSON = `{"id":1,"node_id":"PR_kwD","number":7,"state":"open","merged":false,"html_url":"https://github.com/example/tp/pull/7","head":{"ref":"feature/8-pr-ci-state","sha":"bbbb0000"},"base":{"ref":"develop"}}`
+const pullRequestJSON = `{"id":1,"node_id":"PR_kwD","number":7,"state":"open","merged":false,"html_url":"https://github.com/example/tp/pull/7","head":{"ref":"feature/8-pr-ci-state","sha":"bbbb0000"},"base":{"ref":"develop","sha":"cccc0000"}}`
 const commentsJSON = `[{"id":11,"node_id":"IC_kwDAAA","user":{"login":"kilo-man"},"body":"Отчёт: make check прошёл","created_at":"2026-12-06T19:38:01Z","html_url":"https://github.com/example/tp/pull/7#issuecomment-11"},{"id":12,"node_id":"IC_kwDBBB","user":{"login":"reviewer-bot"},"body":"FAIL на aaaa0000","created_at":"2026-12-06T19:40:00Z","html_url":"https://github.com/example/tp/pull/7#issuecomment-12"}]`
 const reviewsJSON = `[{"id":21,"node_id":"PRR_kwDAAA","user":{"login":"reviewer-bot"},"state":"CHANGES_REQUESTED","body":"FAIL","commit_id":"aaaa0000","submitted_at":"2026-12-06T19:39:00Z","html_url":"https://github.com/example/tp/pull/7#pullrequestreview-21"},{"id":22,"node_id":"PRR_kwDBBB","user":{"login":"reviewer-bot"},"state":"APPROVED","body":"PASS","commit_id":"bbbb0000","submitted_at":"2026-12-06T19:41:00Z","html_url":"https://github.com/example/tp/pull/7#pullrequestreview-22"}]`
 
@@ -42,7 +42,7 @@ func TestPullRequest(t *testing.T) {
 		{
 			name: "head moved to B keeps reviews on A and B", pullBody: pullRequestJSON, commentsBody: commentsJSON, reviewsBody: reviewsJSON,
 			want: PullRequest{
-				Number: 7, State: "open", HeadBranch: "feature/8-pr-ci-state", HeadSHA: "bbbb0000", BaseBranch: "develop", URL: "https://github.com/example/tp/pull/7",
+				Number: 7, State: "open", HeadBranch: "feature/8-pr-ci-state", HeadSHA: "bbbb0000", BaseBranch: "develop", BaseSHA: "cccc0000", URL: "https://github.com/example/tp/pull/7",
 				Comments: []Comment{
 					{
 						ID:        "IC_kwDAAA",
@@ -84,7 +84,7 @@ func TestPullRequest(t *testing.T) {
 		},
 		{
 			name: "no discussion yet", pullBody: pullRequestJSON, commentsBody: `[]`, reviewsBody: `[]`, wantPaths: readAll,
-			want: PullRequest{Number: 7, State: "open", HeadBranch: "feature/8-pr-ci-state", HeadSHA: "bbbb0000", BaseBranch: "develop", URL: "https://github.com/example/tp/pull/7"},
+			want: PullRequest{Number: 7, State: "open", HeadBranch: "feature/8-pr-ci-state", HeadSHA: "bbbb0000", BaseBranch: "develop", BaseSHA: "cccc0000", URL: "https://github.com/example/tp/pull/7"},
 		},
 		{
 			name: "merged pull request", pullBody: `{"number":7,"state":"closed","merged":true,"html_url":"u","head":{"ref":"feature/8-pr-ci-state","sha":"bbbb0000"},"base":{"ref":"develop"}}`, commentsBody: `[]`, reviewsBody: `[]`, wantPaths: readAll,
@@ -187,6 +187,69 @@ func TestPullRequestReadsEveryPage(t *testing.T) {
 	want := []string{readPull, readComments, "GET /repos/example/tp/issues/7/comments?page=2&per_page=100", readReviews}
 	if !reflect.DeepEqual(paths, want) {
 		t.Errorf("requests = %q; want %q", paths, want)
+	}
+}
+
+func TestPullRequestByHead(t *testing.T) {
+	// GitHub answers the list of the branch; a pull request of another head is ignored.
+	const list = `[{"number":7,"html_url":"https://github.com/example/tp/pull/7","head":{"ref":"feature/11-rework","sha":"aaaa0000"},"base":{"ref":"develop","sha":"cccc0000"}},
+		{"number":8,"html_url":"https://github.com/example/tp/pull/8","head":{"ref":"feature/11-other","sha":"cccc0000"},"base":{"ref":"develop","sha":"dddd0000"}}]`
+	tests := []struct {
+		name    string
+		body    string
+		status  int
+		want    PullRequest
+		wantErr error
+	}{
+		{name: "pull request of the branch", body: list, want: PullRequest{Number: 7, State: "open",
+			HeadBranch: "feature/11-rework", HeadSHA: "aaaa0000", BaseBranch: "develop", BaseSHA: "cccc0000", URL: "https://github.com/example/tp/pull/7"}},
+		{name: "no pull request yet", body: `[]`, wantErr: ErrNotFound},
+		{name: "pull request without commit", body: `[{"number":7,"html_url":"u","head":{"ref":"feature/11-rework","sha":""},"base":{"ref":"develop"}}]`,
+			wantErr: ErrUnavailable},
+		{name: "access denied", status: http.StatusUnauthorized, wantErr: ErrUnauthorized},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var paths []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				paths = append(paths, r.Method+" "+r.URL.RequestURI())
+				if tc.status != 0 {
+					w.WriteHeader(tc.status)
+				}
+				io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+
+			got, err := NewClient(server.URL, server.Client()).PullRequestByHead(context.Background(), "example/tp", "feature/11-rework", "develop")
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("PullRequestByHead() error = %v; want %v", err, tc.wantErr)
+			}
+			if err != nil {
+				if !reflect.DeepEqual(got, PullRequest{}) {
+					t.Errorf("PullRequestByHead() = %+v; want zero value next to the error", got)
+				}
+			} else if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("PullRequestByHead() = %+v; want %+v", got, tc.want)
+			}
+			want := []string{"GET /repos/example/tp/pulls?base=develop&head=example%3Afeature%2F11-rework&page=1&per_page=100&state=open"}
+			if !reflect.DeepEqual(paths, want) {
+				t.Errorf("requests = %q; want %q", paths, want)
+			}
+		})
+	}
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	for _, args := range [][3]string{{"example/tp", "", "develop"}, {"example/tp", "feature/11-rework", ""}, {"tp", "feature/11-rework", "develop"}} {
+		if _, err := NewClient(server.URL, server.Client()).PullRequestByHead(context.Background(), args[0], args[1], args[2]); !errors.Is(err, ErrNotFound) {
+			t.Errorf("PullRequestByHead(%q) error = %v; want %v", args, err, ErrNotFound)
+		}
+	}
+	if calls != 0 {
+		t.Errorf("made %d requests for invalid input; want 0", calls)
 	}
 }
 
