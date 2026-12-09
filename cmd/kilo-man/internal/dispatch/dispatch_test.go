@@ -210,6 +210,12 @@ func (f *fakeRoles) Call(ctx context.Context, taskID int64, cmd runner.Command) 
 	if f.unknown {
 		call.State, call.Err = store.CallUnknown, "остановка процесса и его потомков не подтверждена"
 	}
+	if f.failed != "" {
+		call.Err, f.failed = f.failed, ""
+		if f.bare {
+			call.Session = ""
+		}
+	}
 	if f.nextOutput != "" {
 		path := filepath.Join(f.dir, fmt.Sprintf("call-%d.log", call.ID))
 		if err := os.WriteFile(path, []byte(f.nextOutput), 0644); err != nil {

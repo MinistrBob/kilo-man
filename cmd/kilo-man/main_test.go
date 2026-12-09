@@ -637,9 +637,104 @@ func TestDispatch(t *testing.T) {
 	}
 }
 
-// TestDispatchRecoverAndRecheck runs the flags of the check after a restart through the CLI.
-// The executor of this build has no containers, so its check never confirms the stop: the
-// attempt goes to the human with the label on the issue, and nothing is issued.
+func TestPrBranchNamesTheBranchWithoutTheRemote(t *testing.T) {
+	for _, tc := range []struct{ base, want string }{
+		{"origin/develop", "develop"},
+		{"develop", "develop"},
+		{"origin/e2e/m1", "e2e/m1"},
+		{"origin/release/1.0", "release/1.0"},
+	} {
+		if got := prBranch(tc.base); got != tc.want {
+			t.Errorf("prBranch(%q) = %q; want %q", tc.base, got, tc.want)
+		}
+	}
+}
+
+// TestDispatchFindsThePullRequestOfASlashedWorkingBranch runs the first step with a working
+// branch whose name has a slash, as e2e/m1 on the stand: Git gets the full reference
+// origin/e2e/m1, and the pull request is looked up by the branch e2e/m1. Looked up by the
+// reference itself, it is not found, and the attempt waits for a pull request that exists.
+func TestDispatchFindsThePullRequestOfASlashedWorkingBranch(t *testing.T) {
+	root := t.TempDir()
+	const working, task = "e2e/m1", "feature/37-e2e-m1"
+	origin, seed, repo := filepath.Join(root, "origin.git"), filepath.Join(root, "seed"), filepath.Join(root, "tp")
+	gitFixture(t, root, "init", "--quiet", "--bare", "--template=", origin)
+	gitFixture(t, root, "init", "--quiet", "--template=", seed)
+	if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte("ТП\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, seed, "add", "--all")
+	gitFixture(t, seed, "commit", "--quiet", "-m", "initial")
+	gitFixture(t, seed, "push", "--quiet", origin, "HEAD:refs/heads/"+working)
+	gitFixture(t, root, "clone", "--quiet", origin, repo)
+
+	kiloDir := filepath.Join(root, "kilo")
+	if err := os.Mkdir(kiloDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nexec \"" + os.Args[0] + "\" -test.run=^TestRunKiloCLI$ -- \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(kiloDir, "kilo"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KILO_MAN_TEST_KILO", kiloDir)
+
+	// GitHub: the pull request of the task branch exists with the base e2e/m1 and only with it.
+	const headSHA = "bbbb000000000000000000000000000000000000"
+	var paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.Method+" "+r.URL.RequestURI())
+		switch {
+		case r.URL.Path == "/repos/example/tp/pulls" && r.URL.Query().Get("base") == working &&
+			r.URL.Query().Get("head") == "example:"+task:
+			io.WriteString(w, `[{"number":40,"html_url":"https://github.com/example/tp/pull/40","head":{"ref":"`+task+
+				`","sha":"`+headSHA+`"},"base":{"ref":"e2e/m1","sha":"cccc000000000000000000000000000000000000"}}]`)
+		case r.URL.Path == "/repos/example/tp/branches/"+working:
+			io.WriteString(w, `{"name":"e2e/m1","commit":{"sha":"cccc000000000000000000000000000000000000"}}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"message":"Not Found"}`)
+		}
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	db, reserved := reservedTask(t)
+	worktree := filepath.Join(root, "issue-9")
+	args := []string{"dispatch", "--db", db, "--task", strconv.Itoa(int(reserved.Task.ID)), "--github", "example/tp",
+		"--repo", repo, "--base", "origin/" + working, "--worktree", worktree, "--branch", task,
+		"--spec", "https://github.com/example/tp/blob/644fba9/docs/spec.md", "--checks", "check",
+		"--reviewer", "reviewer-bot", "--model", "provider/model", "--kilo", filepath.Join(kiloDir, "kilo")}
+	var stdout, stderr bytes.Buffer
+	code := run(args, &stdout, &stderr)
+	var result dispatch.Result
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+		t.Fatalf("dispatch() = %d, stdout = %q, stderr = %q; want JSON результата", code, stdout.String(), stderr.String())
+	}
+	// The pull request is found by the branch without the remote: the attempt waits for its checks.
+	if code != 0 || stderr.String() != "" || result.Stage != store.StageWaitingPRCI || result.SHA != headSHA ||
+		!strings.Contains(result.Reason, "PR #40") {
+		t.Errorf("dispatch --base origin/%s = %d, %s, stderr = %q; want %s на %s с PR #40",
+			working, code, stdout.String(), stderr.String(), store.StageWaitingPRCI, headSHA)
+	}
+	if got := gitFixture(t, worktree, "branch", "--show-current"); got != task {
+		t.Errorf("ветка worktree %s; want %s", got, task)
+	}
+	want := "GET /repos/example/tp/pulls?base=e2e%2Fm1&head=example%3Afeature%2F37-e2e-m1&page=1&per_page=100&state=open|" +
+		"GET /repos/example/tp/branches/e2e%2Fm1"
+	if strings.Join(paths, "|") != want {
+		t.Errorf("GitHub = %q; want %q: база PR — ветка без удалённого хранилища", paths, want)
+	}
+	if invocations, err := os.ReadFile(filepath.Join(kiloDir, "args")); err != nil ||
+		!strings.Contains(string(invocations), "базовая ветка PR: "+working+"\n") ||
+		!strings.Contains(string(invocations), "Открой PR в "+working+" ") {
+		t.Errorf("обращения к CLI = %q, %v; want базовая ветка PR %s без удалённого хранилища", invocations, err, working)
+	}
+}
+
+// TestDispatchRecoverAndRecheck runs the flags of the check after a restart through the CLI
+// in the local mode: without the flags of the executor the roles run through the local Kilo
+// CLI, so the check never confirms the stop: the attempt goes to the human with the label on
+// the issue, and nothing is issued. The container mode is TestDispatchRecoverConfirmsTheStopByTheContainer.
 func TestDispatchRecoverAndRecheck(t *testing.T) {
 	root := t.TempDir()
 	// GitHub: the label is added and removed, everything else is refused.

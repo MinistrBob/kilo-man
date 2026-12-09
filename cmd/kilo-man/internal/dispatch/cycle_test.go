@@ -418,6 +418,128 @@ func TestCallWithoutConfirmedStopEndsInTheHuman(t *testing.T) {
 	}
 }
 
+func TestFailedFirstCallEndsInTheHuman(t *testing.T) {
+	// Первый вызов developer упал до запуска роли — на стенде так закончилась неудачная подготовка
+	// worktree: вызов остановлен с причиной и без сессии. Повторный шаг упал бы так же, поэтому
+	// попытка идёт к человеку с причиной вызова, а не ждёт PR, которого никто не откроет.
+	const cause = "подготовка worktree не удалась: clone: exit status 128"
+	t.Run("failure before the role started", func(t *testing.T) {
+		f := newFixture(t, 0)
+		ctx := context.Background()
+		f.roles.failed, f.roles.bare = cause, true
+		f.openPull(headA) // even with the pull request there, the failed call goes to the human
+
+		result := f.step()
+		if result.Stage != store.StageNeedsHuman || result.SHA != "" || !strings.Contains(result.Reason, cause) ||
+			!strings.Contains(result.Reason, "вызов developer первой выдачи") {
+			t.Errorf("Step() = %+v; want needs-human с причиной вызова", result)
+		}
+		f.expectStage(store.StageNeedsHuman, "", cause)
+		call := f.roles.calls[0]
+		last := events(t, f)
+		if entry := last[len(last)-1]; entry.Stage != store.StageNeedsHuman || entry.CallID != call.ID ||
+			entry.Role != runner.RoleDeveloper || entry.Reason != result.Reason {
+			t.Errorf("запись в журнале = %+v; want needs-human с вызовом %d и причиной", entry, call.ID)
+		}
+		if len(f.gh.labeled) != 1 || f.gh.labeled[0] != 11 || len(f.gh.labels) != 1 ||
+			f.gh.labels[0] != store.LabelNeedsHuman {
+			t.Errorf("метки = %v %v; want %s на issue 11", f.gh.labeled, f.gh.labels, store.LabelNeedsHuman)
+		}
+		// Повторные шаги ничего не выдают; сверка не считает ожидание неподтверждённой остановкой.
+		if again := f.step(); again != result || len(f.roles.commands) != 1 {
+			t.Errorf("повторный Step() = %+v, команд %d; want тот же результат без новой выдачи",
+				again, len(f.roles.commands))
+		}
+		if _, err := f.d.Recheck(ctx, f.task.ID); !errors.Is(err, ErrNoInterruptedCall) {
+			t.Errorf("Recheck() error = %v; want %v: ожидание по причине вызова — не неподтверждённая остановка",
+				err, ErrNoInterruptedCall)
+		}
+	})
+
+	t.Run("failure after the role started", func(t *testing.T) {
+		// Вызов с сессией и причиной — не сбой до запуска роли: попытка ждёт PR, как прежде.
+		f := newFixture(t, 0)
+		f.roles.failed = cause
+		result := f.step()
+		if result.Stage != store.StageWaitingPR || !strings.Contains(result.Reason, "не найден") || len(f.gh.labels) != 0 {
+			t.Errorf("Step() = %+v, метки %v; want ожидание PR без метки", result, f.gh.labels)
+		}
+	})
+}
+
+func TestFailedFirstCallIsRecognizedWhenTheStepDidNotReachTheHuman(t *testing.T) {
+	// Первый вызов упал до запуска роли, а переход к человеку не завершился: GitHub отказал на
+	// метке либо процесс оборван между концом вызова и записью. Попытка осталась в developing
+	// без записи о вызове, и повторный шаг находит вызов через UnjournaledCall — он должен
+	// снова привести к человеку, а не в ожидание PR, которого никто не откроет.
+	const cause = "подготовка worktree не удалась: clone: exit status 128"
+	for _, tc := range []struct {
+		name    string
+		restart bool
+	}{{"next Step", false}, {"Recover after the process was cut off", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, 0)
+			ctx := context.Background()
+			f.roles.failed, f.roles.bare = cause, true
+			f.gh.labelErr = github.ErrUnavailable
+			if _, err := f.d.Step(ctx, f.task.ID); !errors.Is(err, github.ErrUnavailable) {
+				t.Fatalf("Step() при отказе на метке error = %v; want %v", err, github.ErrUnavailable)
+			}
+			f.expectStage(store.StageDeveloping, "", "")
+			call := f.roles.calls[0]
+			// The label comes before the entries: a refused label leaves no entry at all.
+			if entries, err := f.st.Events(ctx, f.attempt.ID); err == nil && len(entries) != 0 {
+				t.Errorf("записей %d после отказа на метке; want ни одной: метка ставится до записей", len(entries))
+			}
+			f.gh.labelErr = nil
+
+			var result Result
+			if tc.restart {
+				var err error
+				if result, err = f.d.Recover(ctx, f.task.ID); err != nil {
+					t.Fatalf("Recover() error = %v", err)
+				}
+			} else {
+				result = f.step()
+			}
+			if result.Stage != store.StageNeedsHuman || !strings.Contains(result.Reason, cause) {
+				t.Errorf("результат = %+v; want needs-human с причиной вызова", result)
+			}
+			f.expectStage(store.StageNeedsHuman, "", cause)
+			last := events(t, f)
+			if entry := last[len(last)-1]; entry.CallID != call.ID || entry.Role != runner.RoleDeveloper {
+				t.Errorf("запись = %+v; want needs-human с вызовом %d роли developer", entry, call.ID)
+			}
+			if len(f.gh.labeled) != 1 || len(f.gh.labels) != 1 || f.gh.labels[0] != store.LabelNeedsHuman {
+				t.Errorf("метки = %v %v; want %s", f.gh.labeled, f.gh.labels, store.LabelNeedsHuman)
+			}
+			if len(f.roles.commands) != 1 {
+				t.Errorf("команд %d; want 1: повторной выдачи нет", len(f.roles.commands))
+			}
+		})
+	}
+
+	t.Run("call confirmed by a check after a restart is not a failure before the start", func(t *testing.T) {
+		// Вызов, оборванный перезапуском и подтверждённый сверкой, тоже без сессии, но его
+		// причина заканчивается подтверждением сверки: попытка ищет PR, а не идёт к человеку.
+		f := newFixture(t, 0)
+		ctx := context.Background()
+		f.roles.failed, f.roles.bare = "исполнитель не знает вызова; "+runner.ConfirmedStop+
+			"контейнер вызова kilo-man-call-1 не работает", true
+		f.gh.headErr = github.ErrUnavailable
+		if _, err := f.d.Step(ctx, f.task.ID); !errors.Is(err, github.ErrUnavailable) {
+			t.Fatalf("Step() при отказе GitHub error = %v; want %v", err, github.ErrUnavailable)
+		}
+		f.gh.headErr = nil
+		result, err := f.d.Recover(ctx, f.task.ID)
+		if err != nil || result.Stage != store.StageWaitingPR || !strings.Contains(result.Reason, "прерван перезапуском КМ") ||
+			!strings.Contains(result.Reason, "не найден") || len(f.gh.labels) != 0 {
+			t.Errorf("Recover() = %+v, %v, метки %v; want waiting-pr без метки: вызов не правилится как сбой до запуска",
+				result, err, f.gh.labels)
+		}
+	})
+}
+
 func TestHistoryLinksBothCommitsRolesAndStagesOfOneAttempt(t *testing.T) {
 	f := newFixture(t, 0)
 	ctx := context.Background()

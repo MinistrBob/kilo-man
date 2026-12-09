@@ -8,8 +8,81 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 )
+
+// TestClientSendsTheTokenOfTheCoordinator runs the client against GitHub that refuses every
+// request without the right Authorization, for reading and for writing alike.
+func TestClientSendsTheTokenOfTheCoordinator(t *testing.T) {
+	const token = "secret-example"
+	var authorization []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authorization = append(authorization, r.Header.Get("Authorization"))
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			w.WriteHeader(http.StatusUnauthorized)
+			io.WriteString(w, `{"message":"Bad credentials"}`)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			io.WriteString(w, `{"name":"develop","commit":{"sha":"cccc0000"}}`)
+		case http.MethodPut:
+			io.WriteString(w, `{"sha":"dddd0000","merged":true}`)
+		case http.MethodDelete:
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			io.WriteString(w, `[]`)
+		}
+	}))
+	defer server.Close()
+	ctx := context.Background()
+
+	client := NewClient(server.URL, server.Client()).WithToken(token)
+	if _, err := client.BranchHead(ctx, "example/tp", "develop"); err != nil {
+		t.Errorf("BranchHead() с токеном error = %v; want чтение разрешено", err)
+	}
+	if err := client.AddLabels(ctx, "example/tp", 11, []string{"status:needs-human"}); err != nil {
+		t.Errorf("AddLabels() с токеном error = %v; want запись разрешена", err)
+	}
+	if err := client.RemoveLabels(ctx, "example/tp", 11, []string{"status:needs-human"}); err != nil {
+		t.Errorf("RemoveLabels() с токеном error = %v; want запись разрешена", err)
+	}
+	if sha, err := client.Merge(ctx, "example/tp", 7, "bbbb0000", "squash"); err != nil || sha != "dddd0000" {
+		t.Errorf("Merge() с токеном = %q, %v; want коммит мержа dddd0000", sha, err)
+	}
+	if len(authorization) != 4 {
+		t.Errorf("запросов %d, Authorization %q; want 4 запроса", len(authorization), authorization)
+	}
+	for i, got := range authorization {
+		if got != "Bearer "+token {
+			t.Errorf("запрос %d с Authorization %q; want Bearer с токеном координатора", i+1, got)
+		}
+	}
+
+	// Without the token the request carries no Authorization, and GitHub refuses it.
+	authorization = nil
+	err := NewClient(server.URL, server.Client()).AddLabels(ctx, "example/tp", 11, []string{"status:needs-human"})
+	if !errors.Is(err, ErrUnauthorized) || len(authorization) != 1 || authorization[0] != "" {
+		t.Errorf("AddLabels() без токена = %v, Authorization %q; want %v и запрос без заголовка",
+			err, authorization, ErrUnauthorized)
+	}
+	// The token stays out of the errors: of the refusal and of a GitHub that cannot be reached.
+	refusing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		io.WriteString(w, `{"message":"Must have admin rights to Repository."}`)
+	}))
+	defer refusing.Close()
+	if _, err := NewClient(refusing.URL, refusing.Client()).WithToken(token).Issue(ctx, "example/tp", 7); !errors.Is(err, ErrUnauthorized) ||
+		strings.Contains(err.Error(), token) {
+		t.Errorf("Issue() при отказе = %v; want %v без токена в тексте", err, ErrUnauthorized)
+	}
+	unreachable := NewClient("http://127.0.0.1:1", server.Client()).WithToken(token)
+	if _, err := unreachable.Issue(ctx, "example/tp", 7); !errors.Is(err, ErrUnavailable) ||
+		strings.Contains(err.Error(), token) {
+		t.Errorf("Issue() при недоступном GitHub = %v; want %v без токена в тексте", err, ErrUnavailable)
+	}
+}
 
 func TestAddLabels(t *testing.T) {
 	tests := []struct {

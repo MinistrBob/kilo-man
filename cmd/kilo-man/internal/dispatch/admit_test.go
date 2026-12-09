@@ -361,6 +361,69 @@ func TestAdmitChecksTheEvidenceOfResolvedRemarks(t *testing.T) {
 	})
 }
 
+func TestFixedEvidenceAcceptsTheHeadsShortPrefixAndAReproduction(t *testing.T) {
+	// Стенд повторного ревью: reviewer назвал короткий SHA исправления и команды воспроизведения
+	// — `git show`, `git diff`, ссылка на запуск CI, — а допуск ждал имя теста или полный SHA.
+	for _, tc := range []struct {
+		name, scenario string
+		head           string
+		closed         bool
+	}{
+		{"short prefix of the current HEAD", "исправление в " + headB[:8], headB, true},
+		{"seven digits are enough", "исправление в " + headB[:7], headB, true},
+		{"six digits are too few", "исправление в " + headB[:6], headB, false},
+		{"short prefix of another commit", "исправление в " + headB[:8], headA, false},
+		{"full SHA", "исправление в " + headB, headB, true},
+		{"git show", "git show " + headB[:8] + " убирает второй вызов", headB, true},
+		{"git diff", "разница с базой: git diff origin/develop...HEAD", headB, true},
+		{"go test with -run", "go test ./... -run TestSecond", headB, true},
+		{"make check", "make check проходит", headB, true},
+		{"CI run link", "обязательный CI прошёл: https://github.com/example/tp/actions/runs/4799", headB, true},
+		{"CI job link", "https://github.com/example/tp/actions/runs/4799/job/147208805546 — success", headB, true},
+		{"only words", "исправлено", headB, false},
+		{"only a mention of a test", "тест добавлен", headB, false},
+		{"a link that is not CI", "см. https://github.com/example/tp/pull/7#issuecomment-21", headB, false},
+		{"another git command", "git status чист", headB, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, _ := outcome(Remark{Status: Fixed, Scenario: tc.scenario}, tc.head)
+			if closed := status == Fixed; closed != tc.closed {
+				t.Errorf("outcome(FIXED %q) на %s = %s; want закрыт %v", tc.scenario, tc.head[:7], status, tc.closed)
+			}
+		})
+	}
+
+	// Допуск: пункт закрыт коротким префиксом HEAD с командой воспроизведения — мерж допускается.
+	f := newFixture(t, 0)
+	item := commentA + "#1 | FIXED | git show " + headB[:8] + " убирает второй вызов"
+	if result := f.reviewedOn(headB, commentB, item); result.Stage != store.StageReviewed {
+		t.Fatalf("Step() = %+v; want reviewed: FIXED с коротким SHA текущего HEAD закрывает пункт", result)
+	}
+	if got := f.admit(); !got.Admitted || got.Expected != headB || len(got.Reasons) != 0 {
+		t.Errorf("Admit() = %+v; want допустим на %s без причин", got, headB)
+	}
+
+	// Короткий префикс чужого коммита пункт не закрывает: попытка идёт в доработку, допуск удержан.
+	f = newFixture(t, 0)
+	item = commentA + "#1 | FIXED | исправление в " + headA[:8] + " перенесено"
+	if result := f.reviewedOn(headB, commentB, item); result.Stage != store.StageRework {
+		t.Fatalf("Step() = %+v; want rework: префикс чужого SHA — не свидетельство на текущем HEAD", result)
+	}
+	if got := f.admit(); got.Admitted || joined(got) != "открытый пункт "+commentA+"#1" {
+		t.Errorf("Admit() = %+v; want удержан открытым пунктом %s#1", got, commentA)
+	}
+
+	// Сообщение reviewer требует полный SHA головного коммита в свидетельстве FIXED.
+	message := reviewMessage(store.Task{Number: 11, Title: "Т", Body: "критерий"}, store.PullRequest{Number: 7,
+		URL: prURL, BaseBranch: base}, headB, Config{Reviewer: reviewer})
+	for _, want := range []string{"полный SHA головного коммита PR", "имя теста или команду воспроизведения",
+		"для FIXED — полный SHA головного коммита PR"} {
+		if !strings.Contains(message, want) {
+			t.Errorf("сообщение reviewer не содержит %q:\n%s", want, message)
+		}
+	}
+}
+
 func TestAdmitHoldsTheMergeWhenAHistoryIsUnavailable(t *testing.T) {
 	t.Run("remarks", func(t *testing.T) {
 		f := newFixture(t, 0)

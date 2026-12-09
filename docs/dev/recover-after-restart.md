@@ -1,9 +1,11 @@
 # Сверка после перезапуска судит о вызове по записям вызовов, а не только по журналу
 
 Компоненты и пути: Диспетчер — `cmd/kilo-man/internal/dispatch/recover.go` (`Recover`, `Recheck`,
-`unsettled`, `waitedCall`), `dispatch.go` (`Step`, `unverifiedReview`, `unentered`, `rework`);
+`unsettled`, `waitedCall`, `settle`), `dispatch.go` (`Step`, `unverifiedReview`, `unentered`, `rework`);
 хранилище — `cmd/kilo-man/internal/store/history.go` (`Interrupt`, `Resume`, `PendingResume`,
-`UnjournaledCall`, вид записей журнала `kind`).
+`UnjournaledCall`, вид записей журнала `kind`); исполнитель ролей — `cmd/kilo-man/main.go`
+(`buildCalls`, `callsOf`, `runDispatch`) и `cmd/kilo-man/internal/runner/container_calls.go`
+(`Recheck`, `ErrNoContainer`, `ErrRoleRunning`, `ErrExecutorNotReady`).
 
 ## Что случилось
 

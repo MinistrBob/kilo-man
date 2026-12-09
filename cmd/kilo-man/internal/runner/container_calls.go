@@ -473,6 +473,11 @@ func withoutWaiting(part string) string {
 // unconfirmed. The verdict ends the reason, so a repeated check can replace it.
 const unconfirmedLead = "остановка не подтверждена: "
 
+// ConfirmedStop closes the reason of a call whose stop a check confirmed: what kept the call
+// waiting stays in the text, followed by the verdict of the coordinator. The dispatcher reads
+// it to tell a call cut off by a restart from one that failed before the role started.
+const ConfirmedStop = "остановка подтверждена: "
+
 // unknownReason is the reason of a call whose stop stays unconfirmed: what was reported comes
 // first, the verdict of the coordinator ends it, and the task waits for a human.
 func unknownReason(verdict string, parts ...string) string {
