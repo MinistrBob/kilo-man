@@ -180,6 +180,10 @@ type fakeRoles struct {
 	unknown       bool
 	nextOutput    string
 	afterCall     func(call store.Call)
+	// failed ends the next call stopped with this error; bare also takes its session away, as a
+	// failure before the role started does.
+	failed string
+	bare   bool
 }
 
 func (f *fakeRoles) Assign(ctx context.Context, taskID int64, path, branch string) (store.Workspace, error) {

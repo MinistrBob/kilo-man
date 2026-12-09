@@ -37,7 +37,7 @@ func (d *Dispatcher) Recover(ctx context.Context, taskID int64) (Result, error) 
 	case check:
 		return d.settle(ctx, attempt, call)
 	}
-	return d.settled(ctx, attempt, recovery{call: call})
+	return d.settled(ctx, attempt, recovery{call: call, restarted: true})
 }
 
 // Recheck repeats the check of Recover on request of the operator, for an attempt that waits
@@ -61,18 +61,21 @@ func (d *Dispatcher) Recheck(ctx context.Context, taskID int64) (Result, error) 
 	case check:
 		return d.settle(ctx, attempt, call)
 	}
-	return d.settled(ctx, attempt, recovery{call: call})
+	return d.settled(ctx, attempt, recovery{call: call, restarted: true})
 }
 
 // recovery is what the settled check knows about the call of the attempt: the call as the store
 // keeps it; whether the journal already names its interruption, as for an attempt that comes
-// back from the wait for the human; and whether this very check confirmed the stop of the call.
-// Without checked the call ended before, and the step that followed it failed before it saved
-// the entry: nothing says the restart cut the call off.
+// back from the wait for the human; whether this very check confirmed the stop of the call; and
+// whether the check runs after a restart of the coordinator, as Recover and Recheck do. Without
+// checked the call ended before and nothing says the restart cut it off: after a restart another
+// process of the coordinator confirmed its stop, and in a plain Step the call ended and the
+// step that followed it failed before it saved the entry.
 type recovery struct {
-	call     store.Call
-	recorded bool
-	checked  bool
+	call      store.Call
+	recorded  bool
+	checked   bool
+	restarted bool
 }
 
 // unsettled returns the call of the attempt the journal does not tell the end of. check says
@@ -249,8 +252,13 @@ func (d *Dispatcher) toHuman(ctx context.Context, attempt store.Attempt, call st
 
 // recoveredDeveloping settles the interrupted first call of the developer: GitHub names the
 // pull request of the branch of the task and the commit of the working branch, and the attempt
-// waits for its checks or for the pull request itself.
+// waits for its checks or for the pull request itself. A first call that failed before the role
+// started goes to the human instead, as on the step that saw it: that step may have failed on
+// the label or have been cut off before the entry, and the call is found here without one.
 func (d *Dispatcher) recoveredDeveloping(ctx context.Context, attempt store.Attempt, r recovery) (Result, error) {
+	if !r.checked && failedBeforeStart(r.call) {
+		return d.failedFirstCall(ctx, attempt, r.call)
+	}
 	pull, err := d.github.PullRequestByHead(ctx, d.config.Repo, d.config.Branch, d.config.Base)
 	if err != nil && !errors.Is(err, github.ErrNotFound) {
 		return Result{}, err
@@ -269,9 +277,9 @@ func (d *Dispatcher) recoveredDeveloping(ctx context.Context, attempt store.Atte
 		return Result{}, err
 	}
 	if errors.Is(err, github.ErrNotFound) {
-		lead := "вызов developer первой выдачи прерван перезапуском КМ"
-		if !r.checked {
-			lead = "шаг повторён после сбоя: вызов developer первой выдачи"
+		lead := "шаг повторён после сбоя: вызов developer первой выдачи"
+		if r.cutOffByRestart() {
+			lead = "вызов developer первой выдачи прерван перезапуском КМ"
 		}
 		reason := lead + ", PR с веткой " + d.config.Branch + " в " + d.config.Base + " не найден"
 		if _, err := d.setStage(ctx, attempt, store.StageWaitingPR, reason, r.call); err != nil {
@@ -401,7 +409,7 @@ func (d *Dispatcher) recoveredReviewing(ctx context.Context, attempt store.Attem
 		return d.applyVerdict(ctx, attempt, pull, call, check, unlabel)
 	}
 	lead := "вызов reviewer без записи в журнале: шаг повторён после сбоя, вердикта нет"
-	if r.checked {
+	if r.cutOffByRestart() {
 		lead = "вызов reviewer прерван перезапуском КМ, вердикта нет"
 	}
 	return d.reviewWait(ctx, attempt, fmt.Sprintf("%s: %s", lead, check.reason))
@@ -409,18 +417,29 @@ func (d *Dispatcher) recoveredReviewing(ctx context.Context, attempt store.Attem
 
 // cutOff names what became of the call in the journal. When this very check confirmed the stop
 // of the process of the call, the restart of the coordinator cut the call off: what names the
-// call and verb its form of "interrupted". Otherwise the call ended before, and the step that
-// followed it failed before it saved the entry: nothing says the restart cut it off. The tail,
-// when given, says what becomes of the work of the call.
+// call and verb its form of "interrupted". When the check runs after a restart and found the
+// call stopped already, another process of the coordinator confirmed its stop after the restart
+// cut the call off, and the entry says so. Otherwise the call ended before, and the step that
+// followed it failed before it saved the entry, as a plain Step sees it: nothing says a restart
+// cut it off. The tail, when given, says what becomes of the work of the call.
 func (d *Dispatcher) cutOff(what, verb string, r recovery, tail ...string) string {
 	cause := what + " без записи в журнале: шаг повторён после сбоя"
-	if r.checked {
+	switch {
+	case r.checked:
 		cause = what + " " + verb + " перезапуском КМ: остановка подтверждена сверкой"
+	case r.restarted:
+		cause = what + " " + verb + " перезапуском КМ: остановка подтверждена сверкой (другим процессом КМ)"
 	}
 	if len(tail) > 0 {
 		return cause + ", " + tail[0]
 	}
 	return cause
+}
+
+// cutOffByRestart says the restart of the coordinator cut the call off: this very check
+// confirmed its stop, or the check after the restart found it stopped by another process.
+func (r recovery) cutOffByRestart() bool {
+	return r.checked || r.restarted
 }
 
 // reviewWait keeps the attempt waiting for the start of a new call of the reviewer on the

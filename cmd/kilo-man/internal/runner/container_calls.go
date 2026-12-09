@@ -183,7 +183,7 @@ func (c *Calls) settle(ctx context.Context, callID int64, reported CallState, co
 		// The role ended and said how: its word stands, whatever troubled the coordinator after it.
 		call.State, call.Err = store.CallStopped, reported.Error
 	case informed:
-		call.State, call.Err = store.CallStopped, text(withoutWaiting(reported.Error), notes, "остановка подтверждена: "+verdict)
+		call.State, call.Err = store.CallStopped, text(withoutWaiting(reported.Error), notes, ConfirmedStop+verdict)
 	case call.State == store.CallActive && (call.Session != "" || call.Output != "" || call.Err != ""):
 		// The report of the executor is in the record already, with or without a session and a
 		// log: a role that ended before its process leaves only its reason, and while the call
@@ -191,10 +191,10 @@ func (c *Calls) settle(ctx context.Context, callID int64, reported CallState, co
 		// confirmation adds nothing to it.
 		call.State = store.CallStopped
 	case call.State == store.CallActive:
-		call.State, call.Err = store.CallStopped, text(notes, "остановка подтверждена: "+verdict)
+		call.State, call.Err = store.CallStopped, text(notes, ConfirmedStop+verdict)
 	default:
 		// The call was unknown: the reason that kept it waiting stays, followed by the confirmation.
-		call.State, call.Err = store.CallStopped, text(withoutWaiting(call.Err), "остановка подтверждена: "+verdict)
+		call.State, call.Err = store.CallStopped, text(withoutWaiting(call.Err), ConfirmedStop+verdict)
 	}
 	if _, err := c.store.SettleCall(ctx, call); err != nil {
 		return call, err
@@ -453,6 +453,11 @@ func (c *Calls) Recheck(ctx context.Context, call store.Call) (store.Call, error
 	return settled, nil
 }
 
+// ConfirmedStop closes the reason of a call whose stop a check confirmed: what kept the call
+// waiting stays in the text, followed by the verdict of the coordinator. The dispatcher reads
+// it to tell a call cut off by a restart from one that failed before the role started.
+const ConfirmedStop = "остановка подтверждена: "
+
 // text joins the parts that are not empty.
 func text(parts ...string) string {
 	var kept []string
@@ -472,11 +477,6 @@ func withoutWaiting(part string) string {
 // unconfirmedLead opens the verdict of the coordinator in the reason of a call that stays
 // unconfirmed. The verdict ends the reason, so a repeated check can replace it.
 const unconfirmedLead = "остановка не подтверждена: "
-
-// ConfirmedStop closes the reason of a call whose stop a check confirmed: what kept the call
-// waiting stays in the text, followed by the verdict of the coordinator. The dispatcher reads
-// it to tell a call cut off by a restart from one that failed before the role started.
-const ConfirmedStop = "остановка подтверждена: "
 
 // unknownReason is the reason of a call whose stop stays unconfirmed: what was reported comes
 // first, the verdict of the coordinator ends it, and the task waits for a human.
