@@ -581,10 +581,15 @@ func TestRecoverCallsTheReviewerAgainWithoutAVerdict(t *testing.T) {
 			if fresh := f.roles.calls[1]; fresh.ID == cutOff.ID || fresh.Role != runner.RoleReviewer {
 				t.Errorf("новый вызов = %+v; want вызов, отличный от прерванного %d", fresh, cutOff.ID)
 			}
-			// Повторный шаг сверяет новый вызов, а не запускает третьего reviewer.
-			if got := f.step(); got.Stage != store.StageReviewing || len(f.roles.commands) != 2 {
-				t.Errorf("повторный Step() = %+v, команд %d; want сверка нового вызова без ещё одного reviewer",
-					got, len(f.roles.commands))
+			// Повторный шаг: вызов без вердикта — не ревью. Ту же запись он не повторяет, а запускает
+			// нового reviewer на том же HEAD (#46).
+			if got := f.step(); got.Stage != store.StageReviewing || got.SHA != headA ||
+				len(f.roles.commands) != 3 || f.roles.commands[2].Role != runner.RoleReviewer ||
+				!strings.Contains(f.roles.commands[2].Message, "HEAD: "+headA) {
+				t.Errorf("повторный Step() = %+v, команды %q; want новый reviewer на %s", got, f.rolesOfCommands(), headA)
+			}
+			if got := unconfirmedReviews(t, f); len(got) != 2 || got[0].CallID == got[1].CallID {
+				t.Errorf("записи без вердикта = %+v; want по одной записи на каждый из двух вызовов", got)
 			}
 		})
 	}
@@ -642,13 +647,20 @@ func TestReviewCallWithoutAJournalEntryIsCheckedBeforeANewReviewer(t *testing.T)
 		if roles := f.rolesOfCommands(); strings.Join(roles, " ") != "developer" {
 			t.Errorf("роли = %q; want второй reviewer не запускается вслепую", roles)
 		}
-		if again := f.step(); again != result || len(f.roles.commands) != 1 {
-			t.Errorf("повторный Step() = %+v, команд %d; want тот же вызов сверяется без нового reviewer",
-				again, len(f.roles.commands))
+		// Повторный шаг не повторяет ту же запись: вердикт по-прежнему не подтверждён, и на том же
+		// HEAD вызывается новый reviewer (#46).
+		again := f.step()
+		if again.Stage != store.StageReviewing || again.SHA != headA ||
+			!strings.Contains(again.Reason, "не подтверждён") || len(f.roles.commands) != 2 ||
+			f.roles.commands[1].Role != runner.RoleReviewer ||
+			!strings.Contains(f.roles.commands[1].Message, "HEAD: "+headA) {
+			t.Fatalf("повторный Step() = %+v, команды %q; want новый reviewer на %s", again, f.rolesOfCommands(), headA)
 		}
-		last := events(t, f)
-		if last[len(last)-1].CallID != lost.ID {
-			t.Errorf("журнал в конце = %+v; want запись с вызовом %d", last, lost.ID)
+		fresh := f.roles.calls[len(f.roles.calls)-1]
+		last := unconfirmedReviews(t, f)
+		if len(last) != 2 || last[0].CallID != lost.ID || last[1].CallID != fresh.ID {
+			t.Errorf("записи без вердикта = %+v; want по одной записи о вызове без записи %d и новом вызове %d",
+				last, lost.ID, fresh.ID)
 		}
 	})
 }
