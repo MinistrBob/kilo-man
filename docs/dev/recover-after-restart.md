@@ -4,10 +4,11 @@
 `unsettled`, `waitedCall`, `settle`), `dispatch.go` (`Step`, `failedBeforeStart`, `failedFirstCall`,
 `unverifiedReview`, `unentered`, `rework`); хранилище — `cmd/kilo-man/internal/store/history.go`
 (`Interrupt`, `Resume`, `PendingResume`, `UnjournaledCall`, `migrate`, вид записей журнала `kind`) и
-`store.go` (`Call`, `SettleCall`, `PostCall`, время сверки `stop_checked_at`, время передачи
-`posted_at`); исполнитель ролей — `cmd/kilo-man/main.go` (`buildCalls`, `callsOf`, `runDispatch`) и
-`cmd/kilo-man/internal/runner/container_calls.go` (`callInContainer`, `askExecutor`, `settle`,
-`Recheck`, `ConfirmedStop`, `ErrNoContainer`, `ErrRoleRunning`, `ErrExecutorNotReady`).
+`store.go` (`Call`, `SettleCall`, `PostCall`, `SaveCallReport`, время сверки `stop_checked_at`,
+время передачи `posted_at`, время отчёта `reported_at`); исполнитель ролей —
+`cmd/kilo-man/main.go` (`buildCalls`, `callsOf`, `runDispatch`) и
+`cmd/kilo-man/internal/runner/container_calls.go` (`callInContainer`, `askExecutor`, `learn`,
+`settle`, `Recheck`, `ConfirmedStop`, `ErrNoContainer`, `ErrRoleRunning`, `ErrExecutorNotReady`).
 
 ## Что случилось
 
@@ -104,7 +105,8 @@
    `CallUnknown`): свежий `active` вызов попадает в окно запуска, и осмотр не состоится.
 7. Правило неудачного первого вызова (A2 стенда) живёт в двух местах и читает запись вызова, а
    не текст причины и не то, кто подтвердил остановку. `develop()` видит вызов, упавший до
-   запуска роли (`stopped`, причина, без сессии, не передан исполнителю — `failedBeforeStart`), и
+   запуска роли (`stopped`, причина, без сессии; не передан исполнителю или исполнитель сам
+   отчитался о конце — `failedBeforeStart`), и
    ведёт попытку в `needs-human`; но метка ставится до записей, и при отказе `AddLabels` (или
    обрыве процесса после конца вызова) записи о вызове нет. Повторный `Step`, `--recover` и
    `--recheck` находят тот же вызов — через `UnjournaledCall`, если он уже остановлен, или через
@@ -115,7 +117,7 @@
    Попытка, уже ждущая человека из-за неподтверждённой остановки, метку не ставит повторно
    (`failedFirstCall` при `recorded`): в журнале меняется только причина. Отличие от `toHuman`
    (неподтверждённая остановка): там признак хранится в состоянии вызова, и повторный шаг снова
-   приходит в `settle`; здесь признак — форма записи вызова и время передачи исполнителю в ней.
+   приходит в `settle`; здесь признак — форма записи вызова и то, что она говорит об исполнителе.
    - Почему не текст причины. В контейнерном режиме вызов, упавший до запуска роли (Docker не
      создал или не запустил контейнер, исполнитель не ответил или не принял вызов), записывает
      сам запуск `callInContainer`: он останавливает контейнер и осмотром подтверждает остановку,
@@ -131,34 +133,47 @@
      на метке также `--recover` и следующий шаг, возвращали попытку в `waiting-pr` со снятой
      меткой и записью о прерывании перезапуском, хотя перезапуска не было (замечание 2 раунда 1
      PR #44). Подтверждение остановки ничего не говорит о том, запускалась ли роль.
-   - Способ. Решает `calls.posted_at` (`store.Call.PostedAt`) — время передачи вызова
-     исполнителю; пусто — исполнитель вызова не получал, значит роль не могла запуститься. Его
-     пишет `askExecutor` через `PostCall` сразу после успешного `executor.Start`, а не после
-     старта контейнера: контейнер может работать, а вызов — не принят. В локальном режиме
-     исполнителя нет, и время не ставится никогда. `failedBeforeStart` = `stopped` ∧ есть
-     причина ∧ нет сессии ∧ `PostedAt` пусто, кто бы ни подтвердил остановку. Если записать
-     передачу не удалось, запуск завершает вызов с причиной «передача вызова исполнителю не
-     записана: …» — контейнер останавливается, как при любом другом сбое запуска.
-   - Что остаётся на прежнем пути. Вызов, переданный исполнителю и конченный без сессии —
-     исполнитель потерял его или исчез до конца, либо перезапуск КМ оборвал его: роль могла
-     поработать. Прямой шаг ищет PR; после сверки пишется одна запись о прерывании, метка
-     снимается, повторной выдачи нет. Успешный вызов и вызов с сессией — тоже. Сессия попадает в
-     запись, только если исполнитель отчитался, поэтому «роль работала» шире, чем «есть сессия».
+   - Почему не одна передача. Доработка 1 читала только время передачи, и вызов, который
+     исполнитель принял и сам остановил до того, как роль дала сессию, стал уходить в
+     `waiting-pr`: подготовка внутри исполнителя упала до процесса (`executor.go`, `run`) либо CLI
+     кончился без единого события сессии — исполнитель отчитался `stopped` с причиной, без
+     сессии и без лога. Роль ничего не дала, повторный шаг упадёт так же, PR никто не откроет —
+     такой вызов идёт к человеку, как на `4b09dc8` (замечание 3 раунда 2 PR #44). Передача сама
+     по себе говорит лишь, что роль могла запуститься.
+   - Способ. Решает запись вызова, в ней два времени. `calls.posted_at` (`store.Call.PostedAt`) —
+     время передачи вызова исполнителю: его пишет `askExecutor` через `PostCall` сразу после
+     успешного `executor.Start`, а не после старта контейнера (контейнер может работать, а вызов
+     — не принят); пусто — исполнитель вызова не получал. `calls.reported_at`
+     (`store.Call.ReportedAt`) — время отчёта исполнителя о конце, с сессией или без: его пишет
+     `SaveCallReport` из `learn`; пусто — исполнитель не отчитался. `failedBeforeStart` =
+     `stopped` ∧ есть причина ∧ нет сессии ∧ (`PostedAt` пусто ∨ `ReportedAt` стоит), кто бы ни
+     подтвердил остановку: роль не могла запуститься либо исполнитель сам сказал, что она
+     кончилась без сессии. В локальном режиме обоих времён нет никогда, и правило равно
+     `stopped` ∧ причина ∧ без сессии. Если записать передачу не удалось, запуск завершает вызов
+     с причиной «передача вызова исполнителю не записана: …» — контейнер останавливается, как при
+     любом другом сбое запуска; времени передачи в записи нет, и вызов идёт к человеку.
+   - Что остаётся на прежнем пути. Только вызов, переданный исполнителю, о конце которого
+     исполнитель не отчитался: исполнитель потерял вызов (опрос получает 404) или исчез до конца,
+     либо перезапуск КМ оборвал запуск. По записи такого вызова не исключить, что роль
+     поработала: прямой шаг ищет PR, после сверки пишется одна запись о прерывании, метка
+     снимается, повторной выдачи нет. Успешный вызов и вызов с сессией — тоже.
    - Время сверки. `calls.stop_checked_at` (`store.Call.StopCheckedAt`) остаётся в схеме как
      сведения о событии: его ставит только сверка — `--recover`, `--recheck`, сервис
      `coordinator`, `confirm` — через `settle(…, checked = true)` → `SettleCall(ctx, call, true)`,
      одной транзакцией с состоянием `stopped` и только вместе с ним; запуск, сделавший вызов,
      пишет `checked = false`, даже когда сам подтвердил остановку осмотром. Правило его больше
      не читает.
-   - Миграция. Оба столбца — `calls.stop_checked_at` и `calls.posted_at`, `TEXT NOT NULL DEFAULT
-     ''` — добавляются в `migrate` (`history.go`), как прочие столбцы; у прежних записей они
-     пусты: «сверки не было», «исполнитель вызова не получал». Для прежних записей это значит:
-     остановленный вызов developer без сессии с причиной, стоящий без записи в журнале в
-     `developing` или ждущий человека из-за неподтверждённой остановки, идёт к человеку со своей
-     причиной — даже если на самом деле он был передан исполнителю до обновления. Направление
-     безопасное: решает человек. Соединение чтения (`OpenReadonly`, панель) отклоняет прежнюю
-     базу с `ErrSchema`, пока координатор новой версии её не открыл, — как для любого нового
-     столбца.
+   - Миграция. Три столбца — `calls.stop_checked_at`, `calls.posted_at`, `calls.reported_at`,
+     `TEXT NOT NULL DEFAULT ''` — добавляются в `migrate` (`history.go`), как прочие столбцы; у
+     прежних записей они пусты: «сверки не было», «исполнитель вызова не получал и не
+     отчитывался». Для прежних записей правило поэтому срабатывает всякий раз: прежний
+     остановленный вызов developer без сессии с причиной — без записи в журнале в `developing`
+     или ждущий человека из-за неподтверждённой остановки — идёт к человеку со своей причиной,
+     даже если на самом деле он был передан исполнителю, который не отчитался. Направление
+     безопасное: решает человек. Команды продолжить такую попытку нет, поэтому замечание к
+     обновлению — в `docs/deploy.md`, раздел 8. Соединение чтения (`OpenReadonly`, панель)
+     отклоняет прежнюю базу с `ErrSchema`, пока координатор новой версии её не открыл, — как для
+     любого нового столбца.
    - Остаток способа. Между успешной передачей вызова исполнителю и записью `PostCall` проходит
      миллисекунда; запуск, оборванный в ней, оставляет вызов без времени передачи, хотя роль
      могла запуститься. Такой вызов без сессии пойдёт к человеку с причиной — безопасно, но не
@@ -173,17 +188,28 @@
      `TestFailedFirstCallStaysWithTheHumanOnceACheckConfirmedItsStop` (Docker недоступен: сверка
      этой же командой, другим процессом КМ и все три команды без метки — попытка остаётся у
      человека),
-     `TestFirstCallThatReachedTheExecutorKeepsItsWayWithoutASession` (передан исполнителю, без
-     сессии — прежний путь: прямой шаг и сверка из `developing` и из ожидания человека),
+     `TestFirstCallTheExecutorEndedWithoutASessionEndsInTheHuman` (передан ∧ отчёт исполнителя
+     о конце ∧ без сессии ∧ причина: прямой шаг, `Step`, `Recover` и `Recheck` после отказа на
+     метке, сверка после обрыва между отчётом и остановкой),
+     `TestFirstCallWhoseExecutorNeverToldItsEndKeepsItsWay` (контраст: записи, которые запуск
+     пишет для потерянного и исчезнувшего вызова, — прежний путь: прямой шаг и сверка из
+     `developing` и из ожидания человека, с утверждением о виде записи),
      `TestCallOfARoleThatWorkedKeepsItsWayWhateverConfirmedItsStop` (вызов с сессией — как
      прежде). `TestDispatchSendsTheFirstCallFailedBeforeTheStartToTheHuman`,
+     `TestDispatchSendsTheFirstCallTheExecutorEndedBeforeItsProcessToTheHuman` (настоящий
+     исполнитель, обслуженный тестом по адресу из `runner.ExecutorAddress`),
      `TestDispatchRecoverKeepsTheFirstCallThatNeverReachedTheExecutorWithTheHuman` и
      `TestDispatchRecoverConfirmsTheStopByTheContainer` (`cmd/kilo-man/deploy_test.go`,
-     настоящий исполнитель в контейнере через `dispatch`).
+     настоящий исполнитель ролей в контейнере через `dispatch`).
      `TestPostCallKeepsTheTimeTheCallReachedTheExecutor`,
+     `TestSaveCallReportKeepsTheTimeTheExecutorToldTheEnd`,
      `TestSettleCallKeepsTheTimeOfTheCheckThatConfirmedTheStop` и
      `TestDatabaseBeforeTheMarksOfTheCallGetsTheColumns` (`internal/store`).
      `TestContainerCallEndsWhenExecutorRefusesOrVanishes` (четыре причины — без времени
-     передачи), `TestContainerCallRunsThroughExecutorAndRemovesContainer` (время передачи
-     ставится) и `TestRecheckKeepsTheTimeOfItsConfirmation`
-     (`internal/runner/container_calls_test.go`).
+     передачи), `TestContainerCallRunsThroughExecutorAndRemovesContainer`,
+     `TestContainerCallKeepsTheReportOfARoleThatEndedBeforeItsProcess` (время передачи и отчёта
+     ставятся), `TestContainerCallKeepsNoReportWhenTheExecutorLostTheCall`,
+     `TestContainerCallEndsAtOnceWhenTheContainerVanishesDuringThePoll` и
+     `TestContainerCallEndsAfterBoundedSilenceOfTheExecutor` (время передачи без отчёта),
+     `TestContainerCallEndsWhenThePostCannotBeRecorded` (ветка ошибки `PostCall`),
+     `TestRecheckKeepsTheTimeOfItsConfirmation` (`internal/runner/container_calls_test.go`).
