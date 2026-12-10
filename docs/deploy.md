@@ -69,11 +69,12 @@ cp .env.example .env
 Рабочие копии живут в `/work` исполнителя. Клон ТП готовится один раз через шаблон `executor`:
 
 ```sh
-docker compose --profile manual run --rm executor git clone <адрес ТП> /work/tp
-docker compose --profile manual run --rm executor git -C /work/tp branch --list
+docker compose --profile manual run --rm --env-from-file "$KILO_MAN_SECRETS_DIR/executor.env" \
+  --entrypoint git executor clone <адрес ТП> /work/tp
+docker compose --profile manual run --rm --entrypoint git executor -C /work/tp branch --list
 ```
 
-Роли и настройки Kilo CLI кладутся в `KILO_MAN_EXECUTOR_DATA/kilo-config` (в контейнере — `/home/kilo/.config/kilo`), сессии сохраняются в `KILO_MAN_EXECUTOR_DATA/kilo-data`, служебное состояние Kilo — в `KILO_MAN_EXECUTOR_DATA/kilo-state`.
+Роли и настройки Kilo CLI кладутся в `KILO_MAN_EXECUTOR_DATA/kilo-config` (в контейнере — `/home/kilo/.config/kilo`), сессии сохраняются в `KILO_MAN_EXECUTOR_DATA/kilo-data`, служебное состояние Kilo — в `KILO_MAN_EXECUTOR_DATA/kilo-state`. Учётные данные провайдера модели Kilo хранит отдельно от настроек — в `kilo-data/auth.json`: на новом стенде перенеси этот файл (права `600`) вместе с `kilo-config`, иначе роль падает с «Model not found», а попытка остаётся в «Ожидание PR».
 
 ### 5. Запуск
 
@@ -97,7 +98,7 @@ docker compose logs --tail=50 coordinator
   docker compose --profile manual run --rm --entrypoint sh executor -c 'id; ls -l /var/run/docker.sock /data/km; ls /work'
   ```
 
-  Ожидаются uid и gid из `.env` и `No such file or directory` для сокета и `/data/km`. Учётные данные роли контейнер вызова получает только от координатора; шаблон `executor` их не имеет — для ручных проверок добавь `--env-file "$KILO_MAN_SECRETS_DIR/executor.env"` к `docker compose run`.
+  Ожидаются uid и gid из `.env` и `No such file or directory` для сокета и `/data/km`. Учётные данные роли контейнер вызова получает только от координатора; шаблон `executor` их не имеет — для ручных проверок добавь `--env-from-file "$KILO_MAN_SECRETS_DIR/executor.env"` к `docker compose run`.
 - **Внутренняя сеть.** Порты не публикуются: `docker compose ps` не показывает портов, `docker port "$(docker compose ps -q coordinator)"` пуст. Сеть `kilo-man_internal` соединяет только координатор и контейнеры вызовов (`docker network inspect kilo-man_internal`); исходящие соединения исполнителя к GitHub и провайдеру модели остаются.
 - **Ограничение M1.** Внутренний HTTP-интерфейс исполнителя (`:8080`) не аутентифицируется: сеть Compose закрыта снаружи, но доступна с самой ВМ, а при `--slots` больше 1 процессы роли одного вызова достают до исполнителей других вызовов в этой сети. Панель и HTTPS (раздел «Панель владельца») защищают только вход владельца; интерфейс исполнителя остаётся без аутентификации до отдельной задачи.
 
