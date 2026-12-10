@@ -34,6 +34,26 @@ func TestHelp(t *testing.T) {
 	}
 }
 
+// TestUsageListsEveryCommand guards the general text of the usage against a merge that loses a
+// command from it: the merge c5943b6 of PR #38 lost web, and TestHelp did not notice, as it
+// checks only the first line. A new command goes into commands together with its case in run.
+func TestUsageListsEveryCommand(t *testing.T) {
+	commands := []string{
+		"check-spec", "connect", "run", "dispatch", "admit", "merge", "executor", "coordinator", "confirm", "web",
+	}
+	for _, args := range [][]string{nil, {"--help"}, {"-h"}} {
+		var stdout, stderr bytes.Buffer
+		if code := run(args, &stdout, &stderr); code != 0 || stderr.Len() != 0 {
+			t.Fatalf("run(%q) = %d, stderr = %q; want 0 без вывода в stderr", args, code, stderr.String())
+		}
+		for _, command := range commands {
+			if !strings.Contains(stdout.String(), "\nkilo-man "+command+" ") {
+				t.Errorf("run(%q): в общем тексте использования нет команды %s", args, command)
+			}
+		}
+	}
+}
+
 func TestUnknownArgument(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := run([]string{"unknown"}, &stdout, &stderr)
