@@ -654,9 +654,11 @@ func TestFailedFirstCallInTheContainerModeEndsInTheHuman(t *testing.T) {
 	}
 }
 
-// executorFailures are the ways the first call ends after its executor took it, in the container
-// mode: the executor lost the call or vanished before its end, so no session comes into the
-// record. The role may have worked.
+// executorFailures are the records the run writes for the first call whose executor took it and
+// never told how it ended, in the container mode: the executor lost the call (the runner keeps
+// the same kind of record in TestContainerCallKeepsNoReportWhenTheExecutorLostTheCall) or
+// vanished before its end. The run records only its inspection: no session and no report of the
+// executor, and the role may have worked.
 var executorFailures = []struct{ name, cause string }{
 	{name: "executor lost the call", cause: "исполнитель не знает вызова до его конца; " +
 		"остановка подтверждена: контейнер вызова kilo-man-call-1 не работает"},
@@ -664,20 +666,28 @@ var executorFailures = []struct{ name, cause string }{
 		"последний ответ: соединение закрыто; остановка подтверждена: контейнер вызова kilo-man-call-1 не работает"},
 }
 
-func TestFirstCallThatReachedTheExecutorKeepsItsWayWithoutASession(t *testing.T) {
-	// Контраст к вызову, не дошедшему до исполнителя: вызов был передан исполнителю и кончился
-	// без сессии, потому что исполнитель потерял его или исчез до конца. Роль могла поработать,
-	// поэтому это не сбой до её запуска: попытка остаётся на прежнем пути — ищет PR, а после
-	// сверки ждёт его с одной записью о прерывании.
+func TestFirstCallWhoseExecutorNeverToldItsEndKeepsItsWay(t *testing.T) {
+	// Контраст к вызовам, что идут к человеку (не дошёл до исполнителя; исполнитель сам отчитался
+	// о конце без сессии): вызов был передан исполнителю, а исполнитель не отчитался о конце —
+	// потерял его или исчез. По записи такого вызова не исключить, что роль поработала, поэтому
+	// попытка остаётся на прежнем пути — ищет PR, а после сверки ждёт его с одной записью о
+	// прерывании.
 	t.Run("direct step", func(t *testing.T) {
 		for _, failure := range executorFailures {
 			t.Run(failure.name, func(t *testing.T) {
 				f := newFixture(t, 0)
-				f.roles.failed, f.roles.bare, f.roles.posted = failure.cause, true, true
+				f.roles.failed, f.roles.bare, f.roles.posted, f.roles.lost = failure.cause, true, true, true
 				result := f.step()
 				if result.Stage != store.StageWaitingPR || !strings.Contains(result.Reason, "не найден") ||
 					len(f.gh.labels) != 0 {
 					t.Errorf("Step() = %+v, метки %v; want ожидание PR без метки, как прежде", result, f.gh.labels)
+				}
+				// Запись «передан, отчёта исполнителя о конце нет» — не запись вызова, который
+				// исполнитель остановил сам.
+				call := f.roles.calls[0]
+				if stored, err := f.st.Call(context.Background(), call.ID); err != nil || stored.PostedAt.IsZero() ||
+					!stored.ReportedAt.IsZero() || stored.Session != "" {
+					t.Errorf("Call() = %+v, %v; want переданный вызов без отчёта исполнителя и без сессии", stored, err)
 				}
 			})
 		}
@@ -807,6 +817,127 @@ func TestCallOfARoleThatWorkedKeepsItsWayWhateverConfirmedItsStop(t *testing.T) 
 			}
 		}
 	}
+}
+
+// executorEnds are the records the run writes for the first call whose executor took it and told
+// at once how it ended, before any session came, in the container mode: the preparation inside
+// the executor failed before a process, or the CLI ended without a single event of a session.
+var executorEnds = []struct{ name, cause string }{
+	{name: "preparation inside the executor failed", cause: `профиль не предоставляет роль "developer"`},
+	{name: "CLI ended without a session event", cause: "kilo run завершился с кодом возврата 1"},
+}
+
+func TestFirstCallTheExecutorEndedWithoutASessionEndsInTheHuman(t *testing.T) {
+	// Исполнитель принял вызов и сам отчитался о конце — без сессии и с причиной: подготовка внутри
+	// исполнителя упала до процесса либо CLI кончился без единого события сессии. Роль ничего не
+	// дала, повторный шаг упадёт так же, PR никто не откроет: попытка идёт к человеку с причиной
+	// вызова и меткой — на прямом шаге, на повторном шаге, в восстановлении и в сверке, как вызов,
+	// который до исполнителя не дошёл. Запись отличается от записи потерянного вызова только
+	// наличием отчёта исполнителя.
+	t.Run("direct step", func(t *testing.T) {
+		for _, end := range executorEnds {
+			t.Run(end.name, func(t *testing.T) {
+				f := newFixture(t, 0)
+				f.roles.failed, f.roles.bare, f.roles.posted = end.cause, true, true
+				f.openPull(headA) // even with the pull request there, the call goes to the human
+				result := f.step()
+				if result.Stage != store.StageNeedsHuman || result.SHA != "" ||
+					!strings.Contains(result.Reason, end.cause) ||
+					!strings.Contains(result.Reason, "вызов developer первой выдачи") {
+					t.Errorf("Step() = %+v; want needs-human с причиной вызова", result)
+				}
+				f.expectStage(store.StageNeedsHuman, "", end.cause)
+				// Запись «передан, отчёт исполнителя о конце есть, без сессии, с причиной».
+				call := f.roles.calls[0]
+				if stored, err := f.st.Call(context.Background(), call.ID); err != nil || stored.PostedAt.IsZero() ||
+					stored.ReportedAt.IsZero() || stored.Session != "" || stored.Err != end.cause {
+					t.Errorf("Call() = %+v, %v; want переданный вызов с отчётом исполнителя, без сессии и с причиной",
+						stored, err)
+				}
+				last := events(t, f)
+				if entry := last[len(last)-1]; entry.Stage != store.StageNeedsHuman || entry.CallID != call.ID ||
+					entry.Role != runner.RoleDeveloper || entry.Reason != result.Reason {
+					t.Errorf("запись в журнале = %+v; want needs-human с вызовом %d и причиной", entry, call.ID)
+				}
+				if len(f.gh.labeled) != 1 || len(f.gh.labels) != 1 || f.gh.labels[0] != store.LabelNeedsHuman {
+					t.Errorf("метки = %v %v; want %s", f.gh.labeled, f.gh.labels, store.LabelNeedsHuman)
+				}
+				// Повторный шаг и восстановление возвращают то же ожидание, сверка не считает его
+				// ожиданием неподтверждённой остановки.
+				if again := f.step(); again != result || len(f.roles.commands) != 1 {
+					t.Errorf("повторный Step() = %+v, команд %d; want тот же результат без новой выдачи",
+						again, len(f.roles.commands))
+				}
+				if saved, err := f.d.Recover(context.Background(), f.task.ID); err != nil || saved != result {
+					t.Errorf("Recover() = %+v, %v; want сохранённый %+v", saved, err, result)
+				}
+				if _, err := f.d.Recheck(context.Background(), f.task.ID); !errors.Is(err, ErrNoInterruptedCall) {
+					t.Errorf("Recheck() error = %v; want %v: ожидание по причине вызова — не неподтверждённая остановка",
+						err, ErrNoInterruptedCall)
+				}
+			})
+		}
+	})
+
+	// Первый переход к человеку не завершился: GitHub отказал на метке. Повторный шаг,
+	// восстановление и сверка находят тот же вызов и ведут к человеку с причиной и меткой.
+	for _, way := range firstCallWays {
+		t.Run("after the refused label, "+way.name, func(t *testing.T) {
+			f := newFixture(t, 0)
+			ctx := context.Background()
+			f.roles.failed, f.roles.bare, f.roles.posted = executorEnds[0].cause, true, true
+			f.gh.labelErr = github.ErrUnavailable
+			if _, err := f.d.Step(ctx, f.task.ID); !errors.Is(err, github.ErrUnavailable) {
+				t.Fatalf("Step() при отказе на метке error = %v; want %v", err, github.ErrUnavailable)
+			}
+			f.expectStage(store.StageDeveloping, "", "")
+			f.gh.labelErr = nil
+			call := f.roles.calls[0]
+
+			result, err := way.again(f)
+			if err != nil || result.Stage != store.StageNeedsHuman ||
+				!strings.Contains(result.Reason, executorEnds[0].cause) {
+				t.Errorf("%s() = %+v, %v; want needs-human с причиной вызова", way.name, result, err)
+			}
+			f.expectStage(store.StageNeedsHuman, "", executorEnds[0].cause)
+			last := events(t, f)
+			if entry := last[len(last)-1]; entry.Stage != store.StageNeedsHuman || entry.CallID != call.ID ||
+				entry.Role != runner.RoleDeveloper {
+				t.Errorf("запись = %+v; want needs-human с вызовом %d роли developer", entry, call.ID)
+			}
+			if len(f.gh.labeled) != 1 || len(f.gh.labels) != 1 || f.gh.labels[0] != store.LabelNeedsHuman {
+				t.Errorf("метки = %v %v; want %s", f.gh.labeled, f.gh.labels, store.LabelNeedsHuman)
+			}
+			if len(f.roles.commands) != 1 || f.interruptions(call.ID) != 0 {
+				t.Errorf("команд %d, записей о прерывании %d; want 1 и 0: выдачи и перезапуска не было",
+					len(f.roles.commands), f.interruptions(call.ID))
+			}
+		})
+	}
+
+	// Перезапуск оборвал запуск между отчётом исполнителя и записью остановки: отчёт уже в записи,
+	// остановку подтверждает сверка — вызов тоже идёт к человеку.
+	t.Run("confirmed by this very check once the report is in the record", func(t *testing.T) {
+		f := newFixture(t, 0)
+		ctx := context.Background()
+		call := f.interrupt(runner.RoleDeveloper)
+		if err := f.st.PostCall(ctx, call.ID); err != nil {
+			t.Fatalf("PostCall() error = %v", err)
+		}
+		report := call
+		report.Err = executorEnds[0].cause
+		if written, err := f.st.SaveCallReport(ctx, report); err != nil || !written {
+			t.Fatalf("SaveCallReport() = %t, %v; want записан", written, err)
+		}
+		result, err := f.d.Recover(ctx, f.task.ID)
+		if err != nil || result.Stage != store.StageNeedsHuman ||
+			!strings.Contains(result.Reason, executorEnds[0].cause) || len(f.gh.labels) != 1 ||
+			len(f.roles.commands) != 0 || f.interruptions(call.ID) != 0 {
+			t.Errorf("Recover() = %+v, %v, метки %v, команд %d, записей о прерывании %d; "+
+				"want needs-human с причиной вызова, меткой, без выдачи и записи о прерывании",
+				result, err, f.gh.labels, len(f.roles.commands), f.interruptions(call.ID))
+		}
+	})
 }
 
 // dockerDown is the record of the first call while Docker is not reached: the run could neither

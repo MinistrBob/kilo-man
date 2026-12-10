@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1192,6 +1193,83 @@ func TestStartWindowCoversTheWorstStartOfTheRun(t *testing.T) {
 	}
 }
 
+// The three calls below differ only by what the record says about the executor: the dispatcher
+// sends a call whose executor told how it ended to the human and keeps the former way for one
+// whose executor never did.
+
+func TestContainerCallKeepsTheReportOfARoleThatEndedBeforeItsProcess(t *testing.T) {
+	// The executor took the call and told at once how it ended, before any process of the role:
+	// no session and no log come, only its reason. The record keeps the report of the executor
+	// with its time, and the dispatcher sends such a call to the human.
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	const cause = `профиль не предоставляет роль "developer"`
+	f.executor.script(CallState{ID: 1, State: store.CallStopped, Error: cause}, false)
+
+	call, err := f.calls.Call(ctx, f.reserved.Task.ID, f.command)
+	if err != nil || call.State != store.CallStopped || call.Session != "" || call.Output != "" || call.Err != cause {
+		t.Fatalf("Call() = %+v, %v; want остановленный вызов с причиной исполнителя без сессии и лога", call, err)
+	}
+	if call.PostedAt.IsZero() || call.ReportedAt.IsZero() || call.ReportedAt.Before(call.StartedAt) ||
+		!call.StopCheckedAt.IsZero() {
+		t.Errorf("Call() = %+v; want времена передачи и отчёта не раньше начала вызова и без времени сверки", call)
+	}
+	f.slotFree()
+	f.ranByNobody()
+}
+
+func TestContainerCallKeepsNoReportWhenTheExecutorLostTheCall(t *testing.T) {
+	// The executor took the call and lost it before its end, as after its restart: the poll gets
+	// 404 and Stop too. The run learns nothing from the executor and records only its inspection:
+	// no session and no report with its time, only the time of the post. The dispatcher keeps
+	// the former way for such a call: the role may have worked.
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	f.executor.onStart = func() { f.executor.known = 0 } // the call is lost right after it was taken
+
+	call, err := f.calls.Call(ctx, f.reserved.Task.ID, f.command)
+	if err != nil || call.State != store.CallStopped || call.Session != "" ||
+		!strings.Contains(call.Err, "исполнитель не знает вызова до его конца") ||
+		!strings.Contains(call.Err, "остановка подтверждена") {
+		t.Fatalf("Call() = %+v, %v; want остановленный вызов с причиной потерянного вызова", call, err)
+	}
+	if call.PostedAt.IsZero() || !call.ReportedAt.IsZero() || !call.StopCheckedAt.IsZero() {
+		t.Errorf("Call() = %+v; want время передачи без времени отчёта исполнителя и сверки", call)
+	}
+	f.slotFree()
+	f.ranByNobody()
+}
+
+func TestContainerCallEndsWhenThePostCannotBeRecorded(t *testing.T) {
+	// The record cannot be written once the executor took the call: the run ends the call at once
+	// with the cause instead of going on with a call nobody could tell from a failed one, and the
+	// inspection of the container confirms the stop. No time of the post is kept, so the
+	// dispatcher sends such a call to the human.
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	raw, err := sql.Open("sqlite", "file:"+f.path)
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { raw.Close() })
+	if _, err := raw.Exec(`CREATE TRIGGER refuse_post BEFORE UPDATE OF posted_at ON calls
+		BEGIN SELECT RAISE(ABORT, 'диск переполнен'); END`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	call, err := f.calls.Call(ctx, f.reserved.Task.ID, f.command)
+	if err != nil || call.State != store.CallStopped || call.Session != "" ||
+		!strings.Contains(call.Err, "передача вызова исполнителю не записана: ") ||
+		!strings.Contains(call.Err, "диск переполнен") || !strings.Contains(call.Err, "остановка подтверждена") {
+		t.Fatalf("Call() = %+v, %v; want остановленный вызов с причиной незаписанной передачи", call, err)
+	}
+	if !call.PostedAt.IsZero() || !call.ReportedAt.IsZero() {
+		t.Errorf("Call() = %+v; want без времени передачи и без отчёта исполнителя", call)
+	}
+	f.slotFree()
+	f.ranByNobody()
+}
+
 func TestContainerCallEndsAtOnceWhenTheContainerVanishesDuringThePoll(t *testing.T) {
 	// The role works when the container of the executor is killed or dies: the next question of
 	// the poll fails with a transport error, the container tells that the executor is gone, and
@@ -1219,6 +1297,10 @@ func TestContainerCallEndsAtOnceWhenTheContainerVanishesDuringThePoll(t *testing
 	if got := asked.Load(); got != 1 {
 		t.Errorf("опрос сделан %d раз; want 1: контейнер исчез при первом же вопросе", got)
 	}
+	// The call reached its executor, which never told how it ended: no report and no session.
+	if call.PostedAt.IsZero() || !call.ReportedAt.IsZero() || call.Session != "" {
+		t.Errorf("Call() = %+v; want время передачи без времени отчёта исполнителя и без сессии", call)
+	}
 	f.slotFree()
 	f.ranByNobody()
 }
@@ -1241,6 +1323,10 @@ func TestContainerCallEndsAfterBoundedSilenceOfTheExecutor(t *testing.T) {
 	if err != nil || call.State != store.CallStopped ||
 		!strings.Contains(call.Err, "исполнитель не отвечает "+f.calls.pace.ready.String()) {
 		t.Fatalf("Call() = %+v, %v; want остановленный вызов с причиной молчания исполнителя", call, err)
+	}
+	// The call reached its executor, which never told how it ended: no report and no session.
+	if call.PostedAt.IsZero() || !call.ReportedAt.IsZero() || call.Session != "" {
+		t.Errorf("Call() = %+v; want время передачи без времени отчёта исполнителя и без сессии", call)
 	}
 	f.slotFree()
 	f.ranByNobody()

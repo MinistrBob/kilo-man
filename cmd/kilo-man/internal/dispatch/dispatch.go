@@ -216,15 +216,21 @@ func (d *Dispatcher) failedFirstCall(ctx context.Context, attempt store.Attempt,
 	return waited, nil
 }
 
-// failedBeforeStart says the call ended before the role could start: it stopped with a failure,
-// without a session, and the run never handed it to the executor (store.Call.PostedAt), as when
-// the worktree could not be prepared or Docker did not make the container of the call. Whoever
-// confirmed the stop — the run itself, a check of the service, of confirm or of the dispatcher —
-// changes nothing: the role did not run, and the next step would fail the same way. A call that
-// reached its executor is not one even without a session: the role may have worked before the
-// executor lost the call or the restart of the coordinator cut it off.
+// failedBeforeStart says the call ended before the role produced anything and the next step
+// would fail the same way: the call stopped with a failure and without a session, and either the
+// run never handed it to the executor (store.Call.PostedAt is zero: the worktree could not be
+// prepared, Docker did not make the container, the executor did not answer or take the call) or
+// the executor itself told how the call ended (store.Call.ReportedAt): the preparation inside
+// the executor failed before any process, or the CLI ended without a single event of a session.
+// Whoever confirmed the stop — the run itself, a check of the service, of confirm or of the
+// dispatcher — changes nothing. Not one is a call that reached its executor and whose executor
+// never told how it ended — it lost the call, it vanished or a restart cut the run off: the role
+// may have worked before that, and the attempt keeps its former way.
 func failedBeforeStart(call store.Call) bool {
-	return call.State == store.CallStopped && call.Err != "" && call.Session == "" && call.PostedAt.IsZero()
+	if call.State != store.CallStopped || call.Err == "" || call.Session != "" {
+		return false
+	}
+	return call.PostedAt.IsZero() || !call.ReportedAt.IsZero()
 }
 
 // findPull looks for the pull request of the task branch. Without one the attempt waits for it;

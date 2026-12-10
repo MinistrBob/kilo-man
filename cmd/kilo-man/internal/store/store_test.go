@@ -946,3 +946,54 @@ func TestPostCallKeepsTheTimeTheCallReachedTheExecutor(t *testing.T) {
 		t.Errorf("PostCall() отсутствующего вызова error = %v; want %v", err, ErrNotFound)
 	}
 }
+
+func TestSaveCallReportKeepsTheTimeTheExecutorToldTheEnd(t *testing.T) {
+	// The dispatcher tells a call whose executor told how it ended from one whose executor never
+	// did by this time. A report with neither a session nor a log counts as well.
+	store, _ := open(t)
+	ctx := context.Background()
+	reserved, err := store.Reserve(ctx, issue("R", "I_6", 6, "Шестая"), 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	call, err := store.StartCall(ctx, reserved.Attempt.ID, "developer", "mark-1")
+	if err != nil {
+		t.Fatalf("StartCall() error = %v", err)
+	}
+	if stored, err := store.Call(ctx, call.ID); err != nil || !stored.ReportedAt.IsZero() {
+		t.Errorf("Call() до отчёта = %+v, %v; want без времени отчёта", stored, err)
+	}
+	told := call
+	told.Err = `профиль не предоставляет роль "developer"`
+	if written, err := store.SaveCallReport(ctx, told); err != nil || !written {
+		t.Fatalf("SaveCallReport() = %t, %v; want записан", written, err)
+	}
+	stored, err := store.Call(ctx, call.ID)
+	if err != nil || stored.ReportedAt.IsZero() || stored.ReportedAt.Before(call.StartedAt) || stored.State != CallActive ||
+		stored.Session != "" || stored.Err != told.Err {
+		t.Errorf("Call() = %+v, %v; want активный вызов с причиной отчёта и временем отчёта не раньше начала", stored, err)
+	}
+	// The end of the call does not touch the time of the report, whoever confirms the stop.
+	ended := stored
+	ended.State = CallStopped
+	if written, err := store.SettleCall(ctx, ended, true); err != nil || !written {
+		t.Fatalf("SettleCall() = %t, %v; want записан", written, err)
+	}
+	calls, err := store.Calls(ctx, reserved.Attempt.ID, "developer")
+	if err != nil || len(calls) != 1 || !calls[0].ReportedAt.Equal(stored.ReportedAt) || calls[0].StopCheckedAt.IsZero() {
+		t.Errorf("Calls() = %+v, %v; want время отчёта на месте и время сверки", calls, err)
+	}
+
+	// The local mode ends the call by FinishCall: no executor told anything.
+	local, err := store.StartCall(ctx, reserved.Attempt.ID, "developer", "mark-2")
+	if err != nil {
+		t.Fatalf("StartCall() error = %v", err)
+	}
+	local.State, local.Err = CallStopped, "подготовка worktree не удалась"
+	if err := store.FinishCall(ctx, local); err != nil {
+		t.Fatalf("FinishCall() error = %v", err)
+	}
+	if stored, err := store.Call(ctx, local.ID); err != nil || !stored.ReportedAt.IsZero() {
+		t.Errorf("Call() = %+v, %v; want без времени отчёта: в локальном режиме исполнителя нет", stored, err)
+	}
+}

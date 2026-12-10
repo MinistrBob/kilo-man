@@ -233,12 +233,13 @@ func TestDatabaseBeforeTheMarksOfTheCallGetsTheColumns(t *testing.T) {
 	if err := former.Close(); err != nil {
 		t.Fatalf("close database: %v", err)
 	}
-	// Прежняя схема: у вызовов нет ни времени сверки, ни времени передачи исполнителю.
+	// Прежняя схема: у вызовов нет ни времени сверки, ни времени передачи исполнителю, ни времени
+	// его отчёта.
 	raw, err := sql.Open("sqlite", "file:"+path+"?_pragma=foreign_keys(1)")
 	if err != nil {
 		t.Fatalf("open database: %v", err)
 	}
-	for _, column := range []string{"stop_checked_at", "posted_at"} {
+	for _, column := range []string{"stop_checked_at", "posted_at", "reported_at"} {
 		if _, err := raw.Exec(`ALTER TABLE calls DROP COLUMN ` + column); err != nil {
 			t.Fatalf("drop column %s: %v", column, err)
 		}
@@ -251,9 +252,10 @@ func TestDatabaseBeforeTheMarksOfTheCallGetsTheColumns(t *testing.T) {
 		t.Errorf("OpenReadonly() без времени сверки = %v, %v; want nil и %v с именем столбца", refused, err, ErrSchema)
 	}
 
-	// Координатор этой версии дополняет схему: прежний вызов читается без обоих времён — его
-	// остановку не подтверждала сверка, и ничего не говорит, что исполнитель получил вызов, — а
-	// запись сверки и передачи поверх нового вызова ставит их.
+	// Координатор этой версии дополняет схему: прежний вызов читается без всех трёх времён — его
+	// остановку не подтверждала сверка, и ничего не говорит ни о том, что исполнитель получил
+	// вызов, ни о том, что он отчитался, — а запись сверки, передачи и отчёта поверх нового
+	// вызова ставит их.
 	coordinator, err := Open(path)
 	if err != nil {
 		t.Fatalf("Open() прежней базы error = %v", err)
@@ -261,8 +263,8 @@ func TestDatabaseBeforeTheMarksOfTheCallGetsTheColumns(t *testing.T) {
 	t.Cleanup(func() { coordinator.Close() })
 	stored, err := coordinator.Call(ctx, call.ID)
 	if err != nil || stored.State != CallStopped || stored.Err != call.Err || !stored.StopCheckedAt.IsZero() ||
-		!stored.PostedAt.IsZero() {
-		t.Errorf("Call() = %+v, %v; want прежний вызов с причиной и без времён сверки и передачи", stored, err)
+		!stored.PostedAt.IsZero() || !stored.ReportedAt.IsZero() {
+		t.Errorf("Call() = %+v, %v; want прежний вызов с причиной и без времён сверки, передачи и отчёта", stored, err)
 	}
 	next, err := coordinator.StartCall(ctx, reserved.Attempt.ID, "developer", "mark-2")
 	if err != nil {
@@ -271,12 +273,17 @@ func TestDatabaseBeforeTheMarksOfTheCallGetsTheColumns(t *testing.T) {
 	if err := coordinator.PostCall(ctx, next.ID); err != nil {
 		t.Errorf("PostCall() после миграции error = %v", err)
 	}
+	report := next
+	report.Err = "профиль не предоставляет роль developer"
+	if written, err := coordinator.SaveCallReport(ctx, report); err != nil || !written {
+		t.Errorf("SaveCallReport() после миграции = %t, %v; want записан", written, err)
+	}
 	next.State = CallStopped
 	if written, err := coordinator.SettleCall(ctx, next, true); err != nil || !written {
 		t.Errorf("SettleCall() после миграции = %t, %v; want записан", written, err)
 	}
 	if stored, err := coordinator.Call(ctx, next.ID); err != nil || stored.StopCheckedAt.IsZero() ||
-		stored.PostedAt.IsZero() {
-		t.Errorf("Call() = %+v, %v; want время сверки и время передачи после миграции", stored, err)
+		stored.PostedAt.IsZero() || stored.ReportedAt.IsZero() {
+		t.Errorf("Call() = %+v, %v; want времена сверки, передачи и отчёта после миграции", stored, err)
 	}
 }

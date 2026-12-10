@@ -182,10 +182,12 @@ type fakeRoles struct {
 	afterCall     func(call store.Call)
 	// failed ends the next call stopped with this error; bare also takes its session away, as a
 	// failure before the role started does; posted hands the call to its executor first, as the
-	// run in the container mode does once the executor takes the call.
+	// run in the container mode does once the executor takes the call; lost leaves that executor
+	// without a report of the end, as after it lost the call or vanished.
 	failed string
 	bare   bool
 	posted bool
+	lost   bool
 }
 
 func (f *fakeRoles) Assign(ctx context.Context, taskID int64, path, branch string) (store.Workspace, error) {
@@ -234,6 +236,12 @@ func (f *fakeRoles) Call(ctx context.Context, taskID int64, cmd runner.Command) 
 		}
 		call.Output = path
 		f.nextOutput = ""
+	}
+	// The executor tells how the call ended, as learn keeps it in the record; lost keeps it silent.
+	if f.posted && !f.lost {
+		if _, err := f.st.SaveCallReport(ctx, call); err != nil {
+			return store.Call{}, err
+		}
 	}
 	if err := f.st.FinishCall(ctx, call); err != nil {
 		return store.Call{}, err

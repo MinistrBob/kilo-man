@@ -55,13 +55,13 @@ func (s *Store) Slots(ctx context.Context) ([]Slot, error) {
 // ActiveCalls returns the calls whose process is not confirmed stopped, oldest first: the
 // current runs of the roles.
 func (s *Store) ActiveCalls(ctx context.Context) ([]Call, error) {
-	return s.listCalls(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at, stop_checked_at, posted_at
+	return s.listCalls(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at, stop_checked_at, posted_at, reported_at
 		FROM calls WHERE state <> ? ORDER BY id`, CallStopped)
 }
 
 // AttemptCalls returns every call of the attempt, oldest first.
 func (s *Store) AttemptCalls(ctx context.Context, attemptID int64) ([]Call, error) {
-	return s.listCalls(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at, stop_checked_at, posted_at
+	return s.listCalls(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at, stop_checked_at, posted_at, reported_at
 		FROM calls WHERE attempt_id = ? ORDER BY id`, attemptID)
 }
 
