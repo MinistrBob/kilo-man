@@ -74,7 +74,8 @@ type confirmation struct {
 // a link quoted from an earlier remark does not turn into the verdict; an output that names no
 // candidate, with none or with links to other comments only, leaves the choice to the pull
 // request. Only then the verdict is confirmed. A call without such a comment leaves the attempt
-// in the reviewing: it is not a failure of the dispatcher.
+// in the reviewing: it is not a failure of the dispatcher, and review says what the next step
+// does with the call.
 func (d *Dispatcher) confirm(ctx context.Context, pull store.PullRequest, call store.Call, issued string) (confirmation, error) {
 	current, err := d.github.PullRequest(ctx, pull.Repo, pull.Number)
 	if err != nil {
