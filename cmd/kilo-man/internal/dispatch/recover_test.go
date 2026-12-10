@@ -654,12 +654,13 @@ func TestReviewCallWithoutAJournalEntryIsCheckedBeforeANewReviewer(t *testing.T)
 			!strings.Contains(again.Reason, "не подтверждён") || len(f.roles.commands) != 2 ||
 			f.roles.commands[1].Role != runner.RoleReviewer ||
 			!strings.Contains(f.roles.commands[1].Message, "HEAD: "+headA) {
-			t.Errorf("повторный Step() = %+v, команды %q; want новый reviewer на %s", again, f.rolesOfCommands(), headA)
+			t.Fatalf("повторный Step() = %+v, команды %q; want новый reviewer на %s", again, f.rolesOfCommands(), headA)
 		}
+		fresh := f.roles.calls[len(f.roles.calls)-1]
 		last := unconfirmedReviews(t, f)
-		if len(last) != 2 || last[0].CallID != lost.ID || last[1].CallID != f.roles.calls[1].ID {
+		if len(last) != 2 || last[0].CallID != lost.ID || last[1].CallID != fresh.ID {
 			t.Errorf("записи без вердикта = %+v; want по одной записи о вызове без записи %d и новом вызове %d",
-				last, lost.ID, f.roles.calls[1].ID)
+				last, lost.ID, fresh.ID)
 		}
 	})
 }
