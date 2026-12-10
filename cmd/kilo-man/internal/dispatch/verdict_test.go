@@ -343,6 +343,27 @@ func TestFollowUpItemIsReadWithPunctuationBetweenLinkAndNumber(t *testing.T) {
 			}
 		})
 	}
+
+	// Граница этой правки: у комментария одна запись, и ссылка без номера ведёт к ней — а номер вне
+	// записей остаётся неоднозначным в любом оформлении. Неизвестный номер не становится ссылкой без
+	// номера: запись #1 остаётся открытой, несмотря на FIXED в подтверждённом PASS.
+	for _, form := range []string{"#7", ", пункт 7", " (пункт 7)", " — п. 7"} {
+		t.Run("number outside the single record "+form, func(t *testing.T) {
+			f, _ := reviewOnB(t, []string{itemX}, []string{failComment + form + " | " + fixX})
+			f.expectStage(store.StageNeedsHuman, headB, "неоднозначные пункты вердикта")
+			byKey, reviews := records(t, f)
+			if len(byKey) != 1 || len(reviews) != 2 || reviews[1].Verdict != Pass {
+				t.Fatalf("записи = %+v, ревью = %+v; want одна запись прежнего пункта, FAIL на A и PASS на B", byKey, reviews)
+			}
+			if x := byKey[failComment+"#1"]; x.Status != Open || x.SHA != headA || x.ReviewID != reviews[0].ID ||
+				x.Scenario != "пункт X: при повторном запуске создаётся вторая запись" {
+				t.Errorf("запись = %+v; want %s#1 OPEN от ревью на %s: FIXED по номеру вне записей не применён", x, failComment, headA)
+			}
+			if labels := f.gh.labels; len(labels) != 1 || labels[0] != store.LabelNeedsHuman {
+				t.Errorf("метки = %v; want метка %s", labels, store.LabelNeedsHuman)
+			}
+		})
+	}
 }
 
 func TestConfirmedFailSavesVerdictWithRemarksAndGoesToRework(t *testing.T) {
@@ -564,6 +585,19 @@ func TestRemarkKeysFollowTheOriginalItem(t *testing.T) {
 		if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: source}}, c30, two); len(ambiguous) != 1 ||
 			keys[0] != "" {
 			t.Errorf("remarkKeys(%q) = %q, %+v; want неоднозначный пункт", source, keys, ambiguous)
+		}
+	}
+	// У комментария с одной записью ссылка без номера ведёт к ней, а номер вне записей — нет:
+	// неизвестный номер не становится ссылкой без номера, ключ остаётся пустым.
+	single := []store.Remark{{Key: c21 + "#1", Status: Open}}
+	if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: c21 + ","}}, c30, single); len(ambiguous) != 0 ||
+		keys[0] != c21+"#1" {
+		t.Errorf("remarkKeys(ссылка без номера, одна запись) = %q, %+v; want %s#1", keys, ambiguous, c21)
+	}
+	for _, source := range []string{c21 + "#7", c21 + ", пункт 7", c21 + " (пункт 7)", c21 + " — п. 7"} {
+		if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: source}}, c30, single); len(ambiguous) != 1 ||
+			ambiguous[0].Number != 1 || keys[0] != "" {
+			t.Errorf("remarkKeys(%q) = %q, %+v; want неоднозначный пункт и пустой ключ", source, keys, ambiguous)
 		}
 	}
 	// Ссылка без записи и источник без ссылки неоднозначны; два пункта одного вердикта на одну запись — тоже.
