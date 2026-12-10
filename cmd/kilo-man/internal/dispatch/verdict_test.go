@@ -231,6 +231,120 @@ func TestVerdictCommentIsChosenFromThePullRequestNotFromTheLastLink(t *testing.T
 	}
 }
 
+func TestFollowUpItemIsReadWithPunctuationBetweenLinkAndNumber(t *testing.T) {
+	const failComment = prURL + "#issuecomment-21"
+	const passComment = prURL + "#issuecomment-22"
+	const itemX = "новое | OPEN | пункт X: при повторном запуске создаётся вторая запись"
+	const itemY = "новое | OPEN | пункт Y: тест не различает две причины"
+	const fixX = "FIXED | тест TestX проходит на " + headB
+	const dropY = "DISMISSED | проверка не нужна: docs/spec.md"
+	inCall := func(call store.Call) time.Time { return call.StartedAt }
+
+	// reviewOnB ведёт попытку по образцу сквозной приёмки #17: FAIL на A с пунктами first одного
+	// комментария, доработка, push B и PASS повторного ревью на B с пунктами next.
+	reviewOnB := func(t *testing.T, first, next []string) (*fixture, Result) {
+		t.Helper()
+		f := newFixture(t, 0)
+		f.openPull(headA)
+		f.step()
+		fail := verdictBlock(Fail, headA, first...)
+		f.publishComment(failComment, "IC_AAAA", reviewer, fail, inCall)
+		f.roles.nextOutput = reviewerOutput(fail, failComment)
+		f.step()
+		f.pushDuringRework(headB)
+		f.step()
+		f.expectStage(store.StageWaitingPRCI, headB, "")
+		pass := verdictBlock(Pass, headB, next...)
+		f.publishComment(passComment, "IC_BBBB", reviewer, pass, inCall)
+		f.roles.nextOutput = reviewerOutput(pass, passComment)
+		return f, f.step()
+	}
+	// records возвращает записи замечаний попытки по ключам и её ревью.
+	records := func(t *testing.T, f *fixture) (map[string]store.Remark, []store.Review) {
+		t.Helper()
+		ctx := context.Background()
+		remarks, err := f.st.Remarks(ctx, f.attempt.ID)
+		if err != nil {
+			t.Fatalf("Remarks() error = %v", err)
+		}
+		byKey := map[string]store.Remark{}
+		for _, remark := range remarks {
+			byKey[remark.Key] = remark
+		}
+		reviews, err := f.st.Reviews(ctx, f.attempt.ID)
+		if err != nil {
+			t.Fatalf("Reviews() error = %v", err)
+		}
+		return byKey, reviews
+	}
+
+	// Роль пишет исходный пункт со знаками препинания между ссылкой и номером — так reviewer при
+	// сквозной приёмке #17 назвал «<ссылка>, пункт 1». Подтверждённый PASS закрывает оба пункта.
+	for _, form := range []struct{ name, x, y string }{
+		{"comma after the link", ", пункт 1", ", пункт 2"},
+		{"number in brackets", " (пункт 1)", " (пункт 2)"},
+		{"dash before the number", " — п. 1", " — п. 2"},
+	} {
+		t.Run(form.name, func(t *testing.T) {
+			f, result := reviewOnB(t, []string{itemX, itemY},
+				[]string{failComment + form.x + " | " + fixX, failComment + form.y + " | " + dropY})
+			f.expectStage(store.StageReviewed, headB, "reviewer: PASS на "+headB)
+			if result.Stage != store.StageReviewed || result.SHA != headB {
+				t.Errorf("Step() = %+v; want reviewed на %s", result, headB)
+			}
+			if len(f.gh.labeled) != 0 || len(f.gh.labels) != 0 {
+				t.Errorf("метки = %v, запросы = %v; want без метки %s: подтверждённый PASS — не вопрос к человеку",
+					f.gh.labels, f.gh.labeled, store.LabelNeedsHuman)
+			}
+			byKey, reviews := records(t, f)
+			if len(byKey) != 2 || len(reviews) != 2 || reviews[1].Verdict != Pass ||
+				reviews[1].CommentURL != passComment {
+				t.Fatalf("записи = %+v, ревью = %+v; want две записи прежних пунктов, FAIL на A и PASS на B", byKey, reviews)
+			}
+			// Статус каждого пункта пришёл в запись его исходного пункта на новом HEAD.
+			if x, y := byKey[failComment+"#1"], byKey[failComment+"#2"]; x.Status != Fixed ||
+				x.Scenario != "тест TestX проходит на "+headB || y.Status != Dismissed ||
+				y.Scenario != "проверка не нужна: docs/spec.md" || x.SHA != headB || y.SHA != headB ||
+				x.ReviewID != reviews[1].ID || y.ReviewID != reviews[1].ID {
+				t.Errorf("X = %+v, Y = %+v; want FIXED и DISMISSED на %s от ревью с PASS", x, y, headB)
+			}
+		})
+	}
+
+	// Ссылка без номера — и с запятой после неё — ведёт к единственной записи комментария.
+	t.Run("link without a number", func(t *testing.T) {
+		f, _ := reviewOnB(t, []string{itemX}, []string{failComment + ", | " + fixX})
+		f.expectStage(store.StageReviewed, headB, "reviewer: PASS на "+headB)
+		byKey, reviews := records(t, f)
+		if len(byKey) != 1 || len(reviews) != 2 {
+			t.Fatalf("записи = %+v, ревью = %+v; want единственная запись, FAIL на A и PASS на B", byKey, reviews)
+		}
+		if x := byKey[failComment+"#1"]; x.Status != Fixed || x.SHA != headB || x.ReviewID != reviews[1].ID {
+			t.Errorf("запись = %+v; want %s#1 закрыта FIXED на %s", x, failComment, headB)
+		}
+		if len(f.gh.labels) != 0 {
+			t.Errorf("метки = %v; want без метки %s", f.gh.labels, store.LabelNeedsHuman)
+		}
+	})
+
+	// Номер вне записей комментария ведёт к неоднозначным пунктам в любом оформлении, как и ссылка
+	// без номера при двух записях комментария: вердикт подтверждён, но к замечаниям ничего не применено.
+	for _, form := range []string{", пункт 7", " (пункт 7)", " — п. 7", ","} {
+		t.Run("ambiguous "+form, func(t *testing.T) {
+			f, _ := reviewOnB(t, []string{itemX, itemY}, []string{failComment + form + " | " + fixX})
+			f.expectStage(store.StageNeedsHuman, headB, "неоднозначные пункты вердикта")
+			byKey, reviews := records(t, f)
+			if x, y := byKey[failComment+"#1"], byKey[failComment+"#2"]; len(byKey) != 2 || len(reviews) != 2 ||
+				x.Status != Open || y.Status != Open || x.ReviewID != reviews[0].ID || y.ReviewID != reviews[0].ID {
+				t.Errorf("X = %+v, Y = %+v, ревью = %+v; want обе записи прежними, без третьей", x, y, reviews)
+			}
+			if labels := f.gh.labels; len(labels) != 1 || labels[0] != store.LabelNeedsHuman {
+				t.Errorf("метки = %v; want метка %s", labels, store.LabelNeedsHuman)
+			}
+		})
+	}
+}
+
 func TestConfirmedFailSavesVerdictWithRemarksAndGoesToRework(t *testing.T) {
 	f := newFixture(t, 0)
 	// Два новых пункта одного комментария вердикта: ключи — комментарий и номер в нём.
@@ -378,6 +492,22 @@ func TestParseItemRefReadsTheSourceOfARemark(t *testing.T) {
 		{comment + " п. 2", itemRef{link: comment, number: 2}},
 		{comment + " п.2", itemRef{link: comment, number: 2}},
 		{"«" + comment + " пункт 2»", itemRef{link: comment, number: 2}},
+		// Знаки препинания между ссылкой и номером — оформление предложения, а не пункта.
+		{comment + ", пункт 2", itemRef{link: comment, number: 2}},
+		{comment + " (пункт 2)", itemRef{link: comment, number: 2}},
+		{comment + " — п. 2", itemRef{link: comment, number: 2}},
+		{comment + ", п. 2", itemRef{link: comment, number: 2}},
+		{comment + " (п. 2)", itemRef{link: comment, number: 2}},
+		{comment + " — пункт 2", itemRef{link: comment, number: 2}},
+		{"«" + comment + ", пункт 2»", itemRef{link: comment, number: 2}},
+		{comment + "#2,", itemRef{link: comment, number: 2}},
+		// Ссылка без номера остаётся ссылкой без номера и со знаком препинания рядом.
+		{comment + ",", itemRef{link: comment}},
+		{comment + ".", itemRef{link: comment}},
+		// Слова после ссылки, которые не называют номер, пунктом не считаются.
+		{comment + ", и ещё", itemRef{}},
+		{comment + " (второй пункт)", itemRef{}},
+		{comment + ", пункт 0", itemRef{}},
 		{comment + " и ещё", itemRef{}},
 		{comment + "#0", itemRef{}},
 		{"https://github.com/example/tp/issues/7#issuecomment-21", itemRef{}},
@@ -412,6 +542,29 @@ func TestRemarkKeysFollowTheOriginalItem(t *testing.T) {
 	// Ссылка без номера при единственной записи комментария ведёт к ней.
 	if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: c9}}, c9, one); len(ambiguous) != 0 || keys[0] != c9+"#1" {
 		t.Errorf("remarkKeys(ссылка без номера, одна запись) = %q, %+v; want %s#1", keys, ambiguous, c9)
+	}
+	// Ссылка без номера ведёт к единственной записи комментария и со знаком препинания после
+	// ссылки, как его пишет роль.
+	for _, source := range []string{c9, c9 + ",", c9 + "."} {
+		if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: source}}, c9, one); len(ambiguous) != 0 ||
+			keys[0] != c9+"#1" {
+			t.Errorf("remarkKeys(%q) = %q, %+v; want %s#1", source, keys, ambiguous, c9)
+		}
+	}
+	// Знаки между ссылкой и номером ведут к той же записи, что и «URL пункт 2».
+	for _, source := range []string{c21 + " пункт 2", c21 + ", пункт 2", c21 + " (пункт 2)", c21 + " — п. 2"} {
+		if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: source}}, c30, two); len(ambiguous) != 0 ||
+			keys[0] != c21+"#2" {
+			t.Errorf("remarkKeys(%q) = %q, %+v; want %s#2", source, keys, ambiguous, c21)
+		}
+	}
+	// Номер вне записей комментария остаётся неоднозначным и в таком оформлении: третью запись
+	// он не создаёт, а ссылкой без номера не становится.
+	for _, source := range []string{c21 + "#7", c21 + ", пункт 7", c21 + " (пункт 7)", c21 + " — п. 7"} {
+		if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: source}}, c30, two); len(ambiguous) != 1 ||
+			keys[0] != "" {
+			t.Errorf("remarkKeys(%q) = %q, %+v; want неоднозначный пункт", source, keys, ambiguous)
+		}
 	}
 	// Ссылка без записи и источник без ссылки неоднозначны; два пункта одного вердикта на одну запись — тоже.
 	for _, remarks := range [][]Remark{
@@ -464,9 +617,23 @@ func TestCommentURLsAndOutputText(t *testing.T) {
 }
 
 func TestReviewerMessageAndReworkMessageFormats(t *testing.T) {
-	// Сообщение ревью называет формат вердикта; сообщение доработки перечисляет ключи.
+	// Сообщение ревью называет формат вердикта и одним предложением — ожидаемый вид исходного
+	// пункта; сообщение доработки перечисляет ключи.
 	if !strings.Contains(VerdictFormat, verdictMarker+"\nVERDICT: PASS | FAIL\nHEAD:") {
 		t.Errorf("формат вердикта начинается иначе: %q", VerdictFormat)
+	}
+	const itemForm = "<ссылка на комментарий>, пункт N"
+	review := reviewMessage(store.Task{Number: 11, Title: "Доработка в том же PR"},
+		store.PullRequest{Number: 7, URL: prURL}, headB, Config{Reviewer: reviewer, Base: base})
+	const sentence = "Исходный пункт записывай в виде `" + itemForm +
+		"` — ссылка на комментарий прежнего вердикта и номер пункта после неё."
+	if !strings.Contains(review, sentence) {
+		t.Errorf("сообщение ревью не содержит предложение о виде исходного пункта %q:\n%s", sentence, review)
+	}
+	// Названный вид диспетчер читает: ссылка на комментарий и номер пункта после неё.
+	example := strings.NewReplacer("<ссылка на комментарий>", commentA, "N", "2").Replace(itemForm)
+	if got := parseItemRef(example); got != (itemRef{link: commentA, number: 2}) {
+		t.Errorf("parseItemRef(%q) = %+v; want вид из сообщения ревью: ссылка %s и номер 2", example, got, commentA)
 	}
 	message := reworkMessage(store.PullRequest{Number: 7, URL: prURL}, headA, commentA,
 		[]store.Remark{{Key: commentA + "#1", Status: Open, Scenario: "создаётся вторая запись"}},
