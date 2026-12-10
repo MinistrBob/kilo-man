@@ -128,7 +128,7 @@ func (c *Calls) callInContainer(ctx context.Context, attemptID int64, cmd Comman
 	if confirmed {
 		_ = c.containers.Remove(ctx, ContainerName(call.ID))
 	}
-	settled, err := c.settle(ctx, call.ID, reported, confirmed, verdict, notes)
+	settled, err := c.settle(ctx, call.ID, reported, confirmed, verdict, notes, false)
 	if err != nil {
 		return settled, false, err
 	}
@@ -137,7 +137,9 @@ func (c *Calls) callInContainer(ctx context.Context, attemptID int64, cmd Comman
 
 // learn saves the report of the executor for the call as soon as the end of the role is known,
 // with the session of the role for its next call. A state that is not an end saves nothing; a
-// report that is in the record already stands.
+// report that is in the record already stands. The record keeps the time the report came
+// (store.Call.ReportedAt): the dispatcher tells a call whose executor told how it ended, with or
+// without a session, from one whose executor never did.
 func (c *Calls) learn(ctx context.Context, callID int64, reported CallState) error {
 	if reported.State != store.CallStopped && reported.State != store.CallUnknown {
 		return nil
@@ -165,8 +167,14 @@ func (c *Calls) learn(ctx context.Context, callID int64, reported CallState) err
 // settle records the end of the call by the inspection of its container and returns the record
 // as it stands. A writer that got no report of the executor leaves the report that is in the
 // record with its text and adds only the reason of its inspection; a record whose stop another
-// writer confirmed already is not written over, whatever this one learned.
-func (c *Calls) settle(ctx context.Context, callID int64, reported CallState, confirmed bool, verdict, notes string) (store.Call, error) {
+// writer confirmed already is not written over, whatever this one learned. checked says a check
+// (Recheck) confirms the stop, and not the run that made the call: the record keeps the time of
+// the check apart. The reason alone does not tell who confirmed the stop, since both end it with
+// the confirmation. What the record says about the call itself is kept apart as well: the time
+// it was posted to the executor (askExecutor) and the time the executor reported its end (learn).
+// The dispatcher reads all of that from the record and nothing from the reason.
+func (c *Calls) settle(ctx context.Context, callID int64, reported CallState, confirmed bool, verdict, notes string,
+	checked bool) (store.Call, error) {
 	call, err := c.store.Call(ctx, callID)
 	if err != nil {
 		return call, err
@@ -196,7 +204,7 @@ func (c *Calls) settle(ctx context.Context, callID int64, reported CallState, co
 		// The call was unknown: the reason that kept it waiting stays, followed by the confirmation.
 		call.State, call.Err = store.CallStopped, text(withoutWaiting(call.Err), ConfirmedStop+verdict)
 	}
-	if _, err := c.store.SettleCall(ctx, call); err != nil {
+	if _, err := c.store.SettleCall(ctx, call, checked); err != nil {
 		return call, err
 	}
 	return c.store.Call(ctx, callID)
@@ -234,6 +242,13 @@ func (c *Calls) askExecutor(ctx context.Context, callID int64, request CallReque
 	}
 	if reported, err = executor.Start(ctx, request); err != nil {
 		return reported, "исполнитель не принял вызов: " + err.Error()
+	}
+	// The executor took the call: from now on the role may start. The record keeps the moment, and
+	// the dispatcher tells a call that failed before the role started from one that may have
+	// worked by it. A record that cannot be written ends the call at once with the cause: the
+	// container of the call is stopped right after, as after any other failure of the run.
+	if err := c.store.PostCall(ctx, callID); err != nil {
+		return reported, "передача вызова исполнителю не записана: " + err.Error()
 	}
 	var notes []string
 	var unanswered time.Time // when the series of the transport errors began
@@ -437,7 +452,7 @@ func (c *Calls) Recheck(ctx context.Context, call store.Call) (store.Call, error
 	}
 	// The one-shot run may be stopping the same container a moment earlier or later: the record
 	// keeps the report that is in it, and a stop that another writer confirmed already stands.
-	settled, err := c.settle(ctx, call.ID, reported, confirmed, verdict, text(notes...))
+	settled, err := c.settle(ctx, call.ID, reported, confirmed, verdict, text(notes...), true)
 	if err != nil {
 		return settled, err
 	}
@@ -453,9 +468,12 @@ func (c *Calls) Recheck(ctx context.Context, call store.Call) (store.Call, error
 	return settled, nil
 }
 
-// ConfirmedStop closes the reason of a call whose stop a check confirmed: what kept the call
-// waiting stays in the text, followed by the verdict of the coordinator. The dispatcher reads
-// it to tell a call cut off by a restart from one that failed before the role started.
+// ConfirmedStop closes the reason of a call whose stop was confirmed by an inspection of its
+// container: what kept the call waiting stays in the text, followed by the verdict of the
+// coordinator. The run that made the call writes it as well as a check: a call that failed before
+// the role started ends with the same confirmation as one cut off by a restart. The dispatcher
+// therefore tells the calls apart by the record (store.Call.PostedAt, store.Call.ReportedAt) and
+// not by this text, which stays for a human.
 const ConfirmedStop = "остановка подтверждена: "
 
 // text joins the parts that are not empty.

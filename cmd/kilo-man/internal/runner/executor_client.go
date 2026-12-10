@@ -23,8 +23,9 @@ var ErrExecutorBusy = errors.New("исполнитель занят")
 const executorPort = 8080
 
 // ExecutorAddress returns the address of the executor of the call in the internal network: the
-// container of the call is reached by its name.
-func ExecutorAddress(callID int64) string {
+// container of the call is reached by its name. A test replaces it to serve the executor of every
+// call from an address of its own.
+var ExecutorAddress = func(callID int64) string {
 	return fmt.Sprintf("http://kilo-man-call-%d:%d", callID, executorPort)
 }
 

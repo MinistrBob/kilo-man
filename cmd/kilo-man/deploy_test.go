@@ -24,14 +24,15 @@ import (
 )
 
 // fakeDocker speaks the protocol of the Docker Engine API for the CLI tests: it records every
-// request, answers the creation with refuse when set, and knows either an exited container of
-// call 1 or none at all.
+// request, answers the creation with refuse when set, starts the container of call 1 when started
+// is set, and knows either an exited container of call 1 or none at all.
 type fakeDocker struct {
 	mu       sync.Mutex
 	requests []string
 	body     string // the body of the last creation
 	refuse   int    // status of the creation when set
 	exited   bool   // the daemon has the container of call 1, not running
+	started  bool   // the daemon started the container of call 1 and answers its start
 	server   *httptest.Server
 }
 
@@ -47,7 +48,7 @@ func (d *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	d.mu.Lock()
 	d.requests = append(d.requests, r.Method+" "+r.URL.RequestURI())
-	refuse, exited := d.refuse, d.exited
+	refuse, exited, started := d.refuse, d.exited, d.started
 	if r.URL.Path == "/containers/create" {
 		d.body = string(body)
 	}
@@ -59,6 +60,8 @@ func (d *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/containers/create":
 		w.WriteHeader(http.StatusCreated)
 		io.WriteString(w, `{"Id":"id-1","Warnings":[]}`)
+	case started && strings.HasSuffix(r.URL.Path, "/start"):
+		w.WriteHeader(http.StatusNoContent)
 	case exited && strings.HasSuffix(r.URL.Path, "/json"):
 		io.WriteString(w, `{"Id":"id-1","State":{"Status":"exited","Running":false},"Config":{"Labels":{"kilo-man.call":"1"}}}`)
 	case exited:
@@ -373,8 +376,10 @@ func TestConfirmReportsTheRecheckOfTheTask(t *testing.T) {
 // TestDispatchRecoverConfirmsTheStopByTheContainer runs the check after a restart through
 // dispatch in the container mode: the stand-in of Docker has the container of the call, not
 // running, so the inspection confirms the stop and the attempt goes on from the interrupted
-// first call. Without the flags of the executor the same check ends in the human
-// (TestDispatchRecoverAndRecheck).
+// first call. The run handed the call to its executor before the restart, so the role may have
+// worked; a call that never reached its executor goes to the human instead
+// (TestDispatchRecoverKeepsTheFirstCallThatNeverReachedTheExecutorWithTheHuman). Without the
+// flags of the executor the same check ends in the human (TestDispatchRecoverAndRecheck).
 func TestDispatchRecoverConfirmsTheStopByTheContainer(t *testing.T) {
 	// GitHub: no pull request of the branch yet; everything else is refused.
 	var requests []string
@@ -396,6 +401,10 @@ func TestDispatchRecoverConfirmsTheStopByTheContainer(t *testing.T) {
 		t.Fatalf("store.Open() error = %v", err)
 	}
 	call := unconfirmed(t, st, reserved.Attempt.ID, "остановка не подтверждена: контейнер вызова kilo-man-call-1 работает")
+	// The run handed the call to its executor before the restart cut it off: the role may have worked.
+	if err := st.PostCall(context.Background(), call.ID); err != nil {
+		t.Fatalf("PostCall() error = %v", err)
+	}
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
 	}
@@ -436,8 +445,219 @@ func TestDispatchRecoverConfirmsTheStopByTheContainer(t *testing.T) {
 	}
 	t.Cleanup(func() { st.Close() })
 	if saved, err := st.Call(context.Background(), call.ID); err != nil || saved.State != store.CallStopped ||
-		!strings.Contains(saved.Err, "остановка подтверждена: контейнер вызова kilo-man-call-1 не работает") {
-		t.Errorf("Call() = %+v, %v; want остановленный вызов с подтверждением осмотром", saved, err)
+		!strings.Contains(saved.Err, "остановка подтверждена: контейнер вызова kilo-man-call-1 не работает") ||
+		saved.StopCheckedAt.IsZero() || saved.PostedAt.IsZero() || !saved.ReportedAt.IsZero() {
+		t.Errorf("Call() = %+v, %v; want остановленный вызов со временем сверки и передачи и без отчёта исполнителя", saved, err)
+	}
+	slotReleased(t, db, reserved.Attempt.ID)
+}
+
+// TestDispatchSendsTheFirstCallTheExecutorEndedBeforeItsProcessToTheHuman runs the plain step of
+// dispatch in the container mode against the stand-in of Docker and the real executor, served by
+// the test at the address it hands to every call. Docker starts the container, the executor takes
+// the call and tells at once how it ended: the clone of the target project is missing, so the
+// preparation fails before any process — stopped with a cause, without a session and without a
+// log. The attempt goes to the human with the cause and the label, and no pull request is looked
+// for: the role produced nothing, and the next step would fail the same way.
+func TestDispatchSendsTheFirstCallTheExecutorEndedBeforeItsProcessToTheHuman(t *testing.T) {
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.RequestURI())
+		io.WriteString(w, `[{"name":"status:needs-human"}]`)
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	db, reserved := reservedTask(t)
+	docker := newFakeDocker(t)
+	docker.started = true
+	executor, err := runner.NewExecutor(runner.NewKilo(filepath.Join(t.TempDir(), "kilo")),
+		filepath.Join(t.TempDir(), "logs"))
+	if err != nil {
+		t.Fatalf("NewExecutor() error = %v", err)
+	}
+	served := httptest.NewServer(executor)
+	t.Cleanup(served.Close)
+	former := runner.ExecutorAddress
+	runner.ExecutorAddress = func(int64) string { return served.URL }
+	t.Cleanup(func() { runner.ExecutorAddress = former })
+
+	args := []string{"dispatch", "--db", db, "--task", strconv.Itoa(int(reserved.Task.ID)), "--github", "example/tp",
+		"--repo", "/work/tp", "--worktree", "/work/issue-9", "--branch", "feature/9-single-slot",
+		"--spec", "https://github.com/example/tp/blob/644fba9/docs/spec.md", "--checks", "check",
+		"--reviewer", "reviewer-bot", "--model", "provider/model",
+		"--executor-image", "kilo-man-executor:test", "--executor-network", "kilo-man_internal",
+		"--docker", docker.server.URL}
+	var stdout, stderr bytes.Buffer
+	code := run(args, &stdout, &stderr)
+	var result dispatch.Result
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+		t.Fatalf("dispatch = %d, stdout = %q, stderr = %q; want JSON результата", code, stdout.String(), stderr.String())
+	}
+	// The reason of the journal is the cause the executor told: the preparation failed at fetch.
+	if code != 0 || stderr.String() != "" || result.Stage != store.StageNeedsHuman || result.SHA != "" ||
+		!strings.Contains(result.Reason, "вызов developer первой выдачи") || !strings.Contains(result.Reason, "fetch") {
+		t.Errorf("dispatch = %d, %s, stderr = %q; want %s с причиной подготовки внутри исполнителя",
+			code, stdout.String(), stderr.String(), store.StageNeedsHuman)
+	}
+	// The label is the only request to GitHub: no pull request was looked for.
+	if want := "POST /repos/example/tp/issues/9/labels"; strings.Join(requests, "|") != want {
+		t.Errorf("GitHub = %q; want только постановку метки: %q", requests, want)
+	}
+	// Docker made and started the container of the call; the call is gone from Docker, and that
+	// is what confirmed its stop.
+	docker.mu.Lock()
+	asked := strings.Join(docker.requests, "|")
+	docker.mu.Unlock()
+	if !strings.HasPrefix(asked, "POST /containers/create?name=kilo-man-call-1|") || !strings.Contains(asked, "/start") ||
+		!strings.Contains(asked, "/json") {
+		t.Errorf("Docker = %q; want создание и запуск контейнера вызова, затем осмотр", asked)
+	}
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() после шага error = %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	ctx := context.Background()
+	call, err := st.Call(ctx, 1)
+	if err != nil || call.State != store.CallStopped || call.Session != "" || !strings.Contains(call.Err, "fetch") ||
+		call.PostedAt.IsZero() || call.ReportedAt.IsZero() || !call.StopCheckedAt.IsZero() {
+		t.Errorf("Call() = %+v, %v; want остановленный вызов с причиной исполнителя, временем передачи и отчёта, "+
+			"без сессии", call, err)
+	}
+	entries, err := st.Events(ctx, reserved.Attempt.ID)
+	if err != nil || len(entries) != 1 || entries[0].Stage != store.StageNeedsHuman ||
+		entries[0].CallID != call.ID || entries[0].Role != runner.RoleDeveloper || entries[0].Reason != result.Reason {
+		t.Errorf("Events() = %+v, %v; want одна запись needs-human с вызовом %d и причиной", entries, err, call.ID)
+	}
+	slotReleased(t, db, reserved.Attempt.ID)
+}
+
+// TestDispatchRecoverKeepsTheFirstCallThatNeverReachedTheExecutorWithTheHuman runs the same check
+// for a first call whose executor never got it, as when Docker is not reached at the start of
+// the call: the inspection confirms the stop and the record gets the time of the check, but the
+// role could not have started. The attempt goes to the human with the cause and the label, and
+// no pull request is looked for: nothing says a working role was cut off.
+func TestDispatchRecoverKeepsTheFirstCallThatNeverReachedTheExecutorWithTheHuman(t *testing.T) {
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.RequestURI())
+		io.WriteString(w, `[{"name":"status:needs-human"}]`)
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	db, reserved := reservedTask(t)
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	call := unconfirmed(t, st, reserved.Attempt.ID, "остановка не подтверждена: контейнер вызова kilo-man-call-1 работает")
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	docker := newFakeDocker(t)
+	docker.exited = true
+
+	args := []string{"dispatch", "--db", db, "--task", strconv.Itoa(int(reserved.Task.ID)), "--github", "example/tp",
+		"--repo", "/work/tp", "--worktree", "/work/issue-9", "--branch", "feature/9-single-slot",
+		"--spec", "https://github.com/example/tp/blob/644fba9/docs/spec.md", "--checks", "check",
+		"--reviewer", "reviewer-bot", "--model", "provider/model", "--recover",
+		"--executor-image", "kilo-man-executor:test", "--executor-network", "kilo-man_internal",
+		"--docker", docker.server.URL}
+	var stdout, stderr bytes.Buffer
+	code := run(args, &stdout, &stderr)
+	var result dispatch.Result
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+		t.Fatalf("dispatch --recover = %d, stdout = %q, stderr = %q; want JSON результата", code, stdout.String(), stderr.String())
+	}
+	if code != 0 || stderr.String() != "" || result.Stage != store.StageNeedsHuman || result.SHA != "" ||
+		!strings.Contains(result.Reason, "вызов developer первой выдачи") ||
+		!strings.Contains(result.Reason, "остановка не подтверждена: контейнер вызова kilo-man-call-1 работает") {
+		t.Errorf("dispatch --recover = %d, %s, stderr = %q; want %s с причиной вызова",
+			code, stdout.String(), stderr.String(), store.StageNeedsHuman)
+	}
+	// The label is the only request to GitHub: no pull request was looked for.
+	if want := "POST /repos/example/tp/issues/9/labels"; strings.Join(requests, "|") != want {
+		t.Errorf("GitHub = %q; want только постановку метки: %q", requests, want)
+	}
+	if st, err = store.Open(db); err != nil {
+		t.Fatalf("store.Open() после сверки error = %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	ctx := context.Background()
+	if saved, err := st.Call(ctx, call.ID); err != nil || saved.State != store.CallStopped ||
+		!strings.Contains(saved.Err, "остановка подтверждена: контейнер вызова kilo-man-call-1 не работает") ||
+		saved.StopCheckedAt.IsZero() || !saved.PostedAt.IsZero() {
+		t.Errorf("Call() = %+v, %v; want остановленный вызов со временем сверки и без времени передачи", saved, err)
+	}
+	entries, err := st.Events(ctx, reserved.Attempt.ID)
+	if err != nil || len(entries) != 1 || entries[0].Stage != store.StageNeedsHuman ||
+		entries[0].CallID != call.ID || entries[0].Role != runner.RoleDeveloper || entries[0].Reason != result.Reason {
+		t.Errorf("Events() = %+v, %v; want одна запись needs-human с вызовом %d и причиной, без записи о прерывании",
+			entries, err, call.ID)
+	}
+	slotReleased(t, db, reserved.Attempt.ID)
+}
+
+// TestDispatchSendsTheFirstCallFailedBeforeTheStartToTheHuman runs the plain step of dispatch in
+// the container mode against the stand-ins of Docker and GitHub: Docker refuses the container of
+// the call, so the role never starts. The run itself confirms the stop by its inspection, and
+// the reason of the call ends with that confirmation, as the reason of a call cut off by a
+// restart does. The attempt goes to the human with the cause and the label, and no pull request
+// is looked for: the developer opened none.
+func TestDispatchSendsTheFirstCallFailedBeforeTheStartToTheHuman(t *testing.T) {
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.RequestURI())
+		io.WriteString(w, `[{"name":"status:needs-human"}]`)
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	db, reserved := reservedTask(t)
+	docker := newFakeDocker(t)
+	docker.refuse = http.StatusInternalServerError
+
+	args := []string{"dispatch", "--db", db, "--task", strconv.Itoa(int(reserved.Task.ID)), "--github", "example/tp",
+		"--repo", "/work/tp", "--worktree", "/work/issue-9", "--branch", "feature/9-single-slot",
+		"--spec", "https://github.com/example/tp/blob/644fba9/docs/spec.md", "--checks", "check",
+		"--reviewer", "reviewer-bot", "--model", "provider/model",
+		"--executor-image", "kilo-man-executor:test", "--executor-network", "kilo-man_internal",
+		"--docker", docker.server.URL}
+	var stdout, stderr bytes.Buffer
+	code := run(args, &stdout, &stderr)
+	var result dispatch.Result
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+		t.Fatalf("dispatch = %d, stdout = %q, stderr = %q; want JSON результата", code, stdout.String(), stderr.String())
+	}
+	if code != 0 || stderr.String() != "" || result.Stage != store.StageNeedsHuman || result.SHA != "" ||
+		!strings.Contains(result.Reason, "вызов developer первой выдачи") ||
+		!strings.Contains(result.Reason, "контейнер вызова не создан") {
+		t.Errorf("dispatch = %d, %s, stderr = %q; want %s с причиной вызова",
+			code, stdout.String(), stderr.String(), store.StageNeedsHuman)
+	}
+	// The label is the only request to GitHub: no pull request was looked for.
+	if want := "POST /repos/example/tp/issues/9/labels"; strings.Join(requests, "|") != want {
+		t.Errorf("GitHub = %q; want только постановку метки: %q", requests, want)
+	}
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() после шага error = %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	ctx := context.Background()
+	// The run itself confirmed the stop: the record keeps the cause of Docker and no time of a check.
+	call, err := st.Call(ctx, 1)
+	if err != nil || call.State != store.CallStopped || call.Session != "" || !call.StopCheckedAt.IsZero() ||
+		!strings.Contains(call.Err, "контейнер вызова не создан") || !strings.Contains(call.Err, "остановка подтверждена") {
+		t.Errorf("Call() = %+v, %v; want остановленный вызов без сессии и времени сверки, с причиной отказа Docker",
+			call, err)
+	}
+	entries, err := st.Events(ctx, reserved.Attempt.ID)
+	if err != nil || len(entries) != 1 || entries[0].Stage != store.StageNeedsHuman ||
+		entries[0].CallID != call.ID || entries[0].Role != runner.RoleDeveloper || entries[0].Reason != result.Reason {
+		t.Errorf("Events() = %+v, %v; want одна запись needs-human с вызовом %d и причиной", entries, err, call.ID)
 	}
 	slotReleased(t, db, reserved.Attempt.ID)
 }

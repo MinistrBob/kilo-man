@@ -190,7 +190,7 @@ func (d *Dispatcher) develop(ctx context.Context, attempt store.Attempt) (Result
 		return done, err
 	}
 	if failedBeforeStart(call) {
-		return d.failedFirstCall(ctx, attempt, call)
+		return d.failedFirstCall(ctx, attempt, recovery{call: call})
 	}
 	return d.findPull(ctx, attempt, call)
 }
@@ -198,18 +198,39 @@ func (d *Dispatcher) develop(ctx context.Context, attempt store.Attempt) (Result
 // failedFirstCall sends the attempt to the human with the cause of its first call that failed
 // before the role started. The step that saw the failure may not have got that far — GitHub
 // refused the label, or the process was cut off after the call ended —, so the settled check
-// that finds the call again comes here too.
-func (d *Dispatcher) failedFirstCall(ctx context.Context, attempt store.Attempt, call store.Call) (Result, error) {
-	return d.needsHuman(ctx, attempt, call, "вызов developer первой выдачи завершён с ошибкой: "+call.Err)
+// that finds the call again comes here too. That check may come to an attempt that waits for the
+// human already because the stop of the call was not confirmed: the label stands then, and only
+// the cause changes, as long as it changed.
+func (d *Dispatcher) failedFirstCall(ctx context.Context, attempt store.Attempt, r recovery) (Result, error) {
+	cause := "вызов developer первой выдачи завершён с ошибкой: " + r.call.Err
+	if !r.recorded {
+		return d.needsHuman(ctx, attempt, r.call, cause)
+	}
+	waited := Result{Stage: store.StageNeedsHuman, Reason: cause, SHA: attempt.SHA}
+	if attempt.Reason == cause {
+		return waited, nil
+	}
+	if _, err := d.store.Waited(ctx, attempt.ID, r.call.ID, cause); err != nil {
+		return Result{}, err
+	}
+	return waited, nil
 }
 
-// failedBeforeStart says the call ended before the role produced anything, as when the worktree
-// could not be prepared: it stopped with a failure and without a session. A call whose stop a
-// check confirmed after an interruption is not one: the role may have worked before the restart,
-// and the reason of such a call ends with the confirmation of the check.
+// failedBeforeStart says the call ended before the role produced anything and the next step
+// would fail the same way: the call stopped with a failure and without a session, and either the
+// run never handed it to the executor (store.Call.PostedAt is zero: the worktree could not be
+// prepared, Docker did not make the container, the executor did not answer or take the call) or
+// the executor itself told how the call ended (store.Call.ReportedAt): the preparation inside
+// the executor failed before any process, or the CLI ended without a single event of a session.
+// Whoever confirmed the stop — the run itself, a check of the service, of confirm or of the
+// dispatcher — changes nothing. Not one is a call that reached its executor and whose executor
+// never told how it ended — it lost the call, it vanished or a restart cut the run off: the role
+// may have worked before that, and the attempt keeps its former way.
 func failedBeforeStart(call store.Call) bool {
-	return call.State == store.CallStopped && call.Err != "" && call.Session == "" &&
-		!strings.Contains(call.Err, runner.ConfirmedStop)
+	if call.State != store.CallStopped || call.Err == "" || call.Session != "" {
+		return false
+	}
+	return call.PostedAt.IsZero() || !call.ReportedAt.IsZero()
 }
 
 // findPull looks for the pull request of the task branch. Without one the attempt waits for it;

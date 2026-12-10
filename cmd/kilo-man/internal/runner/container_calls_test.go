@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -454,6 +455,10 @@ func TestContainerCallRunsThroughExecutorAndRemovesContainer(t *testing.T) {
 		call.Output != "/var/log/kilo-man/call-1.log" {
 		t.Fatalf("Call() = %+v, %v; want остановленный вызов с сессией и путём лога исполнителя", call, err)
 	}
+	// The executor took the call: the record keeps the moment, and no check confirmed the stop.
+	if call.PostedAt.IsZero() || call.PostedAt.Before(call.StartedAt) || !call.StopCheckedAt.IsZero() {
+		t.Errorf("Call() = %+v; want время передачи вызова исполнителю не раньше начала вызова и без времени сверки", call)
+	}
 	if saved, err := f.store.Session(ctx, task, RoleDeveloper); err != nil || saved.ID != "ses_executor" {
 		t.Errorf("Session(developer) = %+v, %v; want ses_executor", saved, err)
 	}
@@ -674,19 +679,41 @@ func TestContainerCallStaysUnknownOnForeignLabel(t *testing.T) {
 	f.slotFree()
 }
 
+// uncreated and unstarted are the stands-in of Docker that refuse one step of the launch of the
+// container and answer the rest as the stand does, as a daemon that is reached but fails.
+type uncreated struct{ Containers }
+
+func (uncreated) Create(context.Context, ContainerSpec) (string, error) {
+	return "", &EngineError{Status: http.StatusInternalServerError, Message: "driver failed"}
+}
+
+type unstarted struct{ Containers }
+
+func (unstarted) Start(context.Context, string) error {
+	return &EngineError{Status: http.StatusInternalServerError, Message: "driver failed"}
+}
+
 func TestContainerCallEndsWhenExecutorRefusesOrVanishes(t *testing.T) {
 	for _, tc := range []struct {
 		name, note string
 		refusal    int
-		down       bool
+		refuse     string // create or start: the daemon fails that step of the launch
+		silent     bool   // the executor never answers
 	}{
+		{name: "container not created", note: "контейнер вызова не создан", refuse: "create"},
+		{name: "container not started", note: "контейнер вызова не запущен", refuse: "start"},
 		{name: "executor refuses the call", note: "исполнитель не принял вызов", refusal: http.StatusConflict},
-		{name: "executor never answers", note: "исполнитель не ответил", down: true},
+		{name: "executor never answers", note: "исполнитель не ответил", silent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newContainerFixture(t)
 			f.executor.refusal = tc.refusal
-			if tc.down {
+			switch {
+			case tc.refuse == "create":
+				f.calls.containers = uncreated{f.containers}
+			case tc.refuse == "start":
+				f.calls.containers = unstarted{f.containers}
+			case tc.silent:
 				f.executor.server.Close()
 				f.calls.pace.ready = 100 * time.Millisecond
 			}
@@ -695,10 +722,81 @@ func TestContainerCallEndsWhenExecutorRefusesOrVanishes(t *testing.T) {
 				!strings.Contains(call.Err, "остановка подтверждена") || call.Session != "" {
 				t.Errorf("Call() = %+v, %v; want остановленный вызов с причиной %q: контейнер остановлен", call, err, tc.note)
 			}
+			// The run itself confirmed the stop by its inspection: no check took part, and the
+			// record keeps no time of one, whatever the confirmation in the reason says. The
+			// executor never got the call, and the record keeps no time of that either.
+			if stored, err := f.store.Call(context.Background(), call.ID); err != nil || !stored.StopCheckedAt.IsZero() ||
+				!stored.PostedAt.IsZero() {
+				t.Errorf("Call() в базе = %+v, %v; want без времени сверки и передачи: остановку подтвердил сам запуск, вызов не дошёл до исполнителя",
+					stored, err)
+			}
 			f.slotFree()
 			f.ranByNobody()
 		})
 	}
+}
+
+func TestRecheckKeepsTheTimeOfItsConfirmation(t *testing.T) {
+	// The check confirms the stop of a call the restart cut off: the record keeps the time of the
+	// check, with or without a report of the executor, and a check that confirms nothing keeps none.
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	attempt := f.reserved.Attempt.ID
+	window := f.calls.pace.ready + f.calls.pace.grace
+
+	// The executor lost the call: no session comes into the record.
+	f.containers.set("kilo-man-call-1", true)
+	lost, err := f.calls.startCall(ctx, attempt, RoleDeveloper, "mark-1")
+	if err != nil {
+		t.Fatalf("startCall() error = %v", err)
+	}
+	clockOf(f.calls, lost, window-time.Second)
+	if _, err := f.calls.Recheck(ctx, lost); !errors.Is(err, ErrExecutorNotReady) {
+		t.Fatalf("Recheck() внутри срока запуска error = %v; want %v", err, ErrExecutorNotReady)
+	}
+	if stored, err := f.store.Call(ctx, lost.ID); err != nil || !stored.StopCheckedAt.IsZero() {
+		t.Errorf("Call() после сверки в окне запуска = %+v, %v; want без времени сверки", stored, err)
+	}
+	clockOf(f.calls, lost, window)
+	after, err := f.calls.Recheck(ctx, lost)
+	if err != nil || after.State != store.CallStopped || after.Session != "" || after.StopCheckedAt.IsZero() {
+		t.Errorf("Recheck() = %+v, %v; want остановленный вызов без сессии и со временем сверки", after, err)
+	}
+
+	// The executor knows how the role ended: its report and the session come with the time.
+	f.executor.know(2, CallState{ID: 2, State: store.CallStopped, Session: "ses_cut",
+		Output: "/var/log/kilo-man/call-2.log"}, true)
+	f.containers.set("kilo-man-call-2", true)
+	worked, err := f.calls.startCall(ctx, attempt, RoleDeveloper, "mark-2")
+	if err != nil {
+		t.Fatalf("startCall() error = %v", err)
+	}
+	clockOf(f.calls, worked, window)
+	after, err = f.calls.Recheck(ctx, worked)
+	if err != nil || after.State != store.CallStopped || after.Session != "ses_cut" || after.StopCheckedAt.IsZero() {
+		t.Errorf("Recheck() = %+v, %v; want остановленный вызов с сессией и со временем сверки", after, err)
+	}
+
+	// A check that cannot inspect the container confirms nothing and keeps no time.
+	third, err := f.calls.startCall(ctx, attempt, RoleDeveloper, "mark-3")
+	if err != nil {
+		t.Fatalf("startCall() error = %v", err)
+	}
+	clockOf(f.calls, third, window)
+	f.containers.blind = true
+	if _, err := f.calls.Recheck(ctx, third); !errors.Is(err, store.ErrCallActive) {
+		t.Fatalf("Recheck() без осмотра error = %v; want %v", err, store.ErrCallActive)
+	}
+	if stored, err := f.store.Call(ctx, third.ID); err != nil || stored.State != store.CallUnknown ||
+		!stored.StopCheckedAt.IsZero() {
+		t.Errorf("Call() = %+v, %v; want неизвестный вызов без времени сверки", stored, err)
+	}
+	f.containers.blind = false
+	if after, err = f.calls.Recheck(ctx, third); err != nil || after.State != store.CallStopped ||
+		after.StopCheckedAt.IsZero() {
+		t.Errorf("Recheck() после восстановления Docker = %+v, %v; want остановленный вызов со временем сверки", after, err)
+	}
+	f.slotFree()
 }
 
 func TestRecheckLeavesActiveCallAloneWhileRoleRuns(t *testing.T) {
@@ -1095,6 +1193,83 @@ func TestStartWindowCoversTheWorstStartOfTheRun(t *testing.T) {
 	}
 }
 
+// The three calls below differ only by what the record says about the executor: the dispatcher
+// sends a call whose executor told how it ended to the human and keeps the former way for one
+// whose executor never did.
+
+func TestContainerCallKeepsTheReportOfARoleThatEndedBeforeItsProcess(t *testing.T) {
+	// The executor took the call and told at once how it ended, before any process of the role:
+	// no session and no log come, only its reason. The record keeps the report of the executor
+	// with its time, and the dispatcher sends such a call to the human.
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	const cause = `профиль не предоставляет роль "developer"`
+	f.executor.script(CallState{ID: 1, State: store.CallStopped, Error: cause}, false)
+
+	call, err := f.calls.Call(ctx, f.reserved.Task.ID, f.command)
+	if err != nil || call.State != store.CallStopped || call.Session != "" || call.Output != "" || call.Err != cause {
+		t.Fatalf("Call() = %+v, %v; want остановленный вызов с причиной исполнителя без сессии и лога", call, err)
+	}
+	if call.PostedAt.IsZero() || call.ReportedAt.IsZero() || call.ReportedAt.Before(call.StartedAt) ||
+		!call.StopCheckedAt.IsZero() {
+		t.Errorf("Call() = %+v; want времена передачи и отчёта не раньше начала вызова и без времени сверки", call)
+	}
+	f.slotFree()
+	f.ranByNobody()
+}
+
+func TestContainerCallKeepsNoReportWhenTheExecutorLostTheCall(t *testing.T) {
+	// The executor took the call and lost it before its end, as after its restart: the poll gets
+	// 404 and Stop too. The run learns nothing from the executor and records only its inspection:
+	// no session and no report with its time, only the time of the post. The dispatcher keeps
+	// the former way for such a call: the role may have worked.
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	f.executor.onStart = func() { f.executor.known = 0 } // the call is lost right after it was taken
+
+	call, err := f.calls.Call(ctx, f.reserved.Task.ID, f.command)
+	if err != nil || call.State != store.CallStopped || call.Session != "" ||
+		!strings.Contains(call.Err, "исполнитель не знает вызова до его конца") ||
+		!strings.Contains(call.Err, "остановка подтверждена") {
+		t.Fatalf("Call() = %+v, %v; want остановленный вызов с причиной потерянного вызова", call, err)
+	}
+	if call.PostedAt.IsZero() || !call.ReportedAt.IsZero() || !call.StopCheckedAt.IsZero() {
+		t.Errorf("Call() = %+v; want время передачи без времени отчёта исполнителя и сверки", call)
+	}
+	f.slotFree()
+	f.ranByNobody()
+}
+
+func TestContainerCallEndsWhenThePostCannotBeRecorded(t *testing.T) {
+	// The record cannot be written once the executor took the call: the run ends the call at once
+	// with the cause instead of going on with a call nobody could tell from a failed one, and the
+	// inspection of the container confirms the stop. No time of the post is kept, so the
+	// dispatcher sends such a call to the human.
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	raw, err := sql.Open("sqlite", "file:"+f.path)
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { raw.Close() })
+	if _, err := raw.Exec(`CREATE TRIGGER refuse_post BEFORE UPDATE OF posted_at ON calls
+		BEGIN SELECT RAISE(ABORT, 'диск переполнен'); END`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	call, err := f.calls.Call(ctx, f.reserved.Task.ID, f.command)
+	if err != nil || call.State != store.CallStopped || call.Session != "" ||
+		!strings.Contains(call.Err, "передача вызова исполнителю не записана: ") ||
+		!strings.Contains(call.Err, "диск переполнен") || !strings.Contains(call.Err, "остановка подтверждена") {
+		t.Fatalf("Call() = %+v, %v; want остановленный вызов с причиной незаписанной передачи", call, err)
+	}
+	if !call.PostedAt.IsZero() || !call.ReportedAt.IsZero() {
+		t.Errorf("Call() = %+v; want без времени передачи и без отчёта исполнителя", call)
+	}
+	f.slotFree()
+	f.ranByNobody()
+}
+
 func TestContainerCallEndsAtOnceWhenTheContainerVanishesDuringThePoll(t *testing.T) {
 	// The role works when the container of the executor is killed or dies: the next question of
 	// the poll fails with a transport error, the container tells that the executor is gone, and
@@ -1122,6 +1297,10 @@ func TestContainerCallEndsAtOnceWhenTheContainerVanishesDuringThePoll(t *testing
 	if got := asked.Load(); got != 1 {
 		t.Errorf("опрос сделан %d раз; want 1: контейнер исчез при первом же вопросе", got)
 	}
+	// The call reached its executor, which never told how it ended: no report and no session.
+	if call.PostedAt.IsZero() || !call.ReportedAt.IsZero() || call.Session != "" {
+		t.Errorf("Call() = %+v; want время передачи без времени отчёта исполнителя и без сессии", call)
+	}
 	f.slotFree()
 	f.ranByNobody()
 }
@@ -1144,6 +1323,10 @@ func TestContainerCallEndsAfterBoundedSilenceOfTheExecutor(t *testing.T) {
 	if err != nil || call.State != store.CallStopped ||
 		!strings.Contains(call.Err, "исполнитель не отвечает "+f.calls.pace.ready.String()) {
 		t.Fatalf("Call() = %+v, %v; want остановленный вызов с причиной молчания исполнителя", call, err)
+	}
+	// The call reached its executor, which never told how it ended: no report and no session.
+	if call.PostedAt.IsZero() || !call.ReportedAt.IsZero() || call.Session != "" {
+		t.Errorf("Call() = %+v; want время передачи без времени отчёта исполнителя и без сессии", call)
 	}
 	f.slotFree()
 	f.ranByNobody()
@@ -1351,7 +1534,7 @@ func TestRecheckReportsTheConfirmedStopWhenItsOwnInspectionFails(t *testing.T) {
 		f.containers.set("kilo-man-call-1", false)
 		other := call
 		other.State, other.Err = store.CallStopped, confirmed
-		if _, err := f.store.SettleCall(ctx, other); err != nil {
+		if _, err := f.store.SettleCall(ctx, other, false); err != nil {
 			t.Errorf("SettleCall() другого писателя error = %v", err)
 		}
 		f.containers.blind = true

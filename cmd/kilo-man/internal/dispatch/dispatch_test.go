@@ -181,9 +181,13 @@ type fakeRoles struct {
 	nextOutput    string
 	afterCall     func(call store.Call)
 	// failed ends the next call stopped with this error; bare also takes its session away, as a
-	// failure before the role started does.
+	// failure before the role started does; posted hands the call to its executor first, as the
+	// run in the container mode does once the executor takes the call; lost leaves that executor
+	// without a report of the end, as after it lost the call or vanished.
 	failed string
 	bare   bool
+	posted bool
+	lost   bool
 }
 
 func (f *fakeRoles) Assign(ctx context.Context, taskID int64, path, branch string) (store.Workspace, error) {
@@ -210,6 +214,11 @@ func (f *fakeRoles) Call(ctx context.Context, taskID int64, cmd runner.Command) 
 	if err != nil {
 		return store.Call{}, err
 	}
+	if f.posted {
+		if err := f.st.PostCall(ctx, call.ID); err != nil {
+			return store.Call{}, err
+		}
+	}
 	call.State, call.Session = store.CallStopped, "ses_"+cmd.Role
 	if f.unknown {
 		call.State, call.Err = store.CallUnknown, "остановка процесса и его потомков не подтверждена"
@@ -227,6 +236,12 @@ func (f *fakeRoles) Call(ctx context.Context, taskID int64, cmd runner.Command) 
 		}
 		call.Output = path
 		f.nextOutput = ""
+	}
+	// The executor tells how the call ended, as learn keeps it in the record; lost keeps it silent.
+	if f.posted && !f.lost {
+		if _, err := f.st.SaveCallReport(ctx, call); err != nil {
+			return store.Call{}, err
+		}
 	}
 	if err := f.st.FinishCall(ctx, call); err != nil {
 		return store.Call{}, err
@@ -256,13 +271,14 @@ func (f *fakeRoles) Recheck(ctx context.Context, call store.Call) (store.Call, e
 	if f.recheckSilent {
 		return call, nil
 	}
-	// The executor confirms the stop: the call ends and the slot of its attempt goes free.
+	// The executor confirms the stop and records it as the check of the runner does, with the time
+	// of the check: the call ends and the slot of its attempt goes free.
 	saved, err := f.st.Call(ctx, call.ID)
 	if err != nil {
 		return store.Call{}, err
 	}
 	saved.State = store.CallStopped
-	if err := f.st.FinishCall(ctx, saved); err != nil {
+	if _, err := f.st.SettleCall(ctx, saved, true); err != nil {
 		return store.Call{}, err
 	}
 	if err := f.st.ReleaseSlot(ctx, call.AttemptID); err != nil && !errors.Is(err, store.ErrNotFound) {
