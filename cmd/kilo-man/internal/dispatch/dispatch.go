@@ -26,6 +26,11 @@ var ErrNoInterruptedCall = errors.New("по попытке нет вызова �
 // NoSlot is the reason of the wait for a free slot for the reviewer.
 const NoSlot = "Нет свободного слота"
 
+// unconfirmedReview leads the entry of the journal about a call of the reviewer that ended
+// without a confirmed verdict. The entry ends with the repeats of the review already spent on
+// the commit, of the limit the reworks of the task set.
+const unconfirmedReview = "вердикт reviewer не подтверждён: "
+
 // GitHub is what the dispatcher needs from the GitHub adapter.
 type GitHub interface {
 	PullRequest(ctx context.Context, repo string, number int) (github.PullRequest, error)
@@ -298,13 +303,7 @@ func (d *Dispatcher) waitCI(ctx context.Context, attempt store.Attempt) (Result,
 			return Result{}, err
 		}
 		if !free {
-			// A poll that finds the slot taken again leaves the entry it wrote before.
-			if attempt.Stage != store.StageWaitingReview || attempt.Reason != NoSlot {
-				if _, err := d.setStage(ctx, attempt, store.StageWaitingReview, NoSlot, store.Call{}); err != nil {
-					return Result{}, err
-				}
-			}
-			return Result{Stage: store.StageWaitingReview, Reason: NoSlot, SHA: attempt.SHA}, nil
+			return d.waitsForSlot(ctx, attempt)
 		}
 		if _, err := d.setStage(ctx, attempt, store.StageReviewing, "обязательный CI успешен", store.Call{}); err != nil {
 			return Result{}, err
@@ -320,8 +319,20 @@ func (d *Dispatcher) waitCI(ctx context.Context, attempt store.Attempt) (Result,
 	return Result{Stage: store.StageRework, Reason: reason, SHA: attempt.SHA}, nil
 }
 
-// review calls the reviewer in a fresh session when the attempt has no call of the role
-// without a confirmed verdict, then checks the verdict of the call against GitHub. The HEAD
+// waitsForSlot keeps the attempt waiting for a free slot for the reviewer: the stage reviewing
+// follows the start of the call. A poll that finds the slot taken again leaves the entry it wrote
+// before.
+func (d *Dispatcher) waitsForSlot(ctx context.Context, attempt store.Attempt) (Result, error) {
+	if attempt.Stage != store.StageWaitingReview || attempt.Reason != NoSlot {
+		if _, err := d.setStage(ctx, attempt, store.StageWaitingReview, NoSlot, store.Call{}); err != nil {
+			return Result{}, err
+		}
+	}
+	return Result{Stage: store.StageWaitingReview, Reason: NoSlot, SHA: attempt.SHA}, nil
+}
+
+// review calls the reviewer in a fresh session when the attempt has no call of the role whose
+// verdict is to be checked, then checks the verdict of the call against GitHub. The HEAD
 // of the pull request is read before the call and with the verdict: a HEAD that moved from
 // the issued one starts the checks of the new cycle, and the verdict of the call is not used.
 // A confirmed PASS ends the work on the commit unless an open item is stored, from this
@@ -329,8 +340,11 @@ func (d *Dispatcher) waitCI(ctx context.Context, attempt store.Attempt) (Result,
 // checkable evidence, or whose DISMISSED names no reason, is stored open. A confirmed FAIL
 // saves its remarks and sends the attempt to the rework. A remark with a question for the
 // owner, an item that cannot be tied to its record, a FAIL without a single item and a FAIL
-// without a single open item send the attempt to the human; a verdict that is not confirmed
-// changes nothing.
+// without a single open item send the attempt to the human. A call that ended without a
+// confirmed verdict leaves the attempt in the reviewing with an entry about the call; the
+// next step checks the call once more and, while the verdict is not confirmed, calls the
+// reviewer again on the same HEAD, until the calls without a verdict on it reach the limit of
+// the reworks: then the attempt goes to the human.
 func (d *Dispatcher) review(ctx context.Context, attempt store.Attempt) (Result, error) {
 	pull, err := d.store.PullRequest(ctx, attempt.ID)
 	if err != nil {
@@ -343,25 +357,60 @@ func (d *Dispatcher) review(ctx context.Context, attempt store.Attempt) (Result,
 	if current.HeadSHA != attempt.SHA {
 		return d.newCycle(ctx, attempt, current, store.Call{})
 	}
-	call, err := d.unverifiedReview(ctx, attempt)
-	if errors.Is(err, store.ErrNotFound) {
-		task, err := d.store.TaskByID(ctx, attempt.TaskID)
-		if err != nil {
-			return Result{}, err
-		}
-		workspace, err := d.store.Workspace(ctx, attempt.TaskID)
-		if err != nil {
-			return Result{}, err
-		}
-		fresh, done, err := d.issued(ctx, attempt, "вызов reviewer",
-			d.command(runner.RoleReviewer, reviewMessage(task, pull, attempt.SHA, d.config), workspace))
-		if err != nil || fresh.ID == 0 {
-			return done, err
-		}
-		call = fresh
-	} else if err != nil {
+	call, entered, spent, err := d.unverifiedReview(ctx, attempt)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return d.callReviewer(ctx, attempt, pull, spent)
+	case err != nil:
 		return Result{}, err
 	}
+	return d.verdictOf(ctx, attempt, pull, call, spent, entered)
+}
+
+// callReviewer calls the reviewer in a fresh session on the current HEAD and checks the verdict
+// of the call. spent is how many calls of the reviewer ended without a confirmed verdict on the
+// HEAD before. After such a call the stage reviewing follows the start of the new one, as it
+// does after the checks: without a free slot the attempt waits for one.
+func (d *Dispatcher) callReviewer(ctx context.Context, attempt store.Attempt, pull store.PullRequest,
+	spent int) (Result, error) {
+	if spent > 0 {
+		free, err := d.store.FreeSlot(ctx, d.config.Slots)
+		if err != nil {
+			return Result{}, err
+		}
+		if !free {
+			return d.waitsForSlot(ctx, attempt)
+		}
+	}
+	task, err := d.store.TaskByID(ctx, attempt.TaskID)
+	if err != nil {
+		return Result{}, err
+	}
+	workspace, err := d.store.Workspace(ctx, attempt.TaskID)
+	if err != nil {
+		return Result{}, err
+	}
+	what := "вызов reviewer"
+	if spent > 0 {
+		what = fmt.Sprintf("вызов reviewer, повтор ревью %d из %d", spent+1, d.config.Reworks)
+	}
+	call, done, err := d.issued(ctx, attempt, what,
+		d.command(runner.RoleReviewer, reviewMessage(task, pull, attempt.SHA, d.config), workspace))
+	if err != nil || call.ID == 0 {
+		return done, err
+	}
+	return d.verdictOf(ctx, attempt, pull, call, spent, false)
+}
+
+// verdictOf checks the verdict of the call of the reviewer against GitHub and moves the attempt
+// by it, as review says. spent is how many calls of the reviewer ended without a confirmed
+// verdict on the HEAD before this one. A call without a confirmed verdict leaves the attempt in
+// the reviewing with an entry that also names the repeats of the review spent on the HEAD.
+// entered says the journal holds that entry already, as the step that ended the call wrote it:
+// the entry is not written again, and the reviewer is called again on the same HEAD unless the
+// spent repeats reached the limit of the reworks, which sends the attempt to the human.
+func (d *Dispatcher) verdictOf(ctx context.Context, attempt store.Attempt, pull store.PullRequest,
+	call store.Call, spent int, entered bool) (Result, error) {
 	check, err := d.confirm(ctx, pull, call, attempt.SHA)
 	if err != nil {
 		return Result{}, err
@@ -371,14 +420,25 @@ func (d *Dispatcher) review(ctx context.Context, attempt store.Attempt) (Result,
 		// entry of the new cycle keeps the call so the journal says what became of it.
 		return d.newCycle(ctx, attempt, check.pull, call)
 	}
-	if check.reason != "" {
-		reason := "вердикт reviewer не подтверждён: " + check.reason
-		if _, err := d.setStage(ctx, attempt, store.StageReviewing, reason, call); err != nil {
-			return Result{}, err
-		}
-		return Result{Stage: store.StageReviewing, Reason: reason, SHA: attempt.SHA}, nil
+	if check.reason == "" {
+		return d.applyVerdict(ctx, attempt, pull, call, check, nil)
 	}
-	return d.applyVerdict(ctx, attempt, pull, call, check, nil)
+	if entered {
+		if spent >= d.config.Reworks {
+			// The reviewer was called on this HEAD as many times as the reworks allow: another
+			// call would end the same way, and the cause of the last one is the human's to read.
+			cause := fmt.Sprintf("исчерпан предел повторов ревью: %d из %d; ", spent, d.config.Reworks) +
+				unconfirmedReview + check.reason
+			return d.needsHuman(ctx, attempt, call, cause)
+		}
+		return d.callReviewer(ctx, attempt, pull, spent)
+	}
+	reason := unconfirmedReview + check.reason +
+		fmt.Sprintf("; повторов ревью потрачено %d из %d", spent+1, d.config.Reworks)
+	if _, err := d.setStage(ctx, attempt, store.StageReviewing, reason, call); err != nil {
+		return Result{}, err
+	}
+	return Result{Stage: store.StageReviewing, Reason: reason, SHA: attempt.SHA}, nil
 }
 
 // applyVerdict saves the verdict the call of the reviewer confirmed on the commit of the
@@ -681,17 +741,28 @@ func (d *Dispatcher) needsHuman(ctx context.Context, attempt store.Attempt, call
 	return Result{Stage: store.StageNeedsHuman, Reason: cause, SHA: attempt.SHA}, nil
 }
 
-// unverifiedReview returns the call of the reviewer that the journal of the attempt names for
-// the current commit without a confirmed verdict, or ErrNotFound when the commit has no such
-// call. A call of the reviewer belongs to the commit of the entry of the reviewing stage that
-// names it: a call issued on another commit is not reused, a new commit needs a new call. The
-// entry about an interrupted call names no verdict to check: the reviewer is called again. A
-// call whose entry is missing, as after a stop between the end of the call and its entry, is
-// read from the records of the calls, so no second reviewer starts blindly.
-func (d *Dispatcher) unverifiedReview(ctx context.Context, attempt store.Attempt) (store.Call, error) {
+// unverifiedReview returns the call of the reviewer whose verdict the attempt has to check on
+// the current commit, or ErrNotFound when the commit has no such call. A call of the reviewer
+// belongs to the commit of the entry of the reviewing stage that names it: a call issued on
+// another commit is not reused, a new commit needs a new call. The entry about an interrupted
+// call names no verdict to check: the reviewer is called again. A call whose entry is missing,
+// as after a stop between the end of the call and its entry, is read from the records of the
+// calls, so no second reviewer starts blindly; it is the latest call and comes before a call
+// with its entry. entered says the journal holds the entry that says the verdict of the
+// returned call is not confirmed, as the step that ended the call wrote it. spent is how many
+// calls of the reviewer ended without a confirmed verdict on the commit.
+func (d *Dispatcher) unverifiedReview(ctx context.Context, attempt store.Attempt) (store.Call, bool, int, error) {
 	events, err := d.store.Events(ctx, attempt.ID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return store.Call{}, err
+		return store.Call{}, false, 0, err
+	}
+	spent := spentReviews(events, attempt.SHA)
+	lost, err := d.unentered(ctx, attempt, events)
+	if err == nil {
+		return lost, false, spent, nil
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return store.Call{}, false, 0, err
 	}
 	var issued store.Event
 	for i := len(events) - 1; i >= 0; i-- {
@@ -702,24 +773,42 @@ func (d *Dispatcher) unverifiedReview(ctx context.Context, attempt store.Attempt
 		}
 	}
 	if issued.ID == 0 || issued.SHA != attempt.SHA {
-		return d.unentered(ctx, attempt, events)
+		return store.Call{}, false, spent, fmt.Errorf("попытка %d на %s: %w", attempt.ID, attempt.SHA, store.ErrNotFound)
 	}
-	reviews, err := d.store.Reviews(ctx, attempt.ID)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return store.Call{}, err
+	call, err := d.store.Call(ctx, issued.CallID)
+	if err != nil {
+		return store.Call{}, false, 0, err
 	}
-	for _, review := range reviews {
-		if review.CallID == issued.CallID {
-			return store.Call{}, fmt.Errorf("попытка %d: %w", attempt.ID, store.ErrNotFound)
+	return call, true, spent, nil
+}
+
+// spentReviews counts the calls of the reviewer that ended without a confirmed verdict on the
+// commit: each left its entry in the reviewing stage, as verdictOf writes it, and a call counts
+// once however many entries name it. A call the restart of the coordinator interrupted has an
+// entry of the kind of the interruption and spends nothing: the reviewer is called again for it.
+func spentReviews(events []store.Event, sha string) int {
+	var calls []int64
+	for _, event := range events {
+		if event.Stage != store.StageReviewing || event.Role != runner.RoleReviewer || event.CallID == 0 ||
+			event.Kind != "" || event.SHA != sha {
+			continue
+		}
+		known := false
+		for _, call := range calls {
+			known = known || call == event.CallID
+		}
+		if !known {
+			calls = append(calls, event.CallID)
 		}
 	}
-	return d.store.Call(ctx, issued.CallID)
+	return len(calls)
 }
 
 // unentered returns the last call of the reviewer that no entry of the journal names when it
 // started after the last entry: the coordinator stopped between the end of the call and its
-// entry, and the call belongs to the current commit. Otherwise, or without such a call, the
-// commit has no call to check and ErrNotFound comes back.
+// entry, and the call belongs to the current commit. It is the latest call, so it is checked
+// before a call that has its entry. Otherwise, or without such a call, the commit has no call
+// to check and ErrNotFound comes back.
 func (d *Dispatcher) unentered(ctx context.Context, attempt store.Attempt, events []store.Event) (store.Call, error) {
 	lost, err := d.store.UnjournaledCall(ctx, attempt.ID, runner.RoleReviewer)
 	if errors.Is(err, store.ErrNotFound) {
