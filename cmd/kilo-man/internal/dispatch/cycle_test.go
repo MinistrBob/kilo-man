@@ -520,17 +520,18 @@ func TestFailedFirstCallIsRecognizedWhenTheStepDidNotReachTheHuman(t *testing.T)
 	}
 
 	t.Run("call confirmed by a check after a restart is not a failure before the start", func(t *testing.T) {
-		// Вызов, оборванный перезапуском и подтверждённый сверкой, тоже без сессии, но его
-		// причина заканчивается подтверждением сверки: попытка ищет PR, а не идёт к человеку.
+		// Вызов, оборванный перезапуском и подтверждённый сверкой (другим процессом КМ), тоже без
+		// сессии, и его причина заканчивается подтверждением — как у вызова, упавшего до запуска
+		// роли в контейнерном режиме. Различает их не текст причины, а признак сверки в записи
+		// вызова: попытка ищет PR, а не идёт к человеку.
 		f := newFixture(t, 0)
 		ctx := context.Background()
-		f.roles.failed, f.roles.bare = "исполнитель не знает вызова; "+runner.ConfirmedStop+
-			"контейнер вызова kilo-man-call-1 не работает", true
-		f.gh.headErr = github.ErrUnavailable
-		if _, err := f.d.Step(ctx, f.task.ID); !errors.Is(err, github.ErrUnavailable) {
-			t.Fatalf("Step() при отказе GitHub error = %v; want %v", err, github.ErrUnavailable)
+		call := f.interrupt(runner.RoleDeveloper)
+		call.State, call.Err = store.CallStopped, "исполнитель не знает вызова; "+runner.ConfirmedStop+
+			"контейнер вызова kilo-man-call-1 не работает"
+		if written, err := f.st.SettleCall(ctx, call, true); err != nil || !written {
+			t.Fatalf("SettleCall() = %t, %v; want записан", written, err)
 		}
-		f.gh.headErr = nil
 		result, err := f.d.Recover(ctx, f.task.ID)
 		if err != nil || result.Stage != store.StageWaitingPR || !strings.Contains(result.Reason, "прерван перезапуском КМ") ||
 			!strings.Contains(result.Reason, "не найден") || len(f.gh.labels) != 0 {
@@ -538,6 +539,187 @@ func TestFailedFirstCallIsRecognizedWhenTheStepDidNotReachTheHuman(t *testing.T)
 				result, err, f.gh.labels)
 		}
 	})
+}
+
+// containerFailures are the ways the first call fails before the role starts in the container
+// mode: the note the run that made the call writes about the step that failed, and the verdict of
+// the inspection by which that run itself confirms the stop. No check takes part in it.
+var containerFailures = []struct{ name, note, verdict string }{
+	{name: "container not created", note: "контейнер вызова не создан: Docker Engine API: статус 500: driver failed",
+		verdict: "контейнера вызова kilo-man-call-1 нет в Docker"},
+	{name: "container not started", note: "контейнер вызова не запущен: Docker Engine API: статус 500: driver failed",
+		verdict: "контейнер вызова kilo-man-call-1 не работает"},
+	{name: "executor does not answer", note: "исполнитель не ответил: контейнер вызова не отвечает в окно готовности",
+		verdict: "контейнер вызова kilo-man-call-1 не работает"},
+	{name: "executor does not take the call", note: "исполнитель не принял вызов: статус 409: отказ стенда",
+		verdict: "контейнер вызова kilo-man-call-1 не работает"},
+}
+
+func TestFailedFirstCallInTheContainerModeEndsInTheHuman(t *testing.T) {
+	// В контейнерном режиме вызов, упавший до запуска роли, записывает сам запуск: он
+	// останавливает контейнер вызова и осмотром подтверждает остановку, поэтому причина вызова
+	// заканчивается подтверждением — как у вызова, оборванного перезапуском и подтверждённого
+	// сверкой. Роль не запускалась: попытка идёт к человеку с причиной вызова на прямом шаге, на
+	// повторном шаге и в сверке, а не ждёт PR, которого никто не откроет.
+	for _, failure := range containerFailures {
+		t.Run(failure.name, func(t *testing.T) {
+			cause := failure.note + "; " + runner.ConfirmedStop + failure.verdict
+
+			t.Run("direct step", func(t *testing.T) {
+				f := newFixture(t, 0)
+				f.roles.failed, f.roles.bare = cause, true
+				f.openPull(headA) // even with the pull request there, the failed call goes to the human
+
+				result := f.step()
+				if result.Stage != store.StageNeedsHuman || result.SHA != "" || !strings.Contains(result.Reason, cause) ||
+					!strings.Contains(result.Reason, "вызов developer первой выдачи") {
+					t.Errorf("Step() = %+v; want needs-human с причиной вызова", result)
+				}
+				f.expectStage(store.StageNeedsHuman, "", cause)
+				call := f.roles.calls[0]
+				last := events(t, f)
+				if entry := last[len(last)-1]; entry.Stage != store.StageNeedsHuman || entry.CallID != call.ID ||
+					entry.Role != runner.RoleDeveloper || entry.Reason != result.Reason {
+					t.Errorf("запись в журнале = %+v; want needs-human с вызовом %d и причиной", entry, call.ID)
+				}
+				if len(f.gh.labeled) != 1 || f.gh.labeled[0] != 11 || len(f.gh.labels) != 1 ||
+					f.gh.labels[0] != store.LabelNeedsHuman {
+					t.Errorf("метки = %v %v; want %s на issue 11", f.gh.labeled, f.gh.labels, store.LabelNeedsHuman)
+				}
+				if again := f.step(); again != result || len(f.roles.commands) != 1 {
+					t.Errorf("повторный Step() = %+v, команд %d; want тот же результат без новой выдачи",
+						again, len(f.roles.commands))
+				}
+			})
+
+			// Первый переход к человеку не завершился: GitHub отказал на метке либо процесс оборван
+			// между концом вызова и записью. Повторный шаг и обе сверки находят тот же вызов.
+			for _, way := range []struct {
+				name  string
+				again func(f *fixture) (Result, error)
+			}{
+				{name: "next Step", again: func(f *fixture) (Result, error) {
+					return f.d.Step(context.Background(), f.task.ID)
+				}},
+				{name: "Recover", again: func(f *fixture) (Result, error) {
+					return f.d.Recover(context.Background(), f.task.ID)
+				}},
+				{name: "Recheck", again: func(f *fixture) (Result, error) {
+					return f.d.Recheck(context.Background(), f.task.ID)
+				}},
+			} {
+				t.Run(way.name, func(t *testing.T) {
+					f := newFixture(t, 0)
+					f.roles.failed, f.roles.bare = cause, true
+					f.gh.labelErr = github.ErrUnavailable
+					if _, err := f.d.Step(context.Background(), f.task.ID); !errors.Is(err, github.ErrUnavailable) {
+						t.Fatalf("Step() при отказе на метке error = %v; want %v", err, github.ErrUnavailable)
+					}
+					f.expectStage(store.StageDeveloping, "", "")
+					f.gh.labelErr = nil
+					call := f.roles.calls[0]
+
+					result, err := way.again(f)
+					if err != nil || result.Stage != store.StageNeedsHuman || !strings.Contains(result.Reason, cause) {
+						t.Errorf("%s() = %+v, %v; want needs-human с причиной вызова", way.name, result, err)
+					}
+					f.expectStage(store.StageNeedsHuman, "", cause)
+					last := events(t, f)
+					if entry := last[len(last)-1]; entry.Stage != store.StageNeedsHuman || entry.CallID != call.ID ||
+						entry.Role != runner.RoleDeveloper {
+						t.Errorf("запись = %+v; want needs-human с вызовом %d роли developer", entry, call.ID)
+					}
+					if len(f.gh.labeled) != 1 || len(f.gh.labels) != 1 || f.gh.labels[0] != store.LabelNeedsHuman {
+						t.Errorf("метки = %v %v; want %s", f.gh.labeled, f.gh.labels, store.LabelNeedsHuman)
+					}
+					if len(f.roles.commands) != 1 {
+						t.Errorf("команд %d; want 1: повторной выдачи нет", len(f.roles.commands))
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestCallOfARoleThatWorkedKeepsItsWayWhateverConfirmedItsStop(t *testing.T) {
+	// Роль работала — у вызова есть сессия: это не сбой до её запуска, кто бы ни подтвердил
+	// остановку вызова. Вызов, оборванный перезапуском, и вызов роли, завершённой с ошибкой,
+	// ведут себя как прежде: запись о прерывании пишется один раз, повторной выдачи нет, PR ищется
+	// как раньше. Успешный вызов — тоже.
+	for _, tc := range []struct {
+		name, cause string
+		checked     bool // the stop was confirmed by another process of the coordinator
+		active      bool // the stop is not confirmed yet: this very check confirms it
+	}{
+		{name: "successful call"},
+		{name: "role ended with an error", cause: "kilo run завершился с кодом возврата 1"},
+		{name: "role ended with an error, stop confirmed by another process", cause: "kilo run завершился с кодом возврата 1; " +
+			runner.ConfirmedStop + "контейнер вызова kilo-man-call-1 не работает", checked: true},
+		{name: "cut off by a restart, confirmed by this very check", active: true},
+		{name: "cut off by a restart, confirmed by another process", cause: "исполнитель не знает вызова; " +
+			runner.ConfirmedStop + "контейнер вызова kilo-man-call-1 не работает", checked: true},
+	} {
+		for _, pull := range []struct {
+			name, stage, sha string
+			opened           bool
+		}{
+			{name: "without a pull request", stage: store.StageWaitingPR},
+			{name: "with the pull request", stage: store.StageWaitingPRCI, sha: headA, opened: true},
+		} {
+			prepare := func(t *testing.T) (*fixture, store.Call) {
+				t.Helper()
+				f := newFixture(t, 0)
+				ctx := context.Background()
+				call, err := f.st.StartCall(ctx, f.attempt.ID, runner.RoleDeveloper, "mark-1")
+				if err != nil {
+					t.Fatalf("StartCall() error = %v", err)
+				}
+				// The report of the executor is in the record, as learn keeps it.
+				report := call
+				report.Session, report.Err = "ses_developer", tc.cause
+				if _, err := f.st.SaveCallReport(ctx, report); err != nil {
+					t.Fatalf("SaveCallReport() error = %v", err)
+				}
+				if !tc.active {
+					call.State, call.Err = store.CallStopped, tc.cause
+					if _, err := f.st.SettleCall(ctx, call, tc.checked); err != nil {
+						t.Fatalf("SettleCall() error = %v", err)
+					}
+				}
+				if pull.opened {
+					f.openPull(headA)
+				}
+				return f, call
+			}
+			for _, way := range []struct {
+				name string
+				lead func(f *fixture) (Result, error)
+			}{
+				{name: "Recover", lead: func(f *fixture) (Result, error) {
+					return f.d.Recover(context.Background(), f.task.ID)
+				}},
+				{name: "Step", lead: func(f *fixture) (Result, error) {
+					return f.d.Step(context.Background(), f.task.ID)
+				}},
+				{name: "Recheck", lead: func(f *fixture) (Result, error) {
+					return f.d.Recheck(context.Background(), f.task.ID)
+				}},
+			} {
+				t.Run(tc.name+" "+pull.name+" "+way.name, func(t *testing.T) {
+					f, call := prepare(t)
+					result, err := way.lead(f)
+					if err != nil || result.Stage != pull.stage || result.SHA != pull.sha ||
+						len(f.gh.labels) != 0 || len(f.roles.commands) != 0 {
+						t.Errorf("%s() = %+v, %v, метки %v, команд %d; want %s без метки и без выдачи",
+							way.name, result, err, f.gh.labels, len(f.roles.commands), pull.stage)
+					}
+					if got := f.interruptions(call.ID); got != 1 {
+						t.Errorf("записей о прерывании = %d; want 1", got)
+					}
+				})
+			}
+		}
+	}
 }
 
 func TestHistoryLinksBothCommitsRolesAndStagesOfOneAttempt(t *testing.T) {

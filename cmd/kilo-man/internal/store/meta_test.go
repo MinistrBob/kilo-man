@@ -210,3 +210,65 @@ func TestSchemaWithoutMigratedColumnsIsRefusedByName(t *testing.T) {
 	}
 	live.Close()
 }
+
+func TestDatabaseBeforeTheTimeOfTheCheckGetsTheColumn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kilo-man.db")
+	former, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	ctx := context.Background()
+	reserved, err := former.Reserve(ctx, issue("R", "I_21", 21, "Прежняя"), 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	call, err := former.StartCall(ctx, reserved.Attempt.ID, "developer", "mark-1")
+	if err != nil {
+		t.Fatalf("StartCall() error = %v", err)
+	}
+	call.State, call.Err = CallStopped, "контейнер вызова не создан; остановка подтверждена: контейнера вызова нет в Docker"
+	if err := former.FinishCall(ctx, call); err != nil {
+		t.Fatalf("FinishCall() error = %v", err)
+	}
+	if err := former.Close(); err != nil {
+		t.Fatalf("close database: %v", err)
+	}
+	// Прежняя схема: у вызовов нет времени сверки.
+	raw, err := sql.Open("sqlite", "file:"+path+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	if _, err := raw.Exec(`ALTER TABLE calls DROP COLUMN stop_checked_at`); err != nil {
+		t.Fatalf("drop column: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close database: %v", err)
+	}
+	refused, err := OpenReadonly(path)
+	if !errors.Is(err, ErrSchema) || refused != nil || !strings.Contains(err.Error(), "calls.stop_checked_at") {
+		t.Errorf("OpenReadonly() без времени сверки = %v, %v; want nil и %v с именем столбца", refused, err, ErrSchema)
+	}
+
+	// Координатор этой версии дополняет схему: прежний вызов читается без времени сверки — его
+	// остановку не подтверждала никакая сверка, — а запись сверки поверх нового ставит время.
+	coordinator, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open() прежней базы error = %v", err)
+	}
+	t.Cleanup(func() { coordinator.Close() })
+	stored, err := coordinator.Call(ctx, call.ID)
+	if err != nil || stored.State != CallStopped || stored.Err != call.Err || !stored.StopCheckedAt.IsZero() {
+		t.Errorf("Call() = %+v, %v; want прежний вызов с причиной и без времени сверки", stored, err)
+	}
+	next, err := coordinator.StartCall(ctx, reserved.Attempt.ID, "developer", "mark-2")
+	if err != nil {
+		t.Fatalf("StartCall() после миграции error = %v", err)
+	}
+	next.State = CallStopped
+	if written, err := coordinator.SettleCall(ctx, next, true); err != nil || !written {
+		t.Errorf("SettleCall() после миграции = %t, %v; want записан", written, err)
+	}
+	if stored, err := coordinator.Call(ctx, next.ID); err != nil || stored.StopCheckedAt.IsZero() {
+		t.Errorf("Call() = %+v, %v; want время сверки после миграции", stored, err)
+	}
+}

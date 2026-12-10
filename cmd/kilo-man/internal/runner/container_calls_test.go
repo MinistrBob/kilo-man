@@ -674,19 +674,41 @@ func TestContainerCallStaysUnknownOnForeignLabel(t *testing.T) {
 	f.slotFree()
 }
 
+// uncreated and unstarted are the stands-in of Docker that refuse one step of the launch of the
+// container and answer the rest as the stand does, as a daemon that is reached but fails.
+type uncreated struct{ Containers }
+
+func (uncreated) Create(context.Context, ContainerSpec) (string, error) {
+	return "", &EngineError{Status: http.StatusInternalServerError, Message: "driver failed"}
+}
+
+type unstarted struct{ Containers }
+
+func (unstarted) Start(context.Context, string) error {
+	return &EngineError{Status: http.StatusInternalServerError, Message: "driver failed"}
+}
+
 func TestContainerCallEndsWhenExecutorRefusesOrVanishes(t *testing.T) {
 	for _, tc := range []struct {
 		name, note string
 		refusal    int
-		down       bool
+		refuse     string // create or start: the daemon fails that step of the launch
+		silent     bool   // the executor never answers
 	}{
+		{name: "container not created", note: "контейнер вызова не создан", refuse: "create"},
+		{name: "container not started", note: "контейнер вызова не запущен", refuse: "start"},
 		{name: "executor refuses the call", note: "исполнитель не принял вызов", refusal: http.StatusConflict},
-		{name: "executor never answers", note: "исполнитель не ответил", down: true},
+		{name: "executor never answers", note: "исполнитель не ответил", silent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newContainerFixture(t)
 			f.executor.refusal = tc.refusal
-			if tc.down {
+			switch {
+			case tc.refuse == "create":
+				f.calls.containers = uncreated{f.containers}
+			case tc.refuse == "start":
+				f.calls.containers = unstarted{f.containers}
+			case tc.silent:
 				f.executor.server.Close()
 				f.calls.pace.ready = 100 * time.Millisecond
 			}
@@ -695,10 +717,78 @@ func TestContainerCallEndsWhenExecutorRefusesOrVanishes(t *testing.T) {
 				!strings.Contains(call.Err, "остановка подтверждена") || call.Session != "" {
 				t.Errorf("Call() = %+v, %v; want остановленный вызов с причиной %q: контейнер остановлен", call, err, tc.note)
 			}
+			// The run itself confirmed the stop by its inspection: no check took part, and the
+			// record keeps no time of one, whatever the confirmation in the reason says.
+			if stored, err := f.store.Call(context.Background(), call.ID); err != nil || !stored.StopCheckedAt.IsZero() {
+				t.Errorf("Call() в базе = %+v, %v; want без времени сверки: остановку подтвердил сам запуск", stored, err)
+			}
 			f.slotFree()
 			f.ranByNobody()
 		})
 	}
+}
+
+func TestRecheckKeepsTheTimeOfItsConfirmation(t *testing.T) {
+	// The check confirms the stop of a call the restart cut off: the record keeps the time of the
+	// check, with or without a report of the executor, and a check that confirms nothing keeps none.
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	attempt := f.reserved.Attempt.ID
+	window := f.calls.pace.ready + f.calls.pace.grace
+
+	// The executor lost the call: no session comes into the record.
+	f.containers.set("kilo-man-call-1", true)
+	lost, err := f.calls.startCall(ctx, attempt, RoleDeveloper, "mark-1")
+	if err != nil {
+		t.Fatalf("startCall() error = %v", err)
+	}
+	clockOf(f.calls, lost, window-time.Second)
+	if _, err := f.calls.Recheck(ctx, lost); !errors.Is(err, ErrExecutorNotReady) {
+		t.Fatalf("Recheck() внутри срока запуска error = %v; want %v", err, ErrExecutorNotReady)
+	}
+	if stored, err := f.store.Call(ctx, lost.ID); err != nil || !stored.StopCheckedAt.IsZero() {
+		t.Errorf("Call() после сверки в окне запуска = %+v, %v; want без времени сверки", stored, err)
+	}
+	clockOf(f.calls, lost, window)
+	after, err := f.calls.Recheck(ctx, lost)
+	if err != nil || after.State != store.CallStopped || after.Session != "" || after.StopCheckedAt.IsZero() {
+		t.Errorf("Recheck() = %+v, %v; want остановленный вызов без сессии и со временем сверки", after, err)
+	}
+
+	// The executor knows how the role ended: its report and the session come with the time.
+	f.executor.know(2, CallState{ID: 2, State: store.CallStopped, Session: "ses_cut",
+		Output: "/var/log/kilo-man/call-2.log"}, true)
+	f.containers.set("kilo-man-call-2", true)
+	worked, err := f.calls.startCall(ctx, attempt, RoleDeveloper, "mark-2")
+	if err != nil {
+		t.Fatalf("startCall() error = %v", err)
+	}
+	clockOf(f.calls, worked, window)
+	after, err = f.calls.Recheck(ctx, worked)
+	if err != nil || after.State != store.CallStopped || after.Session != "ses_cut" || after.StopCheckedAt.IsZero() {
+		t.Errorf("Recheck() = %+v, %v; want остановленный вызов с сессией и со временем сверки", after, err)
+	}
+
+	// A check that cannot inspect the container confirms nothing and keeps no time.
+	third, err := f.calls.startCall(ctx, attempt, RoleDeveloper, "mark-3")
+	if err != nil {
+		t.Fatalf("startCall() error = %v", err)
+	}
+	clockOf(f.calls, third, window)
+	f.containers.blind = true
+	if _, err := f.calls.Recheck(ctx, third); !errors.Is(err, store.ErrCallActive) {
+		t.Fatalf("Recheck() без осмотра error = %v; want %v", err, store.ErrCallActive)
+	}
+	if stored, err := f.store.Call(ctx, third.ID); err != nil || stored.State != store.CallUnknown ||
+		!stored.StopCheckedAt.IsZero() {
+		t.Errorf("Call() = %+v, %v; want неизвестный вызов без времени сверки", stored, err)
+	}
+	f.containers.blind = false
+	if after, err = f.calls.Recheck(ctx, third); err != nil || after.State != store.CallStopped ||
+		after.StopCheckedAt.IsZero() {
+		t.Errorf("Recheck() после восстановления Docker = %+v, %v; want остановленный вызов со временем сверки", after, err)
+	}
+	f.slotFree()
 }
 
 func TestRecheckLeavesActiveCallAloneWhileRoleRuns(t *testing.T) {
@@ -1351,7 +1441,7 @@ func TestRecheckReportsTheConfirmedStopWhenItsOwnInspectionFails(t *testing.T) {
 		f.containers.set("kilo-man-call-1", false)
 		other := call
 		other.State, other.Err = store.CallStopped, confirmed
-		if _, err := f.store.SettleCall(ctx, other); err != nil {
+		if _, err := f.store.SettleCall(ctx, other, false); err != nil {
 			t.Errorf("SettleCall() другого писателя error = %v", err)
 		}
 		f.containers.blind = true

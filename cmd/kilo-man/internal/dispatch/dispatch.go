@@ -204,12 +204,13 @@ func (d *Dispatcher) failedFirstCall(ctx context.Context, attempt store.Attempt,
 }
 
 // failedBeforeStart says the call ended before the role produced anything, as when the worktree
-// could not be prepared: it stopped with a failure and without a session. A call whose stop a
-// check confirmed after an interruption is not one: the role may have worked before the restart,
-// and the reason of such a call ends with the confirmation of the check.
+// could not be prepared or the container of the call was never started: it stopped with a failure
+// and without a session, and no check confirmed its stop. A call cut off by a restart is not one:
+// a check confirmed its stop after the run that made the call went down, and the role may have
+// worked before that. The mark of the check stands in the record (store.Call.StopCheckedAt) and
+// not in the reason, which the run that made the call ends with the same confirmation.
 func failedBeforeStart(call store.Call) bool {
-	return call.State == store.CallStopped && call.Err != "" && call.Session == "" &&
-		!strings.Contains(call.Err, runner.ConfirmedStop)
+	return call.State == store.CallStopped && call.Err != "" && call.Session == "" && call.StopCheckedAt.IsZero()
 }
 
 // findPull looks for the pull request of the task branch. Without one the attempt waits for it;

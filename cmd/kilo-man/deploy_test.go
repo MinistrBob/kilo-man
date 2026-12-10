@@ -436,8 +436,71 @@ func TestDispatchRecoverConfirmsTheStopByTheContainer(t *testing.T) {
 	}
 	t.Cleanup(func() { st.Close() })
 	if saved, err := st.Call(context.Background(), call.ID); err != nil || saved.State != store.CallStopped ||
-		!strings.Contains(saved.Err, "остановка подтверждена: контейнер вызова kilo-man-call-1 не работает") {
-		t.Errorf("Call() = %+v, %v; want остановленный вызов с подтверждением осмотром", saved, err)
+		!strings.Contains(saved.Err, "остановка подтверждена: контейнер вызова kilo-man-call-1 не работает") ||
+		saved.StopCheckedAt.IsZero() {
+		t.Errorf("Call() = %+v, %v; want остановленный вызов с подтверждением осмотром и временем сверки", saved, err)
+	}
+	slotReleased(t, db, reserved.Attempt.ID)
+}
+
+// TestDispatchSendsTheFirstCallFailedBeforeTheStartToTheHuman runs the plain step of dispatch in
+// the container mode against the stand-ins of Docker and GitHub: Docker refuses the container of
+// the call, so the role never starts. The run itself confirms the stop by its inspection, and
+// the reason of the call ends with that confirmation, as the reason of a call cut off by a
+// restart does. The attempt goes to the human with the cause and the label, and no pull request
+// is looked for: the developer opened none.
+func TestDispatchSendsTheFirstCallFailedBeforeTheStartToTheHuman(t *testing.T) {
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.RequestURI())
+		io.WriteString(w, `[{"name":"status:needs-human"}]`)
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	db, reserved := reservedTask(t)
+	docker := newFakeDocker(t)
+	docker.refuse = http.StatusInternalServerError
+
+	args := []string{"dispatch", "--db", db, "--task", strconv.Itoa(int(reserved.Task.ID)), "--github", "example/tp",
+		"--repo", "/work/tp", "--worktree", "/work/issue-9", "--branch", "feature/9-single-slot",
+		"--spec", "https://github.com/example/tp/blob/644fba9/docs/spec.md", "--checks", "check",
+		"--reviewer", "reviewer-bot", "--model", "provider/model",
+		"--executor-image", "kilo-man-executor:test", "--executor-network", "kilo-man_internal",
+		"--docker", docker.server.URL}
+	var stdout, stderr bytes.Buffer
+	code := run(args, &stdout, &stderr)
+	var result dispatch.Result
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+		t.Fatalf("dispatch = %d, stdout = %q, stderr = %q; want JSON результата", code, stdout.String(), stderr.String())
+	}
+	if code != 0 || stderr.String() != "" || result.Stage != store.StageNeedsHuman || result.SHA != "" ||
+		!strings.Contains(result.Reason, "вызов developer первой выдачи") ||
+		!strings.Contains(result.Reason, "контейнер вызова не создан") {
+		t.Errorf("dispatch = %d, %s, stderr = %q; want %s с причиной вызова",
+			code, stdout.String(), stderr.String(), store.StageNeedsHuman)
+	}
+	// The label is the only request to GitHub: no pull request was looked for.
+	if want := "POST /repos/example/tp/issues/9/labels"; strings.Join(requests, "|") != want {
+		t.Errorf("GitHub = %q; want только постановку метки: %q", requests, want)
+	}
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() после шага error = %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	ctx := context.Background()
+	// The run itself confirmed the stop: the record keeps the cause of Docker and no time of a check.
+	call, err := st.Call(ctx, 1)
+	if err != nil || call.State != store.CallStopped || call.Session != "" || !call.StopCheckedAt.IsZero() ||
+		!strings.Contains(call.Err, "контейнер вызова не создан") || !strings.Contains(call.Err, "остановка подтверждена") {
+		t.Errorf("Call() = %+v, %v; want остановленный вызов без сессии и времени сверки, с причиной отказа Docker",
+			call, err)
+	}
+	entries, err := st.Events(ctx, reserved.Attempt.ID)
+	if err != nil || len(entries) != 1 || entries[0].Stage != store.StageNeedsHuman ||
+		entries[0].CallID != call.ID || entries[0].Role != runner.RoleDeveloper || entries[0].Reason != result.Reason {
+		t.Errorf("Events() = %+v, %v; want одна запись needs-human с вызовом %d и причиной", entries, err, call.ID)
 	}
 	slotReleased(t, db, reserved.Attempt.ID)
 }

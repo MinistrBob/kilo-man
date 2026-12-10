@@ -460,7 +460,7 @@ func (s *Store) IssuedCalls(ctx context.Context, attemptID int64, stage, role st
 // Calls returns the calls of the role the attempt has, oldest first, or ErrNotFound when it
 // has none.
 func (s *Store) Calls(ctx context.Context, attemptID int64, role string) ([]Call, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at
+	rows, err := s.db.QueryContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at, stop_checked_at
 		FROM calls WHERE attempt_id = ? AND role = ? ORDER BY id`, attemptID, role)
 	if err != nil {
 		return nil, fmt.Errorf("чтение вызовов роли %s попытки %d: %w", role, attemptID, err)
@@ -687,13 +687,15 @@ func (s *Store) Remarks(ctx context.Context, attemptID int64) ([]Remark, error) 
 }
 
 // migrate brings a database created by a former schema to the current one: the attempts get
-// their stage, the body of their issue and the commit of the merge, an attempt that has no stage
-// starts in the developing stage, the pull requests get the commit of the base branch, and the
-// journal gets the kind of its entries.
+// their stage, the body of their issue and the commit of the merge, the calls get the time of the
+// check that confirmed their stop, an attempt that has no stage starts in the developing stage,
+// the pull requests get the commit of the base branch, and the journal gets the kind of its
+// entries. A call recorded before the column existed keeps no time: no check confirmed its stop.
 func migrate(db *sql.DB) error {
 	for _, column := range []struct{ table, name string }{
 		{"attempts", "stage"}, {"attempts", "reason"}, {"attempts", "sha"}, {"attempts", "issue_body"},
 		{"attempts", "merge_sha"}, {"pull_requests", "base_sha"}, {"events", "kind"},
+		{"calls", "stop_checked_at"},
 	} {
 		present, err := hasColumn(db, column.table, column.name)
 		if err != nil {

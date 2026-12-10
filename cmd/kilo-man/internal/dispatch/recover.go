@@ -254,7 +254,9 @@ func (d *Dispatcher) toHuman(ctx context.Context, attempt store.Attempt, call st
 // pull request of the branch of the task and the commit of the working branch, and the attempt
 // waits for its checks or for the pull request itself. A first call that failed before the role
 // started goes to the human instead, as on the step that saw it: that step may have failed on
-// the label or have been cut off before the entry, and the call is found here without one.
+// the label or have been cut off before the entry, and the call is found here without one. The
+// rule leaves out the call this very check confirmed: the restart of the coordinator cut that
+// one off, and the role may have worked.
 func (d *Dispatcher) recoveredDeveloping(ctx context.Context, attempt store.Attempt, r recovery) (Result, error) {
 	if !r.checked && failedBeforeStart(r.call) {
 		return d.failedFirstCall(ctx, attempt, r.call)
