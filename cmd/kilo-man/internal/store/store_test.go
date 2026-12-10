@@ -899,3 +899,50 @@ func TestSettleCallKeepsTheTimeOfTheCheckThatConfirmedTheStop(t *testing.T) {
 		t.Errorf("AttemptCalls() = %+v, %v; want время сверки у вызова %d", every, err, waiting.ID)
 	}
 }
+
+func TestPostCallKeepsTheTimeTheCallReachedTheExecutor(t *testing.T) {
+	// The dispatcher tells a first call that failed before the role started from one that may
+	// have worked by this time: a call without it never reached its executor, so the role could
+	// not start, whatever confirmed the stop.
+	store, _ := open(t)
+	ctx := context.Background()
+	reserved, err := store.Reserve(ctx, issue("R", "I_5", 5, "Пятая"), 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	call, err := store.StartCall(ctx, reserved.Attempt.ID, "developer", "mark-1")
+	if err != nil {
+		t.Fatalf("StartCall() error = %v", err)
+	}
+	stored, err := store.Call(ctx, call.ID)
+	if err != nil || !stored.PostedAt.IsZero() {
+		t.Errorf("Call() до передачи = %+v, %v; want без времени передачи", stored, err)
+	}
+	if err := store.PostCall(ctx, call.ID); err != nil {
+		t.Fatalf("PostCall() error = %v", err)
+	}
+	posted, err := store.Call(ctx, call.ID)
+	if err != nil || posted.PostedAt.IsZero() || posted.PostedAt.Before(call.StartedAt) || posted.State != CallActive {
+		t.Errorf("Call() = %+v, %v; want активный вызов со временем передачи не раньше начала", posted, err)
+	}
+	// The time is written once, and nothing else of the record changes.
+	if err := store.PostCall(ctx, call.ID); err != nil {
+		t.Errorf("PostCall() повторно error = %v", err)
+	}
+	if stored, err := store.Call(ctx, call.ID); err != nil || !stored.PostedAt.Equal(posted.PostedAt) {
+		t.Errorf("Call() после повторной передачи = %+v, %v; want прежнее время передачи", stored, err)
+	}
+	// The end of the call does not touch the time, whatever confirms the stop.
+	ended := posted
+	ended.State, ended.Err = CallStopped, "исполнитель не знает вызова"
+	if written, err := store.SettleCall(ctx, ended, true); err != nil || !written {
+		t.Fatalf("SettleCall() = %t, %v; want записан", written, err)
+	}
+	calls, err := store.Calls(ctx, reserved.Attempt.ID, "developer")
+	if err != nil || len(calls) != 1 || !calls[0].PostedAt.Equal(posted.PostedAt) || calls[0].StopCheckedAt.IsZero() {
+		t.Errorf("Calls() = %+v, %v; want время передачи и время сверки у одного вызова", calls, err)
+	}
+	if err := store.PostCall(ctx, call.ID+100); !errors.Is(err, ErrNotFound) {
+		t.Errorf("PostCall() отсутствующего вызова error = %v; want %v", err, ErrNotFound)
+	}
+}

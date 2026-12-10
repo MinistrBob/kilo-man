@@ -90,17 +90,18 @@ CREATE TABLE IF NOT EXISTS sessions (
 	PRIMARY KEY (task_id, role)
 );
 CREATE TABLE IF NOT EXISTS calls (
-	id          INTEGER PRIMARY KEY,
-	attempt_id  INTEGER NOT NULL REFERENCES attempts(id),
-	role        TEXT NOT NULL,
-	mark        TEXT NOT NULL,
-	state       TEXT NOT NULL,
-	session_id  TEXT NOT NULL,
- output     TEXT NOT NULL,
- error      TEXT NOT NULL,
- started_at  TEXT NOT NULL,
- finished_at TEXT NOT NULL,
- stop_checked_at TEXT NOT NULL DEFAULT ''
+	id              INTEGER PRIMARY KEY,
+	attempt_id      INTEGER NOT NULL REFERENCES attempts(id),
+	role            TEXT NOT NULL,
+	mark            TEXT NOT NULL,
+	state           TEXT NOT NULL,
+	session_id      TEXT NOT NULL,
+	output          TEXT NOT NULL,
+	error           TEXT NOT NULL,
+	started_at      TEXT NOT NULL,
+	finished_at     TEXT NOT NULL,
+	stop_checked_at TEXT NOT NULL DEFAULT '',
+	posted_at       TEXT NOT NULL DEFAULT ''
 );
 `
 
@@ -166,9 +167,12 @@ type Session struct {
 
 // Call is one run of a role for an attempt. FinishedAt is zero until the call ends. Mark reaches
 // every process of the call in its environment and lets a later check find the ones still running.
-// StopCheckedAt is the time a check (Recheck) confirmed the stop of the call after the run that
-// made the call stopped speaking for it, as after a restart of the coordinator; it is zero while
-// no check did, also for a call whose stop the run itself confirmed by its inspection.
+// PostedAt is the time the run handed the call to the executor of its container: from then on the
+// role may start. It is zero while that did not happen — always in the local mode —, so the role
+// could not have started, whatever confirmed the stop. StopCheckedAt is the time a check (Recheck)
+// confirmed the stop of the call after the run that made the call stopped speaking for it, as
+// after a restart of the coordinator; it is zero while no check did, also for a call whose stop
+// the run itself confirmed by its inspection.
 type Call struct {
 	ID            int64
 	AttemptID     int64
@@ -181,6 +185,7 @@ type Call struct {
 	StartedAt     time.Time
 	FinishedAt    time.Time
 	StopCheckedAt time.Time
+	PostedAt      time.Time
 }
 
 // Store is an open SQLite database.
@@ -587,6 +592,28 @@ func (s *Store) SettleCall(ctx context.Context, call Call, checked bool) (bool, 
 	return false, nil
 }
 
+// PostCall records that the run handed the call to the executor of its container: from then on
+// the role may start. The time is written once: a call that was posted already stays as it is.
+func (s *Store) PostCall(ctx context.Context, callID int64) error {
+	updated, err := s.db.ExecContext(ctx, `UPDATE calls SET posted_at = ? WHERE id = ? AND posted_at = ''`,
+		formatTime(now()), callID)
+	if err != nil {
+		return fmt.Errorf("передача вызова %d исполнителю: %w", callID, err)
+	}
+	count, err := updated.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("передача вызова %d исполнителю: %w", callID, err)
+	}
+	if count == 1 {
+		return nil
+	}
+	// Nothing was written: the call is gone, or it was posted already.
+	if _, err := s.Call(ctx, callID); err != nil {
+		return fmt.Errorf("передача вызова %d исполнителю: %w", callID, err)
+	}
+	return nil
+}
+
 // SaveCallReport stores the report of the executor for the call — the session ID, the link to the
 // full output and the failure text of the role — unless a report is in the record already: the
 // first report stands, and a writer that learned less does not replace it. The state and the time
@@ -614,7 +641,7 @@ func (s *Store) SaveCallReport(ctx context.Context, call Call) (bool, error) {
 
 // Call returns the stored call, or ErrNotFound when it does not exist.
 func (s *Store) Call(ctx context.Context, id int64) (Call, error) {
-	call, err := scanCall(s.db.QueryRowContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at, stop_checked_at
+	call, err := scanCall(s.db.QueryRowContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at, stop_checked_at, posted_at
 		FROM calls WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Call{}, fmt.Errorf("вызов %d: %w", id, ErrNotFound)
@@ -625,7 +652,7 @@ func (s *Store) Call(ctx context.Context, id int64) (Call, error) {
 // UnconfirmedCall returns the call of the attempt whose process is not confirmed stopped, or
 // ErrNotFound when the attempt has none.
 func (s *Store) UnconfirmedCall(ctx context.Context, attemptID int64) (Call, error) {
-	call, err := scanCall(s.db.QueryRowContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at, stop_checked_at
+	call, err := scanCall(s.db.QueryRowContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at, stop_checked_at, posted_at
 		FROM calls WHERE attempt_id = ? AND state <> ? ORDER BY id DESC LIMIT 1`, attemptID, CallStopped))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Call{}, fmt.Errorf("попытка %d: %w", attemptID, ErrNotFound)
@@ -648,7 +675,7 @@ func (s *Store) FreeSlot(ctx context.Context, slotLimit int) (bool, error) {
 // from the journal: a coordinator that stopped between the end of a call and its entry leaves
 // the call without one.
 func (s *Store) UnjournaledCall(ctx context.Context, attemptID int64, role string) (Call, error) {
-	call, err := scanCall(s.db.QueryRowContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at, stop_checked_at
+	call, err := scanCall(s.db.QueryRowContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at, stop_checked_at, posted_at
 		FROM calls WHERE attempt_id = ? AND role = ? AND NOT EXISTS (SELECT 1 FROM events WHERE events.call_id = calls.id)
 		ORDER BY id DESC LIMIT 1`, attemptID, role))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -660,7 +687,7 @@ func (s *Store) UnjournaledCall(ctx context.Context, attemptID int64, role strin
 // UnconfirmedCalls lists the calls of every attempt whose process is not confirmed stopped,
 // oldest first. An empty list means that every call is confirmed stopped.
 func (s *Store) UnconfirmedCalls(ctx context.Context) ([]Call, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at, stop_checked_at
+	rows, err := s.db.QueryContext(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at, stop_checked_at, posted_at
 		FROM calls WHERE state <> ? ORDER BY id`, CallStopped)
 	if err != nil {
 		return nil, fmt.Errorf("поиск вызовов без подтверждения: %w", err)
@@ -827,9 +854,9 @@ func scanSlot(row *sql.Row) (Slot, error) {
 
 func scanCall(row scanner) (Call, error) {
 	var call Call
-	var started, finished, checked string
+	var started, finished, checked, posted string
 	err := row.Scan(&call.ID, &call.AttemptID, &call.Role, &call.Mark, &call.State, &call.Session, &call.Output,
-		&call.Err, &started, &finished, &checked)
+		&call.Err, &started, &finished, &checked, &posted)
 	if err != nil {
 		return Call{}, err
 	}
@@ -843,6 +870,11 @@ func scanCall(row scanner) (Call, error) {
 	}
 	if checked != "" {
 		if call.StopCheckedAt, err = parseTime(checked); err != nil {
+			return Call{}, err
+		}
+	}
+	if posted != "" {
+		if call.PostedAt, err = parseTime(posted); err != nil {
 			return Call{}, err
 		}
 	}

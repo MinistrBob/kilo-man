@@ -167,8 +167,10 @@ func (c *Calls) learn(ctx context.Context, callID int64, reported CallState) err
 // record with its text and adds only the reason of its inspection; a record whose stop another
 // writer confirmed already is not written over, whatever this one learned. checked says a check
 // (Recheck) confirms the stop, and not the run that made the call: the record keeps the time of
-// the check apart. The reason alone does not tell the two apart, since both end it with the
-// confirmation, so the dispatcher reads the mark of the record.
+// the check apart. The reason alone does not tell who confirmed the stop, since both end it with
+// the confirmation. Whether the role could have started at all is kept apart as well, by the
+// time the call was posted to the executor (askExecutor): the dispatcher reads both from the
+// record and nothing from the reason.
 func (c *Calls) settle(ctx context.Context, callID int64, reported CallState, confirmed bool, verdict, notes string,
 	checked bool) (store.Call, error) {
 	call, err := c.store.Call(ctx, callID)
@@ -238,6 +240,13 @@ func (c *Calls) askExecutor(ctx context.Context, callID int64, request CallReque
 	}
 	if reported, err = executor.Start(ctx, request); err != nil {
 		return reported, "исполнитель не принял вызов: " + err.Error()
+	}
+	// The executor took the call: from now on the role may start. The record keeps the moment, and
+	// the dispatcher tells a call that failed before the role started from one that may have
+	// worked by it. A record that cannot be written ends the call at once with the cause: the
+	// container of the call is stopped right after, as after any other failure of the run.
+	if err := c.store.PostCall(ctx, callID); err != nil {
+		return reported, "передача вызова исполнителю не записана: " + err.Error()
 	}
 	var notes []string
 	var unanswered time.Time // when the series of the transport errors began
@@ -461,8 +470,8 @@ func (c *Calls) Recheck(ctx context.Context, call store.Call) (store.Call, error
 // container: what kept the call waiting stays in the text, followed by the verdict of the
 // coordinator. The run that made the call writes it as well as a check: a call that failed before
 // the role started ends with the same confirmation as one cut off by a restart. The dispatcher
-// therefore tells the two apart by the mark of the record (store.Call.StopCheckedAt) and not by
-// this text, which stays for a human.
+// therefore tells the two apart by the record of the call (store.Call.PostedAt) and not by this
+// text, which stays for a human.
 const ConfirmedStop = "остановка подтверждена: "
 
 // text joins the parts that are not empty.

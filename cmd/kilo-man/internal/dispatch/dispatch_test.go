@@ -181,9 +181,11 @@ type fakeRoles struct {
 	nextOutput    string
 	afterCall     func(call store.Call)
 	// failed ends the next call stopped with this error; bare also takes its session away, as a
-	// failure before the role started does.
+	// failure before the role started does; posted hands the call to its executor first, as the
+	// run in the container mode does once the executor takes the call.
 	failed string
 	bare   bool
+	posted bool
 }
 
 func (f *fakeRoles) Assign(ctx context.Context, taskID int64, path, branch string) (store.Workspace, error) {
@@ -209,6 +211,11 @@ func (f *fakeRoles) Call(ctx context.Context, taskID int64, cmd runner.Command) 
 	call, err := f.st.StartCall(ctx, attempt.ID, cmd.Role, fmt.Sprintf("mark-%d", len(f.commands)))
 	if err != nil {
 		return store.Call{}, err
+	}
+	if f.posted {
+		if err := f.st.PostCall(ctx, call.ID); err != nil {
+			return store.Call{}, err
+		}
 	}
 	call.State, call.Session = store.CallStopped, "ses_"+cmd.Role
 	if f.unknown {
@@ -256,13 +263,14 @@ func (f *fakeRoles) Recheck(ctx context.Context, call store.Call) (store.Call, e
 	if f.recheckSilent {
 		return call, nil
 	}
-	// The executor confirms the stop: the call ends and the slot of its attempt goes free.
+	// The executor confirms the stop and records it as the check of the runner does, with the time
+	// of the check: the call ends and the slot of its attempt goes free.
 	saved, err := f.st.Call(ctx, call.ID)
 	if err != nil {
 		return store.Call{}, err
 	}
 	saved.State = store.CallStopped
-	if err := f.st.FinishCall(ctx, saved); err != nil {
+	if _, err := f.st.SettleCall(ctx, saved, true); err != nil {
 		return store.Call{}, err
 	}
 	if err := f.st.ReleaseSlot(ctx, call.AttemptID); err != nil && !errors.Is(err, store.ErrNotFound) {

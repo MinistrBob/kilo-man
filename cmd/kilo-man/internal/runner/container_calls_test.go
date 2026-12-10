@@ -454,6 +454,10 @@ func TestContainerCallRunsThroughExecutorAndRemovesContainer(t *testing.T) {
 		call.Output != "/var/log/kilo-man/call-1.log" {
 		t.Fatalf("Call() = %+v, %v; want остановленный вызов с сессией и путём лога исполнителя", call, err)
 	}
+	// The executor took the call: the record keeps the moment, and no check confirmed the stop.
+	if call.PostedAt.IsZero() || call.PostedAt.Before(call.StartedAt) || !call.StopCheckedAt.IsZero() {
+		t.Errorf("Call() = %+v; want время передачи вызова исполнителю не раньше начала вызова и без времени сверки", call)
+	}
 	if saved, err := f.store.Session(ctx, task, RoleDeveloper); err != nil || saved.ID != "ses_executor" {
 		t.Errorf("Session(developer) = %+v, %v; want ses_executor", saved, err)
 	}
@@ -718,9 +722,12 @@ func TestContainerCallEndsWhenExecutorRefusesOrVanishes(t *testing.T) {
 				t.Errorf("Call() = %+v, %v; want остановленный вызов с причиной %q: контейнер остановлен", call, err, tc.note)
 			}
 			// The run itself confirmed the stop by its inspection: no check took part, and the
-			// record keeps no time of one, whatever the confirmation in the reason says.
-			if stored, err := f.store.Call(context.Background(), call.ID); err != nil || !stored.StopCheckedAt.IsZero() {
-				t.Errorf("Call() в базе = %+v, %v; want без времени сверки: остановку подтвердил сам запуск", stored, err)
+			// record keeps no time of one, whatever the confirmation in the reason says. The
+			// executor never got the call, and the record keeps no time of that either.
+			if stored, err := f.store.Call(context.Background(), call.ID); err != nil || !stored.StopCheckedAt.IsZero() ||
+				!stored.PostedAt.IsZero() {
+				t.Errorf("Call() в базе = %+v, %v; want без времени сверки и передачи: остановку подтвердил сам запуск, вызов не дошёл до исполнителя",
+					stored, err)
 			}
 			f.slotFree()
 			f.ranByNobody()

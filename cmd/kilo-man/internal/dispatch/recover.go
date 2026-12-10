@@ -255,11 +255,12 @@ func (d *Dispatcher) toHuman(ctx context.Context, attempt store.Attempt, call st
 // waits for its checks or for the pull request itself. A first call that failed before the role
 // started goes to the human instead, as on the step that saw it: that step may have failed on
 // the label or have been cut off before the entry, and the call is found here without one. The
-// rule leaves out the call this very check confirmed: the restart of the coordinator cut that
-// one off, and the role may have worked.
+// record of the call decides and not the command: the stop may have been confirmed by this very
+// check, by the service or by confirm, and an attempt that waits for the human already keeps its
+// label and gets the cause of the call.
 func (d *Dispatcher) recoveredDeveloping(ctx context.Context, attempt store.Attempt, r recovery) (Result, error) {
-	if !r.checked && failedBeforeStart(r.call) {
-		return d.failedFirstCall(ctx, attempt, r.call)
+	if failedBeforeStart(r.call) {
+		return d.failedFirstCall(ctx, attempt, r)
 	}
 	pull, err := d.github.PullRequestByHead(ctx, d.config.Repo, d.config.Branch, d.config.Base)
 	if err != nil && !errors.Is(err, github.ErrNotFound) {
