@@ -34,8 +34,11 @@ const executorUsage = "kilo-man executor --listen <адрес> --logs <ката�
 const coordinatorUsage = "kilo-man coordinator --db <база SQLite> [--interval <длительность>] " + executorFlagsUsage + "\n"
 const confirmUsage = "kilo-man confirm --db <база SQLite> --task <id> " + executorFlagsUsage + "\n"
 const webUsage = "kilo-man web --db <база SQLite> --listen <адрес> --user <имя> --password-file <файл> [--slots <предел>]\n"
+
+// usage is the general text of the usage with the line of every command of run. A merge lost
+// web from it in PR #38; TestUsageListsEveryCommand catches such a loss.
 const usage = "kilo-man — координатор разработки\n\nkilo-man [--help]\n" + checkSpecUsage + connectUsage + runUsage +
-	dispatchUsage + admitUsage + mergeUsage + executorUsage + coordinatorUsage + confirmUsage
+	dispatchUsage + admitUsage + mergeUsage + executorUsage + coordinatorUsage + confirmUsage + webUsage
 
 // githubAPIEnv overrides the GitHub REST API base URL.
 const githubAPIEnv = "KILO_MAN_GITHUB_API_URL"
