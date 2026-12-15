@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/dispatch"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/policy"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
 
@@ -1278,5 +1280,581 @@ func TestMergeCommand(t *testing.T) {
 	if code := run([]string{"merge", "--help"}, &stdoutHelp, &stderrHelp); code != 0 || stdoutHelp.Len() != 0 ||
 		!strings.Contains(stderrHelp.String(), "kilo-man merge") {
 		t.Errorf("merge --help = %d, stdout = %q, stderr = %q; want 0 и справка", code, stdoutHelp.String(), stderrHelp.String())
+	}
+}
+
+// policyOfTheProject is the policy of the registered project of the tests: the manual
+// defaults with the settings of the target project.
+const policyOfTheProject = `{
+	"repo": "example/tp",
+	"branches": {"working": "origin/develop", "release": "main"},
+	"checks": [{"source": "github-actions", "name": "check"}],
+	"paths": ["cmd/kilo-man/"],
+	"reviewer": "reviewer-bot"
+}`
+
+// withPolicy changes one place of the policy of the project.
+func withPolicy(old, new string) string {
+	return strings.Replace(policyOfTheProject, old, new, 1)
+}
+
+// registeredProject writes the policy of the project under root, prepares the database under
+// root with the registration of the project and one reserved task of it, and returns the
+// database, the identifier of the task and the path of the policy.
+func registeredProject(t *testing.T, root, content string) (string, int64, string) {
+	t.Helper()
+	policyPath := filepath.Join(root, "policy.json")
+	if err := os.WriteFile(policyPath, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+	db := filepath.Join(root, "kilo-man.db")
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	ctx := context.Background()
+	if _, err := st.RegisterProject(ctx, store.Project{RepoID: "R_kgDOB", Name: "example/tp",
+		PolicyPath: policyPath}); err != nil {
+		t.Fatalf("RegisterProject() error = %v", err)
+	}
+	reserved, err := st.Reserve(ctx, github.Issue{RepoID: "R_kgDOB", IssueID: "I_11", Number: 11, Title: "Политика",
+		Body: "## Критерии приёмки", URL: "https://github.com/example/tp/issues/11"}, 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	return db, reserved.Task.ID, policyPath
+}
+
+// attemptOf reads the active attempt of the task from the database.
+func attemptOf(t *testing.T, db string, task int64) store.Attempt {
+	t.Helper()
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	defer st.Close()
+	attempt, err := st.ActiveAttempt(context.Background(), task)
+	if err != nil {
+		t.Fatalf("ActiveAttempt() error = %v", err)
+	}
+	return attempt
+}
+
+// projectClone creates a local target project — a bare origin with develop and its clone —
+// and the stand-in of the Kilo CLI that TestRunKiloCLI serves; it returns the clone and the
+// directory of the stand-in.
+func projectClone(t *testing.T, root string) (string, string) {
+	t.Helper()
+	origin, seed := filepath.Join(root, "origin.git"), filepath.Join(root, "seed")
+	repo, kiloDir := filepath.Join(root, "tp"), filepath.Join(root, "kilo")
+	gitFixture(t, root, "init", "--quiet", "--bare", "--template=", origin)
+	gitFixture(t, root, "init", "--quiet", "--template=", seed)
+	if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte("ТП\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, seed, "add", "--all")
+	gitFixture(t, seed, "commit", "--quiet", "-m", "initial")
+	gitFixture(t, seed, "push", "--quiet", origin, "HEAD:refs/heads/develop")
+	gitFixture(t, root, "clone", "--quiet", origin, repo)
+	if err := os.Mkdir(kiloDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nexec \"" + os.Args[0] + "\" -test.run=^TestRunKiloCLI$ -- \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(kiloDir, "kilo"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KILO_MAN_TEST_KILO", kiloDir)
+	return repo, kiloDir
+}
+
+// TestConnectRegistersTheProjectWithItsPolicy connects a target project into the database of
+// an installation of M1: the new build opens the database, the registration keeps the
+// identity of the repository and the path of the policy, and the policy that was read has the
+// manual defaults — automation off, every flag of the human on. A policy that cannot be used
+// or belongs to another project stops the connection before GitHub is asked.
+func TestConnectRegistersTheProjectWithItsPolicy(t *testing.T) {
+	const repository = `{"id":123,"node_id":"R_kgDOB","full_name":"example/tp"}`
+	const issue = `{"id":456,"node_id":"I_kwD","number":7,"title":"M2-01","body":"Подключить","html_url":"https://github.com/example/tp/issues/7"}`
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if strings.HasSuffix(r.URL.Path, "/issues/7") {
+			io.WriteString(w, issue)
+			return
+		}
+		io.WriteString(w, repository)
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	root := t.TempDir()
+	repo := filepath.Join(root, "tp")
+	const path = "docs/spec.md"
+	if err := os.MkdirAll(filepath.Join(repo, "docs"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, repo, "init", "--quiet", "--template=")
+	if err := os.WriteFile(filepath.Join(repo, path), []byte("# ТЗ\n\nПервая версия.\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, repo, "add", "--all")
+	gitFixture(t, repo, "commit", "--quiet", "-m", "accepted spec")
+	accepted := gitFixture(t, repo, "rev-parse", "HEAD")
+	policyPath := filepath.Join(root, "policy.json")
+	if err := os.WriteFile(policyPath, []byte(policyOfTheProject), 0644); err != nil {
+		t.Fatal(err)
+	}
+	db := filepath.Join(root, "km.sqlite")
+
+	// Установка M1: база с задачей и без проектов и записи миграций.
+	legacy, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	if _, err := legacy.Reserve(context.Background(), github.Issue{RepoID: "R_kgDOB", IssueID: "I_3", Number: 3,
+		Title: "Прежняя", Body: "Тело", URL: "https://github.com/example/tp/issues/3"}, 1); err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	legacy.Close()
+	raw, err := sql.Open("sqlite", "file:"+db+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatalf("open the database of M1: %v", err)
+	}
+	for _, table := range []string{"projects", "schema_migrations"} {
+		if _, err := raw.Exec(`DROP TABLE ` + table); err != nil {
+			t.Fatalf("drop %s: %v", table, err)
+		}
+	}
+	raw.Close()
+
+	connect := func(extra ...string) (int, string, string) {
+		t.Helper()
+		args := []string{"connect", "--repo", repo, "--path", path, "--ref", accepted, "--accepted", accepted,
+			"--github", "example/tp", "--issue", "7"}
+		var stdout, stderr bytes.Buffer
+		code := run(append(args, extra...), &stdout, &stderr)
+		return code, stdout.String(), stderr.String()
+	}
+
+	// Подключение после обновлении M1: база открыта новой сборкой, ТП зарегистрирован, политика
+	// прочитана с ручными значениями — фоновая выдача выключена, все флаги человека включены.
+	code, out, errs := connect("--db", db, "--policy", policyPath)
+	if code != 0 || errs != "" {
+		t.Fatalf("connect(--db, --policy) = %d, stdout = %q, stderr = %q; want успех", code, out, errs)
+	}
+	var result connectResult
+	if err := json.Unmarshal([]byte(out), &result); err != nil {
+		t.Fatalf("invalid result %q: %v", out, err)
+	}
+	if result.Project == nil || result.Project.ID != 1 || result.Project.RepoID != "R_kgDOB" ||
+		result.Project.Name != "example/tp" || result.Project.PolicyPath != policyPath || result.Project.CreatedAt.IsZero() {
+		t.Errorf("project = %+v; want регистрация с идентичностью репозитория и путём к политике", result.Project)
+	}
+	if result.Policy == nil || result.Policy.Path != policyPath || result.Policy.Automation ||
+		len(result.Policy.Human) != len(policy.HumanFlags) || len(result.Policy.Version) != 64 {
+		t.Errorf("policy = %+v; want политика файла с automation = false, всеми флагами и версией", result.Policy)
+	}
+	for _, flag := range policy.HumanFlags {
+		if result.Policy != nil && !result.Policy.Human[flag] {
+			t.Errorf("human.%s = false после подключения; want true", flag)
+		}
+	}
+	if calls != 2 {
+		t.Errorf("GitHub calls = %d; want 2 (repository and issue)", calls)
+	}
+	updated, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() после подключения error = %v", err)
+	}
+	ctx := context.Background()
+	if project, err := updated.Project(ctx, "R_kgDOB"); err != nil || project != *result.Project {
+		t.Errorf("Project() = %+v, %v; want %+v", project, err, result.Project)
+	}
+	if applied, err := updated.Migrations(ctx); err != nil || len(applied) != 1 {
+		t.Errorf("Migrations() после обновления = %+v, %v; want одна записанная миграция", applied, err)
+	}
+	if tasks, err := updated.Tasks(ctx); err != nil || len(tasks) != 1 || tasks[0].Number != 3 {
+		t.Errorf("Tasks() = %+v, %v; want прежняя задача M1", tasks, err)
+	}
+	updated.Close()
+
+	// Повторное подключение с другим файлом политики обновляет путь регистрации.
+	other := filepath.Join(root, "second.json")
+	if err := os.WriteFile(other, []byte(policyOfTheProject), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errs = connect("--db", db, "--policy", other); code != 0 || errs != "" {
+		t.Fatalf("connect() повторно = %d, stdout = %q, stderr = %q; want успех", code, out, errs)
+	}
+	if err := json.Unmarshal([]byte(out), &result); err != nil || result.Project == nil ||
+		result.Project.PolicyPath != other || result.Project.ID != 1 {
+		t.Errorf("connect() повторно = %s; want регистрация 1 с путём %s", out, other)
+	}
+
+	// Политика другого ТП, с неизвестным ключом или недоступная останавливает подключение до GitHub.
+	for _, tc := range []struct {
+		name, content, want string
+	}{
+		{"another project", withPolicy(`"repo": "example/tp"`, `"repo": "example/other"`), "относится к ТП example/other"},
+		{"unknown key", withPolicy(`"repo"`, `"label": "status:ready", "repo"`), `неизвестный ключ "label"`},
+		{"wrong type", withPolicy(`"repo"`, `"automation": "no", "repo"`), "ключ automation: ожидается логическое значение"},
+		{"unimplemented function", withPolicy(`"repo"`, `"automation": true, "repo"`), "фоновая выдача не реализована"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(root, "refused.json")
+			if err := os.WriteFile(path, []byte(tc.content), 0644); err != nil {
+				t.Fatal(err)
+			}
+			calls = 0
+			code, out, errs = connect("--db", db, "--policy", path)
+			if code != 1 || out != "" || !strings.Contains(errs, path) || !strings.Contains(errs, tc.want) || calls != 0 {
+				t.Errorf("connect() = %d, stdout = %q, stderr = %q, GitHub calls = %d; want 1 с путём и %q до GitHub",
+					code, out, errs, calls, tc.want)
+			}
+		})
+	}
+	absent := filepath.Join(root, "absent.json")
+	calls = 0
+	if code, out, errs = connect("--db", db, "--policy", absent); code != 1 || out != "" ||
+		!strings.Contains(errs, absent) || !strings.Contains(errs, "недоступна") || calls != 0 {
+		t.Errorf("connect() без файла политики = %d, stdout = %q, stderr = %q, GitHub calls = %d; want 1 с путём и причиной",
+			code, out, errs, calls)
+	}
+	for _, extra := range [][]string{{"--db", db}, {"--policy", policyPath}} {
+		if code, out, errs = connect(extra...); code != 2 || out != "" || !strings.Contains(errs, "kilo-man connect") {
+			t.Errorf("connect(%q) = %d, stdout = %q, stderr = %q; want 2 и справку", extra, code, out, errs)
+		}
+	}
+}
+
+// TestRegisteredProjectTakesTheTrustedParametersFromThePolicy runs the commands of the
+// dispatcher for the task of a registered project: the repository, the working branch, the
+// checks, the reviewer and the allowed paths come from the policy; an argument that repeats
+// them is accepted, an argument that names another value refuses the command before anything
+// is touched and leaves the state as it was.
+func TestRegisteredProjectTakesTheTrustedParametersFromThePolicy(t *testing.T) {
+	root := t.TempDir()
+	repo, kiloDir := projectClone(t, root)
+	const head = "bbbb000000000000000000000000000000000000"
+	var remote struct {
+		requests []string
+		files    string
+	}
+	remote.files = `[{"filename":"cmd/kilo-man/main.go","status":"modified"}]`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remote.requests = append(remote.requests, r.Method+" "+r.URL.RequestURI())
+		switch r.URL.Path {
+		case "/repos/example/tp":
+			io.WriteString(w, `{"id":123,"node_id":"R_kgDOB","full_name":"example/tp"}`)
+		case "/repos/example/tp/pulls/7":
+			io.WriteString(w, `{"id":1,"node_id":"PR_kwD","number":7,"state":"open","merged":false,"html_url":"https://github.com/example/tp/pull/7","head":{"ref":"feature/11-with-policy","sha":"`+head+`"},"base":{"ref":"develop","sha":"cccc0000"}}`)
+		case "/repos/example/tp/issues/7/comments", "/repos/example/tp/pulls/7/reviews":
+			io.WriteString(w, `[]`)
+		case "/repos/example/tp/pulls/7/files":
+			io.WriteString(w, remote.files)
+		case "/repos/example/tp/issues/11":
+			io.WriteString(w, `{"id":456,"node_id":"I_11","number":11,"title":"Политика","body":"## Критерии приёмки","html_url":"https://github.com/example/tp/issues/11"}`)
+		case "/repos/example/tp/actions/runs":
+			io.WriteString(w, `{"total_count":0,"workflow_runs":[]}`)
+		case "/repos/example/tp/branches/develop":
+			io.WriteString(w, `{"name":"develop","commit":{"sha":"cccc0000"}}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"message":"Not Found"}`)
+		}
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	db, task, policyPath := registeredProject(t, root, policyOfTheProject)
+	id := strconv.FormatInt(task, 10)
+	worktree := filepath.Join(root, "issue-11")
+	const branch = "feature/11-with-policy"
+	command := func(name string, args ...string) (int, string, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		code := run(append([]string{name, "--db", db, "--task", id}, args...), &stdout, &stderr)
+		return code, stdout.String(), stderr.String()
+	}
+	step := func(args ...string) (int, string, string) {
+		t.Helper()
+		return command("dispatch", append([]string{"--repo", repo, "--worktree", worktree, "--branch", branch,
+			"--spec", "https://github.com/example/tp/blob/644fba9/docs/spec.md", "--model", "provider/model",
+			"--kilo", filepath.Join(kiloDir, "kilo")}, args...)...)
+	}
+	// runs counts the `kilo run` invocations of the stand-in; before the first one there is no log.
+	runs := func() int {
+		t.Helper()
+		content, err := os.ReadFile(filepath.Join(kiloDir, "args"))
+		if errors.Is(err, os.ErrNotExist) {
+			return 0
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for _, call := range strings.Split(string(content), "\n") {
+			if strings.HasPrefix(call, "run ") {
+				count++
+			}
+		}
+		return count
+	}
+	refused := func(code int, out, errs, flag string) {
+		t.Helper()
+		if code != 1 || out != "" || !strings.Contains(errs, "Команда отклонена, состояние не изменено") ||
+			!strings.Contains(errs, "аргумент "+flag+" ") || !strings.Contains(errs, policyPath) {
+			t.Errorf("команда = %d, stdout = %q, stderr = %q; want 1 с отказом по аргументу %s и путём политики", code, out, errs, flag)
+		}
+	}
+
+	// Доверенные параметры опущены: они взяты из политики — базой PR стала рабочая ветка политики.
+	code, out, errs := step()
+	if code != 0 || errs != "" {
+		t.Fatalf("dispatch() = %d, stdout = %q, stderr = %q; want успех", code, out, errs)
+	}
+	var result dispatch.Result
+	if err := json.Unmarshal([]byte(out), &result); err != nil {
+		t.Fatalf("invalid result %q: %v", out, err)
+	}
+	if result.Stage != store.StageWaitingPR || !strings.Contains(result.Reason, "develop") {
+		t.Errorf("dispatch() = %+v; want %s с рабочей веткой из политики", result, store.StageWaitingPR)
+	}
+	want := "GET /repos/example/tp/pulls?base=develop&head=example%3Afeature%2F11-with-policy&page=1&per_page=100&state=open"
+	if strings.Join(remote.requests, "|") != want {
+		t.Errorf("GitHub = %q; want %q: репозиторий и рабочая ветка из политики", remote.requests, want)
+	}
+	before, issued := attemptOf(t, db, task), runs()
+
+	// Аргументы, повторяющие политику в другой форме, принимаются.
+	remote.requests = nil
+	if code, out, errs = step("--github", "Example/TP", "--checks", "check", "--reviewer", "reviewer-bot", "--base", "develop"); code != 0 || errs != "" {
+		t.Fatalf("dispatch() с совпадающими аргументами = %d, stdout = %q, stderr = %q; want успех", code, out, errs)
+	}
+	if strings.Join(remote.requests, "|") != want {
+		t.Errorf("GitHub = %q; want %q", remote.requests, want)
+	}
+
+	// Расходящийся аргумент отклоняет команду до GitHub и Kilo CLI; состояние то же.
+	for _, args := range [][]string{{"--checks", "lint"}, {"--github", "other/tp"}, {"--reviewer", "someone"},
+		{"--base", "origin/main"}} {
+		remote.requests = nil
+		code, out, errs = step(args...)
+		refused(code, out, errs, args[0])
+		if len(remote.requests) != 0 || runs() != issued {
+			t.Errorf("dispatch(%q) обратился к GitHub %q или запустил %d вызовов; want без обращений и %d", args, remote.requests, runs(), issued)
+		}
+	}
+	if after := attemptOf(t, db, task); after.Stage != before.Stage || after.Reason != before.Reason {
+		t.Errorf("попытка = %+v; want прежняя %+v", after, before)
+	}
+
+	// Допуск без аргументов: обязательная проверка и разрешённые пути — из политики.
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	ctx := context.Background()
+	if err := st.SavePullRequest(ctx, store.PullRequest{AttemptID: before.ID, Number: 7, Repo: "example/tp",
+		HeadBranch: branch, BaseBranch: "develop", HeadSHA: head, BaseSHA: "cccc0000",
+		URL: "https://github.com/example/tp/pull/7"}); err != nil {
+		t.Fatalf("SavePullRequest() error = %v", err)
+	}
+	st.Close()
+	remote.files = `[{"filename":"docs/dev/note.md"},{"filename":"Makefile"}]`
+	code, out, errs = command("admit")
+	var decision dispatch.Decision
+	if err := json.Unmarshal([]byte(out), &decision); err != nil {
+		t.Fatalf("admit() = %d, stdout = %q, stderr = %q; want JSON решения", code, out, errs)
+	}
+	joined := strings.Join(decision.Reasons, "\n")
+	if code != 0 || errs != "" || decision.Admitted || decision.Expected != head ||
+		!strings.Contains(joined, "обязательный CI на "+head+" не успешен: check: отсутствует") ||
+		!strings.Contains(joined, "файлы вне разрешённых путей: docs/dev/note.md") {
+		t.Errorf("admit() = %d, %s, stderr = %q; want удержание с проверкой и путями из политики", code, out, errs)
+	}
+	remote.requests = nil
+	if code, out, errs = command("admit", "--allow", "docs/"); code != 1 || out != "" ||
+		!strings.Contains(errs, "аргумент --allow ") || !strings.Contains(errs, policyPath) || len(remote.requests) != 0 {
+		t.Errorf("admit --allow docs/ = %d, stdout = %q, stderr = %q, GitHub = %q; want отказ до GitHub", code, out, errs, remote.requests)
+	}
+	// Шаг мержа с расходящимися аргументами отклоняется так же.
+	for _, args := range [][]string{{"--allow", "docs/"}, {"--checks", "lint"}} {
+		remote.requests = nil
+		code, out, errs = command("merge", args...)
+		refused(code, out, errs, args[0])
+		if len(remote.requests) != 0 {
+			t.Errorf("merge(%q) обратился к GitHub: %q; want без обращений", args, remote.requests)
+		}
+	}
+
+	// Прямой вызов роли: рабочая ветка из политики; другая отклоняется до назначения worktree.
+	code, out, errs = command("run", "--repo", repo, "--worktree", filepath.Join(root, "other"), "--branch", "feature/11-other",
+		"--role", "developer", "--model", "provider/model", "--message", "Выполни issue #11", "--base", "origin/main",
+		"--kilo", filepath.Join(kiloDir, "kilo"))
+	refused(code, out, errs, "--base")
+	if workspace, err := store.Open(db); err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	} else {
+		defer workspace.Close()
+		if got, err := workspace.Workspace(ctx, task); err != nil || got.Path != worktree || got.Branch != branch {
+			t.Errorf("Workspace() = %+v, %v; want прежние %s на %s", got, err, worktree, branch)
+		}
+	}
+
+	// Параметр, которого в политике нет, обязателен и для зарегистрированного ТП.
+	if code, out, errs = command("dispatch", "--worktree", worktree, "--branch", branch); code != 2 || out != "" ||
+		!strings.Contains(errs, "зарегистрированный ТП берёт из своей политики") || !strings.Contains(errs, "kilo-man dispatch") {
+		t.Errorf("dispatch() без --repo = %d, stdout = %q, stderr = %q; want 2 и справку", code, out, errs)
+	}
+}
+
+// TestPolicyThatCannotBeUsedBlocksTheNewActionsOfTheProject covers the policy of a
+// registered project that cannot be used — an unknown key, a value of the wrong type, a
+// function that is not implemented, a file that is gone or a policy of another project: the
+// new actions of the project are refused with the path and the cause before anything is
+// touched. A task of a repository that is not registered gets no mode without a policy once
+// the installation has a registered project.
+func TestPolicyThatCannotBeUsedBlocksTheNewActionsOfTheProject(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusNotFound)
+		io.WriteString(w, `{"message":"Not Found"}`)
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	root := t.TempDir()
+	db, task, policyPath := registeredProject(t, root, policyOfTheProject)
+	command := func(name string, id int64, args ...string) (int, string, string) {
+		t.Helper()
+		arguments := []string{name, "--db", db, "--task", strconv.FormatInt(id, 10)}
+		if name == "dispatch" {
+			arguments = append(arguments, "--repo", "tp", "--worktree", filepath.Join(root, "issue-11"),
+				"--branch", "feature/11", "--spec", "spec", "--model", "provider/model")
+		}
+		var stdout, stderr bytes.Buffer
+		code := run(append(arguments, args...), &stdout, &stderr)
+		return code, stdout.String(), stderr.String()
+	}
+	before := attemptOf(t, db, task)
+	for _, tc := range []struct {
+		name, content, want string
+	}{
+		{"unknown key", withPolicy(`"repo"`, `"label": "status:ready", "repo"`), `неизвестный ключ "label"`},
+		{"wrong type", withPolicy(`"repo"`, `"automation": "no", "repo"`), "ключ automation: ожидается логическое значение"},
+		{"unimplemented function", withPolicy(`"repo"`, `"human": {"pr": false}, "repo"`), "ключ human.pr: собственное решение КМ"},
+		{"another project", withPolicy(`"repo": "example/tp"`, `"repo": "example/other"`), "относится к ТП example/other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(policyPath, []byte(tc.content), 0644); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"dispatch", "admit", "merge"} {
+				requests = 0
+				code, out, errs := command(name, task)
+				if code != 1 || out != "" || !strings.Contains(errs, "Команда отклонена, состояние не изменено") ||
+					!strings.Contains(errs, policyPath) || !strings.Contains(errs, tc.want) || requests != 0 {
+					t.Errorf("%s() = %d, stdout = %q, stderr = %q, GitHub = %d; want 1 с путём политики и %q",
+						name, code, out, errs, requests, tc.want)
+				}
+			}
+		})
+	}
+	// Файла политики нет: путь и причина.
+	if err := os.Remove(policyPath); err != nil {
+		t.Fatal(err)
+	}
+	requests = 0
+	code, out, errs := command("dispatch", task)
+	if code != 1 || out != "" || !strings.Contains(errs, policyPath) || !strings.Contains(errs, "недоступна") || requests != 0 {
+		t.Errorf("dispatch() без политики = %d, stdout = %q, stderr = %q, GitHub = %d; want 1 с путём и причиной",
+			code, out, errs, requests)
+	}
+	// Ни одна попытка действия не дошла до состояния: стадия, причина и вызовы прежние.
+	after := attemptOf(t, db, task)
+	if after.Stage != before.Stage || after.Reason != before.Reason || after.SHA != before.SHA {
+		t.Errorf("попытка = %+v; want прежняя %+v", after, before)
+	}
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	if calls, err := st.AttemptCalls(context.Background(), before.ID); err != nil || len(calls) != 0 {
+		t.Errorf("AttemptCalls() = %+v, %v; want ни одного вызова", calls, err)
+	}
+	// У установки с зарегистрированным ТП задача другого репозитория не получает режим без политики.
+	other, err := st.Reserve(context.Background(), github.Issue{RepoID: "R_other", IssueID: "I_12", Number: 12,
+		Title: "Другой ТП", Body: "Тело", URL: "https://github.com/example/other/issues/12"}, 2)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	st.Close()
+	requests = 0
+	code, out, errs = command("dispatch", other.Task.ID, "--github", "example/other", "--checks", "check", "--reviewer", "reviewer-bot")
+	if code != 1 || out != "" || !strings.Contains(errs, "не зарегистрирован") || !strings.Contains(errs, "R_other") || requests != 0 {
+		t.Errorf("dispatch() незарегистрированного ТП = %d, stdout = %q, stderr = %q, GitHub = %d; want 1 и причину",
+			code, out, errs, requests)
+	}
+}
+
+// TestCoordinatorDoesNotStartOnAConfigurationError starts the service for an installation
+// whose registered project has a policy that cannot be read: the service does not start,
+// names the path and the cause, and does not mark its start. With the policy in place the
+// service starts and rechecks the calls as before.
+func TestCoordinatorDoesNotStartOnAConfigurationError(t *testing.T) {
+	root := t.TempDir()
+	db, task, policyPath := registeredProject(t, root, policyOfTheProject)
+	if err := os.Remove(policyPath); err != nil {
+		t.Fatal(err)
+	}
+	var stderr syncBuffer
+	if code := serveCoordinator(context.Background(), db, 10*time.Millisecond, &executorFlags{}, &stderr); code != 1 ||
+		!strings.Contains(stderr.String(), "Конфигурация недействительна, служба не запущена") ||
+		!strings.Contains(stderr.String(), policyPath) || !strings.Contains(stderr.String(), "недоступна") {
+		t.Errorf("coordinator() без политики = %d, stderr = %q; want 1 с путём и причиной", code, stderr.String())
+	}
+	if err := os.WriteFile(policyPath, []byte(withPolicy(`"repo"`, `"slots": 2, "repo"`)), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var unknown syncBuffer
+	if code := serveCoordinator(context.Background(), db, 10*time.Millisecond, &executorFlags{}, &unknown); code != 1 ||
+		!strings.Contains(unknown.String(), "Конфигурация недействительна, служба не запущена") ||
+		!strings.Contains(unknown.String(), `неизвестный ключ "slots"`) {
+		t.Errorf("coordinator() с неизвестным ключом = %d, stderr = %q; want 1 с причиной", code, unknown.String())
+	}
+	// Старт службы не отмечен: панель не показывает сверки, которой не было.
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	ctx := context.Background()
+	if fresh, err := st.Freshness(ctx); err != nil || !fresh.Started.IsZero() {
+		t.Errorf("Freshness() после отказа = %+v, %v; want старт не отмечен", fresh, err)
+	}
+	// С действительной политикой служба стартует и сверяет вызовы как прежде.
+	if err := os.WriteFile(policyPath, []byte(policyOfTheProject), 0644); err != nil {
+		t.Fatal(err)
+	}
+	attempt, err := st.ActiveAttempt(ctx, task)
+	if err != nil {
+		t.Fatalf("ActiveAttempt() error = %v", err)
+	}
+	unconfirmed(t, st, attempt.ID, "остановка не подтверждена")
+	st.Close()
+	serve, cancel := context.WithCancel(context.Background())
+	service := startService(func(stderr *syncBuffer) int {
+		return serveCoordinator(serve, db, time.Nanosecond, &executorFlags{}, stderr)
+	})
+	awaitText(t, service.stderr, "вызов 1: ")
+	if code := service.stop(t, cancel); code != 0 {
+		t.Errorf("coordinator() с политикой завершился с кодом %d; want 0 после отмены", code)
+	}
+	if said := service.stderr.String(); strings.Contains(said, "Конфигурация") {
+		t.Errorf("stderr = %q; want только строки сверки", said)
 	}
 }

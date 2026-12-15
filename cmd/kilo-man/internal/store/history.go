@@ -686,14 +686,17 @@ func (s *Store) Remarks(ctx context.Context, attemptID int64) ([]Remark, error) 
 	return remarks, nil
 }
 
-// migrate brings a database created by a former schema to the current one: the attempts get
-// their stage, the body of their issue and the commit of the merge, the calls get the time of the
-// check that confirmed their stop, the time the run posted them to the executor and the time the
-// executor reported their end, an attempt that has no stage starts in the developing stage, the
-// pull requests get the commit of the base branch, and the journal gets the kind of its entries.
+// migrateColumns brings a database created by a former M1 schema to the final M1 schema: the
+// attempts get their stage, the body of their issue and the commit of the merge, the calls get
+// the time of the check that confirmed their stop, the time the run posted them to the
+// executor and the time the executor reported their end, an attempt that has no stage starts
+// in the developing stage, the pull requests get the commit of the base branch, and the journal
+// gets the kind of its entries. It runs on every opening: the columns themselves say whether
+// one is missing, so the step is repeated without effect. The changes after the M1 schema are
+// the versioned migrations of migrate.
 // A call recorded before the columns existed keeps no time: no check confirmed its stop, and
 // nothing says the executor got the call or told how it ended.
-func migrate(db *sql.DB) error {
+func migrateColumns(db *sql.DB) error {
 	for _, column := range []struct{ table, name string }{
 		{"attempts", "stage"}, {"attempts", "reason"}, {"attempts", "sha"}, {"attempts", "issue_body"},
 		{"attempts", "merge_sha"}, {"pull_requests", "base_sha"}, {"events", "kind"},
