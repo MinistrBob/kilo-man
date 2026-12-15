@@ -210,7 +210,7 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("база %s: %w", path, err)
 	}
-	for _, part := range []string{schema, historySchema, metaSchema} {
+	for _, part := range []string{schema, historySchema, metaSchema, snapshotSchema} {
 		if _, err := db.Exec(part); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("база %s: схема: %w", path, err)

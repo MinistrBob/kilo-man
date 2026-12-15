@@ -252,7 +252,15 @@ func (d *Dispatcher) toHuman(ctx context.Context, attempt store.Attempt, call st
 
 // recoveredDeveloping settles the interrupted first call of the developer: GitHub names the
 // pull request of the branch of the task and the commit of the working branch, and the attempt
-// waits for its checks or for the pull request itself. A first call that failed before the role
+// waits for its checks or for the pull request itself. The wait for the pull request is not for
+// ever: the local diff of the worktree is kept with the attempt, and a later step ends the
+// wait by the timeout of the target project, as for a call the step itself saw end. The
+// snapshot is kept before any entry is written, so that a snapshot that fails leaves the
+// attempt and its journal as they stood and the next check finds the call by its records
+// instead of issuing a second developer: once the entry about the interruption names the call,
+// only the entry of the wait may follow, as before. A failure
+// of GitHub ends the check before anything changes: it does not say that there is no pull
+// request. A first call that failed before the role
 // started goes to the human instead, as on the step that saw it: that step may have failed on
 // the label or have been cut off before the entry, and the call is found here without one. The
 // record of the call decides and not the command: the stop may have been confirmed by this very
@@ -266,9 +274,15 @@ func (d *Dispatcher) recoveredDeveloping(ctx context.Context, attempt store.Atte
 	if err != nil && !errors.Is(err, github.ErrNotFound) {
 		return Result{}, err
 	}
+	missing := errors.Is(err, github.ErrNotFound)
 	var branch string
-	if err == nil {
+	if !missing {
 		if branch, err = d.github.BranchHead(ctx, d.config.Repo, d.config.Base); err != nil {
+			return Result{}, err
+		}
+	}
+	if missing {
+		if err := d.snapshot(ctx, attempt, r.call); err != nil {
 			return Result{}, err
 		}
 	}
@@ -279,16 +293,13 @@ func (d *Dispatcher) recoveredDeveloping(ctx context.Context, attempt store.Atte
 		d.cutOff("вызов developer первой выдачи", "прерван", r)); err != nil {
 		return Result{}, err
 	}
-	if errors.Is(err, github.ErrNotFound) {
+	if missing {
 		lead := "шаг повторён после сбоя: вызов developer первой выдачи"
 		if r.cutOffByRestart() {
 			lead = "вызов developer первой выдачи прерван перезапуском КМ"
 		}
 		reason := lead + ", PR с веткой " + d.config.Branch + " в " + d.config.Base + " не найден"
-		if _, err := d.setStage(ctx, attempt, store.StageWaitingPR, reason, r.call); err != nil {
-			return Result{}, err
-		}
-		return Result{Stage: store.StageWaitingPR, Reason: reason, SHA: attempt.SHA}, nil
+		return d.waitPull(ctx, attempt, r.call, reason)
 	}
 	return d.opened(ctx, attempt, pull, branch, r.call)
 }
