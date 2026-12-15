@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -61,6 +62,8 @@ type fakeGitHub struct {
 	branch     string
 	branchErr  error
 	branchRead []string
+	// required are the checks every request of the CI asked for, in the order of the requests.
+	required [][]github.Required
 }
 
 func (f *fakeGitHub) PullRequest(ctx context.Context, repo string, number int) (github.PullRequest, error) {
@@ -105,16 +108,18 @@ func (f *fakeGitHub) Issue(ctx context.Context, repo string, number int) (github
 	return f.issue, nil
 }
 
-func (f *fakeGitHub) RequiredChecks(ctx context.Context, key github.CIKey, required []string) (github.CI, error) {
+func (f *fakeGitHub) RequiredChecks(ctx context.Context, key github.CIKey, required []github.Required) (github.CI, error) {
 	f.keys = append(f.keys, key)
+	f.required = append(f.required, required)
 	if f.ciErr != nil {
 		return github.CI{}, f.ciErr
 	}
 	ci, ok := f.ci[key.SHA]
 	if !ok {
 		ci = github.CI{State: github.CISuccess}
-		for _, name := range required {
-			ci.Checks = append(ci.Checks, github.Check{Name: name, State: github.CISuccess, Status: "completed", Conclusion: "success"})
+		for _, check := range required {
+			ci.Checks = append(ci.Checks, github.Check{Source: check.Source, Name: check.Name, State: github.CISuccess,
+				Status: "completed", Conclusion: "success"})
 		}
 	}
 	ci.Key = key
@@ -326,7 +331,7 @@ func newFixture(t *testing.T, reworks int) *fixture {
 		roles: &fakeRoles{st: st, dir: t.TempDir()}, task: reserved.Task, attempt: reserved.Attempt}
 	f.gh.trace, f.roles.trace = &f.trace, &f.trace
 	f.config = Config{Repo: repo, Base: base, Worktree: filepath.Join(t.TempDir(), "issue-11"), Branch: branch,
-		Spec: spec, Checks: []string{"check"}, Allowed: []string{"cmd/kilo-man/"}, Reviewer: reviewer,
+		Spec: spec, Checks: github.Actions("check"), Allowed: []string{"cmd/kilo-man/"}, Reviewer: reviewer,
 		Model: "provider/model", Timeout: time.Minute, Reworks: reworks, Slots: 1}
 	if f.d, err = New(st, f.gh, f.roles, f.config); err != nil {
 		t.Fatalf("New() error = %v", err)
@@ -533,6 +538,39 @@ func TestPullRequestFoundByTaskBranchAfterDeveloperCall(t *testing.T) {
 			t.Errorf("после отказа сохранён PR: %+v, %v", pull, err)
 		}
 	})
+}
+
+// TestTheChecksOfAnApplicationReachTheAdapterWithTheirSource leads a task whose required checks
+// are a check of an application and a job of Actions: the dispatcher asks the adapter for them
+// as the config names them, sources included, and keeps the source of every check in the
+// observation it stores, as it does for a job of Actions.
+func TestTheChecksOfAnApplicationReachTheAdapterWithTheirSource(t *testing.T) {
+	f := newFixture(t, 0)
+	f.config.Checks = []github.Required{{Source: github.SourceApp, Name: "GitGuardian"}, {Source: github.SourceActions, Name: "check"}}
+	d, err := New(f.st, f.gh, f.roles, f.config)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	f.d = d
+	f.openPull(headA)
+	f.step()
+	f.setCI(headA, github.Check{Source: github.SourceApp, Name: "GitGuardian", State: github.CIPending, Status: "queued"},
+		github.Check{Source: github.SourceActions, Name: "check", State: github.CIPending, Status: "in_progress"})
+	if result := f.step(); result.Stage != store.StageWaitingPRCI {
+		t.Fatalf("Step() = %+v; want %s", result, store.StageWaitingPRCI)
+	}
+	if len(f.gh.required) != 1 || !slices.Equal(f.gh.required[0], f.config.Checks) {
+		t.Errorf("запрошены проверки %+v; want %+v: список конфигурации с источниками", f.gh.required, f.config.Checks)
+	}
+	checks, err := f.st.Checks(context.Background(), f.attempt.ID)
+	if err != nil || len(checks) != 1 || checks[0].State != github.CIPending {
+		t.Fatalf("Checks() = %+v, %v; want одно наблюдение pending", checks, err)
+	}
+	for _, want := range []string{`"source":"github-app","name":"GitGuardian"`, `"source":"github-actions","name":"check"`} {
+		if !strings.Contains(checks[0].Detail, want) {
+			t.Errorf("Detail = %s; want %s: источник каждой проверки сохранён", checks[0].Detail, want)
+		}
+	}
 }
 
 func TestWaitForRequiredChecksOfThePullRequestCommit(t *testing.T) {

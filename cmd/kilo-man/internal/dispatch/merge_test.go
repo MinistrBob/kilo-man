@@ -618,7 +618,7 @@ func TestMergeMethodOfTheConfigIsValidated(t *testing.T) {
 	}
 
 	// Шаг мержа не нуждается в исполнителе: NewMerger собирает его из параметров допуска и метода.
-	if _, err := NewMerger(nil, f.gh, MergeConfig{Repo: repo, Base: base, Checks: []string{"check"}, Reviewer: reviewer}); !errors.Is(err, ErrInvalid) {
+	if _, err := NewMerger(nil, f.gh, MergeConfig{Repo: repo, Base: base, Checks: github.Actions("check"), Reviewer: reviewer}); !errors.Is(err, ErrInvalid) {
 		t.Errorf("NewMerger() без хранилища error = %v; want %v", err, ErrInvalid)
 	}
 	for _, tc := range []struct {
@@ -633,7 +633,7 @@ func TestMergeMethodOfTheConfigIsValidated(t *testing.T) {
 		{"unknown method", func(c *MergeConfig) { c.Method = "force" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			config := MergeConfig{Repo: repo, Base: base, Checks: []string{"check"}, Reviewer: reviewer,
+			config := MergeConfig{Repo: repo, Base: base, Checks: github.Actions("check"), Reviewer: reviewer,
 				Allowed: []string{"cmd/kilo-man/"}}
 			tc.change(&config)
 			if _, err := NewMerger(f.st, f.gh, config); !errors.Is(err, ErrInvalid) {
@@ -643,7 +643,7 @@ func TestMergeMethodOfTheConfigIsValidated(t *testing.T) {
 	}
 	f.reviewedOn(headB, commentB, fixedOnB)
 	f.setCI(mergeM, notStarted)
-	merger, err := NewMerger(f.st, f.gh, MergeConfig{Repo: repo, Base: base, Checks: []string{"check"}, Reviewer: reviewer,
+	merger, err := NewMerger(f.st, f.gh, MergeConfig{Repo: repo, Base: base, Checks: github.Actions("check"), Reviewer: reviewer,
 		Allowed: []string{"cmd/kilo-man/"}, Method: github.MergeRebase})
 	if err != nil {
 		t.Fatalf("NewMerger() error = %v", err)

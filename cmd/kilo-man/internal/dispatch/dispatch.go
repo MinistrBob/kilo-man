@@ -38,7 +38,7 @@ type GitHub interface {
 	PullRequestFiles(ctx context.Context, repo string, number int) ([]string, error)
 	BranchHead(ctx context.Context, repo, branch string) (string, error)
 	Issue(ctx context.Context, repo string, number int) (github.Issue, error)
-	RequiredChecks(ctx context.Context, key github.CIKey, required []string) (github.CI, error)
+	RequiredChecks(ctx context.Context, key github.CIKey, required []github.Required) (github.CI, error)
 	Merge(ctx context.Context, repo string, number int, expectedHead, method string) (string, error)
 	AddLabels(ctx context.Context, repo string, issue int, labels []string) error
 	RemoveLabels(ctx context.Context, repo string, issue int, labels []string) error
@@ -59,18 +59,18 @@ type Roles interface {
 
 // Config is how one task is led.
 type Config struct {
-	Repo     string        // GitHub owner/name of the target project
-	Base     string        // working branch of the target project, the base of the pull request
-	Worktree string        // absolute path of the worktree of the first assignment
-	Branch   string        // branch of the task
-	Spec     string        // link to the accepted edition of the spec
-	Checks   []string      // names of the required checks
-	Allowed  []string      // paths of the project the pull request of the task may change
-	Reviewer string        // GitHub account that publishes the verdict of the reviewer
-	Model    string        // model of the roles in the form provider/model
-	Timeout  time.Duration // time limit of one call
-	Reworks  int           // limit of reworks of the task, DefaultReworks when zero
-	Slots    int           // common limit of simultaneously running agents
+	Repo     string            // GitHub owner/name of the target project
+	Base     string            // working branch of the target project, the base of the pull request
+	Worktree string            // absolute path of the worktree of the first assignment
+	Branch   string            // branch of the task
+	Spec     string            // link to the accepted edition of the spec
+	Checks   []github.Required // required checks with their sources, observed on every commit
+	Allowed  []string          // paths of the project the pull request of the task may change
+	Reviewer string            // GitHub account that publishes the verdict of the reviewer
+	Model    string            // model of the roles in the form provider/model
+	Timeout  time.Duration     // time limit of one call
+	Reworks  int               // limit of reworks of the task, DefaultReworks when zero
+	Slots    int               // common limit of simultaneously running agents
 
 	MergeMethod string // merge, squash or rebase; the merge commit by default
 }

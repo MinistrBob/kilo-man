@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 )
 
 // manual is a policy with the manual defaults: only the settings the policy cannot do without.
@@ -39,7 +41,7 @@ func TestLoadReturnsTheManualDefaultsForTheFlagsThatAreAbsent(t *testing.T) {
 	}
 	if loaded.Automation || loaded.Repo != "example/tp" || loaded.Working != "origin/develop" ||
 		loaded.Release != "main" || loaded.Reviewer != "reviewer-bot" ||
-		len(loaded.Checks) != 1 || loaded.Checks[0] != (Check{Source: SourceActions, Name: "check"}) ||
+		len(loaded.Checks) != 1 || loaded.Checks[0] != (Check{Source: github.SourceActions, Name: "check"}) ||
 		len(loaded.Paths) != 1 || loaded.Paths[0] != "cmd/kilo-man" {
 		t.Errorf("Load() = %+v; want ручные значения с настройками ТП", loaded)
 	}
@@ -114,7 +116,7 @@ func TestLoadRefusesWhatCannotBeUsed(t *testing.T) {
 		{"no path", edit(`"paths": ["cmd/kilo-man/"]`, `"paths": []`), "ключ paths: нужен хотя бы один разрешённый путь"},
 		{"blank reviewer", edit(`"reviewer": "reviewer-bot"`, `"reviewer": " "`), "ключ reviewer: укажите учётную запись GitHub"},
 		{"source nobody observes", edit(`"source": "github-actions"`, `"source": "gitguardian"`),
-			`ключ checks[0].source: источник "gitguardian" не наблюдается, ожидается github-actions`},
+			`ключ checks[0].source: источник "gitguardian" не наблюдается, ожидается github-actions или github-app`},
 		{"blank name of a check", edit(`"name": "check"`, `"name": " "`), "ключ checks[0].name: укажите имя проверки"},
 		{"name of a check missing", edit(`, "name": "check"}`, `}`),
 			"ключ checks[0].name: обязательный ключ отсутствует"},
@@ -144,6 +146,24 @@ func TestLoadRefusesWhatCannotBeUsed(t *testing.T) {
 				t.Errorf("Load() error = %v; want путь %s и причину %q", err, path, tc.want)
 			}
 		})
+	}
+}
+
+func TestLoadKeepsTheSourceOfEveryCheck(t *testing.T) {
+	// A check of an application is loaded with its source next to a job of Actions; the names
+	// stay the same list for the command line, the sources are kept for the adapter.
+	content := edit(`"checks": [{"source": "github-actions", "name": "check"}]`,
+		`"checks": [{"source": "github-actions", "name": "check"}, {"source": "github-app", "name": "GitGuardian"}]`)
+	loaded, err := Load(write(t, "policy.json", content))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	want := []github.Required{{Source: github.SourceActions, Name: "check"}, {Source: github.SourceApp, Name: "GitGuardian"}}
+	if !reflect.DeepEqual(loaded.Checks, want) {
+		t.Errorf("Load().Checks = %+v; want %+v", loaded.Checks, want)
+	}
+	if got := loaded.CheckNames(); !reflect.DeepEqual(got, []string{"check", "GitGuardian"}) {
+		t.Errorf("CheckNames() = %q; want [check GitGuardian]", got)
 	}
 }
 
