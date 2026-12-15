@@ -254,7 +254,11 @@ func (d *Dispatcher) toHuman(ctx context.Context, attempt store.Attempt, call st
 // pull request of the branch of the task and the commit of the working branch, and the attempt
 // waits for its checks or for the pull request itself. The wait for the pull request is not for
 // ever: the local diff of the worktree is kept with the attempt, and a later step ends the
-// wait by the timeout of the target project, as for a call the step itself saw end. A failure
+// wait by the timeout of the target project, as for a call the step itself saw end. The
+// snapshot is kept before any entry is written, so that a snapshot that fails leaves the
+// attempt and its journal as they stood and the next check finds the call by its records
+// instead of issuing a second developer: once the entry about the interruption names the call,
+// only the entry of the wait may follow, as before. A failure
 // of GitHub ends the check before anything changes: it does not say that there is no pull
 // request. A first call that failed before the role
 // started goes to the human instead, as on the step that saw it: that step may have failed on
@@ -270,9 +274,15 @@ func (d *Dispatcher) recoveredDeveloping(ctx context.Context, attempt store.Atte
 	if err != nil && !errors.Is(err, github.ErrNotFound) {
 		return Result{}, err
 	}
+	missing := errors.Is(err, github.ErrNotFound)
 	var branch string
-	if err == nil {
+	if !missing {
 		if branch, err = d.github.BranchHead(ctx, d.config.Repo, d.config.Base); err != nil {
+			return Result{}, err
+		}
+	}
+	if missing {
+		if err := d.snapshot(ctx, attempt, r.call); err != nil {
 			return Result{}, err
 		}
 	}
@@ -283,13 +293,13 @@ func (d *Dispatcher) recoveredDeveloping(ctx context.Context, attempt store.Atte
 		d.cutOff("вызов developer первой выдачи", "прерван", r)); err != nil {
 		return Result{}, err
 	}
-	if errors.Is(err, github.ErrNotFound) {
+	if missing {
 		lead := "шаг повторён после сбоя: вызов developer первой выдачи"
 		if r.cutOffByRestart() {
 			lead = "вызов developer первой выдачи прерван перезапуском КМ"
 		}
 		reason := lead + ", PR с веткой " + d.config.Branch + " в " + d.config.Base + " не найден"
-		return d.waitingPull(ctx, attempt, r.call, reason)
+		return d.waitPull(ctx, attempt, r.call, reason)
 	}
 	return d.opened(ctx, attempt, pull, branch, r.call)
 }

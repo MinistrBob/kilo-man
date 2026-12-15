@@ -1,11 +1,12 @@
 # Остановленный developer без PR: ожидание ограничено таймаутом ТП и сохраняет снимок диффа
 
 Компоненты и пути: Диспетчер — `cmd/kilo-man/internal/dispatch/dispatch.go` (`findPull`,
-`callEnded`, `waitingPull`, `snapshot`, `fill`, `waitedPull`, `waitedFor`, `waitEnd`, `waitBound`,
-`pullWaitEnded`, `keptDiff`, интерфейс `Changes`, поле `Dispatcher.now`), `recover.go`
-(`recoveredDeveloping`); исполнитель ролей — `cmd/kilo-man/internal/runner/changes.go`
-(`Changes`, `ErrNoWorktree`); хранилище — `cmd/kilo-man/internal/store/snapshot.go` (таблица
-`snapshots`, `SaveSnapshot`, `Snapshot`).
+`callEnded`, `waitingPull`, `waitPull`, `snapshot`, `fill`, `waitedPull`, `waitedFor`, `waitEnd`,
+`waitBound`, `pullWaitEnded`, `keptDiff`, интерфейс `Changes`, поля `Dispatcher.now` и
+`Dispatcher.workspace`), `recover.go` (`recoveredDeveloping`); исполнитель ролей —
+`cmd/kilo-man/internal/runner/changes.go` (`Changes`, `ErrNoWorktree`, `freshNames`,
+`freshFiles`, `readFresh`, пределы `freshFileLimit` и `freshTotalLimit`); хранилище —
+`cmd/kilo-man/internal/store/snapshot.go` (таблица `snapshots`, `SaveSnapshot`, `Snapshot`).
 
 ## Что случилось
 
@@ -35,31 +36,49 @@ PR и вызов, оборванный перезапуском, вели себ
    которое принимает политика; выбор обращения или остановки без успеха добавит M2-08. Ожидание
    по таймауту — не ожидание неподтверждённой остановки: `Recheck` отвечает
    `ErrNoInterruptedCall`, как для причины вызова.
-2. Снимок локального диффа берётся один раз на остановку — в момент, когда вызов остановлен и
-   GitHub сказал, что PR нет (`waitingPull`): `git branch --show-current`, `rev-parse HEAD`,
-   `diff HEAD` и список файлов вне индекса (`runner.Calls.Changes`). Запись `snapshots` с ключом
-   по попытке называет вызов, ветку, коммит, дифф и время; повторная запись заменяет прежнюю.
-   Дифф, который исполнитель не смог прочитать, **не останавливает ожидание**: в `note` снимка
-   остаётся причина, и разбор по таймауту получает её. Ветка, отличная от назначенной, тоже
-   попадает в `note`. Снимок не берётся, пока остановка не подтверждена: к PR и worktree не
-   прикасаются до подтверждения, слот удержан.
-3. Интерфейс исполнителя расширен **необязательной** способностью: `dispatch.Changes` получается
+2. Запасная граница: запись ожидания, не называющая вызова (через диспетчер такие не возникают),
+   ограничена временем самой записи плюс таймаут ТП (`waitedFor` отдаёт нулевой вызов и время
+   записи, `waitEnd` считает от него); после неё — `needs-human` с причиной «запись ожидания не
+   называет вызова developer». Без единой записи в журнале считать не от чего — ожидание стоит.
+3. Снимок локального диффа берётся один раз на остановку — когда вызов остановлен и GitHub
+   сказал, что PR нет, — и всегда **до всех записей в журнале**. Прямой шаг: `findPull` →
+   `waitingPull` (снимок, затем запись ожидания). Сверка `recoveredDeveloping`: GitHub → снимок
+   → снятие метки → запись о прерывании → запись ожидания (`waitPull`). Отказ снимка — чтение
+   worktree (`Dispatcher.workspace`) или `SaveSnapshot` — даёт ошибку шага без единой записи:
+   вызов остаётся без записи, следующий `Step` находит его через `UnjournaledCall` и повторяет
+   сверку, а не выдаёт второго developer. Между записью о прерывании и записью ожидания остаётся
+   единственная запись стадии, как до правки: окно существовало и не расширено.
+4. Содержимое снимка (`runner.Calls.Changes`): `git branch --show-current`, `rev-parse HEAD`,
+   `diff HEAD`, затем имена файлов вне индекса (`ls-files --others --exclude-standard -z`:
+   разделитель NUL, имя приходит как есть) и содержимое каждого файла под заголовком
+   `=== <имя> ===`. Файлы читаются как файлы (`os.Open`), индекс не трогается, права агентов не
+   расширяются. Пределы: файл до 64 КиБ (`freshFileLimit`) и всего до 1 МиБ содержимого таких
+   файлов на снимок (`freshTotalLimit`); сверх предела, символическая ссылка, не обычный файл и
+   не текст (невалидный UTF-8 или NUL) остаются именем с причиной вместо содержимого. Запись
+   `snapshots` с ключом по попытке называет вызов, ветку, коммит, дифф и время; повторная запись
+   заменяет прежнюю. Дифф, который исполнитель не смог прочитать, **не останавливает ожидание**:
+   в `note` снимка остаётся причина, и разбор по таймауту получает её. Ветка, отличная от
+   назначенной, тоже попадает в `note`. Снимок не берётся, пока остановка не подтверждена: к PR
+   и worktree не прикасаются до подтверждения, слот удержан.
+5. Интерфейс исполнителя расширен **необязательной** способностью: `dispatch.Changes` получается
    из `Roles` утверждением типа. Добавить метод в сам `dispatch.Roles` нельзя, не правя тесты
    `cmd/kilo-man` (`fixedRoles` в `deploy_test.go` — подмена исполнителя вне границ задачи);
    подмена без способности оставляет в снимке причину «исполнитель не сообщает локальный дифф».
-4. Контейнерный режим — остаток способа: worktree лежит в контейнере вызова, который запуск
+   Для отказа чтения worktree в тесте служит поле `Dispatcher.workspace` (по умолчанию
+   `st.Workspace`), для отказа `SaveSnapshot` — триггер `RAISE(ABORT)` на таблице `snapshots`
+   через второе соединение к базе стенда (`refusedSnapshots` в `stopped_test.go`).
+6. Контейнерный режим — остаток способа: worktree лежит в контейнере вызова, который запуск
    удаляет после подтверждения остановки, поэтому `Calls.Changes` отвечает `ErrNoWorktree`, и
    снимок хранит причину отсутствия диффа. Считывание диффа внутри исполнителя до удаления
-   контейнера — отдельная задача.
-5. Таблица `snapshots` добавлена в базовую схему (`snapshotSchema` в списке частей `Open` и
+   контейнера — отдельная задача (ждёт решения владельца, раунд 1 ревью PR #96, пункт 1).
+7. Таблица `snapshots` добавлена в базовую схему (`snapshotSchema` в списке частей `Open` и
    `referenceSchema`), а не версионной миграцией: тесты `store/migration_test.go` и
    `cmd/kilo-man/main_test.go` закрепляют ровно одну записанную миграцию, а второй файл вне
    границ задачи. Для прежней базы соединение чтения отвечает `ErrSchema`, пока координатор этой
    версии её не открыл, — как для любого нового столбца.
-6. Порядок в сверке прежний: исполнитель → GitHub → записи; снимок пишется после ответа GitHub
-   и до записи ожидания. Окно между записью о прерывании и записью ожидания (`interrupted` →
-   `waitingPull`) существовало и до этой правки.
-7. Проверка (`cmd/kilo-man/internal/dispatch/stopped_test.go`):
+8. Порядок в сверке прежний: исполнитель → GitHub → записи; окно между записью о прерывании и
+   записью ожидания (`interrupted` → `waitPull`) существовало и до правки и не расширено.
+9. Проверка (`cmd/kilo-man/internal/dispatch/stopped_test.go`):
    `TestStoppedDeveloperWithAPullRequestContinuesTheCycle` (прямой шаг, `Recover`, `Recheck`,
    `Step`: PR и ветка сохранены, без снимка и выдачи),
    `TestStoppedDeveloperWithoutAPullRequestWaitsNoLongerThanTheTimeout` (снимок связан с
@@ -70,6 +89,12 @@ PR и вызов, оборванный перезапуском, вели себ
    `TestUnknownStopHoldsTheSlotUntilTheStopIsConfirmed` (слот удержан до подтверждения,
    освобождён после, снимок берётся после подтверждения),
    `TestGitHubFailureDoesNotEndTheWaitForAPullRequest` (отказ GitHub до и после записи
-   ожидания). Исполнитель: `TestChangesReportTheUncommittedChangesOfTheWorktree`
+   ожидания),
+   `TestFailedSnapshotInTheCheckLeavesTheCallToBeFoundAgain` (отказ `SaveSnapshot` и отказ
+   чтения worktree при `Recover`, `Recheck`, `Step` и на прямом шаге: ошибка без записей,
+   следующий `Step` — к ожиданию PR без второго developer),
+   `TestWaitingEntryWithoutACallEndsByTheTimeoutOfTheEntry` (запись без вызова после запасной
+   границы — к разбору). Исполнитель: `TestChangesReportTheUncommittedChangesOfTheWorktree`
+   и `TestFreshFilesKeepContentsWithinTheTotalLimit`
    (`internal/runner/changes_test.go`). Хранилище:
    `TestSnapshotKeepsTheLocalDiffWithTheAttempt` (`internal/store/snapshot_test.go`).

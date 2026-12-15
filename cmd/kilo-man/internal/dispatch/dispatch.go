@@ -97,8 +97,10 @@ type Dispatcher struct {
 	config Config
 	admit  *Admission
 
-	// now is the time the limit of a wait is counted by.
-	now func() time.Time
+	// now is the time the limit of a wait is counted by; workspace reads the worktree of the
+	// task for the snapshot of its local diff. A test replaces them.
+	now       func() time.Time
+	workspace func(ctx context.Context, taskID int64) (store.Workspace, error)
 }
 
 // New returns the dispatcher for the store, the GitHub adapter, the executor of the roles and
@@ -137,7 +139,8 @@ func New(st *store.Store, gh GitHub, roles Roles, config Config) (*Dispatcher, e
 		return nil, err
 	}
 	// The dispatcher and its admission share the adapter with the marks of the sync.
-	return &Dispatcher{store: st, github: admit.github, roles: roles, config: config, admit: admit, now: time.Now}, nil
+	return &Dispatcher{store: st, github: admit.github, roles: roles, config: config, admit: admit, now: time.Now,
+		workspace: st.Workspace}, nil
 }
 
 // Step reads the stage of the active attempt of the task, checks GitHub and performs the next
@@ -281,12 +284,17 @@ func callEnded(call store.Call) string {
 // waitingPull keeps the attempt waiting for the pull request after the call of the developer
 // ended without one. The local diff of the worktree is kept with the attempt as the material
 // of the analysis should the wait end by the timeout, and the journal gets the entry of the
-// wait: lead says what became of the call, and the entry ends with the time the wait lasts
-// until. The wait is not for ever: waitedPull ends it.
+// wait. The wait is not for ever: waitedPull ends it.
 func (d *Dispatcher) waitingPull(ctx context.Context, attempt store.Attempt, call store.Call, lead string) (Result, error) {
 	if err := d.snapshot(ctx, attempt, call); err != nil {
 		return Result{}, err
 	}
+	return d.waitPull(ctx, attempt, call, lead)
+}
+
+// waitPull writes the entry of the wait for the pull request: lead says what became of the
+// call, and the entry ends with the time the wait lasts until.
+func (d *Dispatcher) waitPull(ctx context.Context, attempt store.Attempt, call store.Call, lead string) (Result, error) {
 	reason := lead + "; " + d.waitBound(call, d.now())
 	if _, err := d.setStage(ctx, attempt, store.StageWaitingPR, reason, call); err != nil {
 		return Result{}, err
@@ -298,7 +306,7 @@ func (d *Dispatcher) waitingPull(ctx context.Context, attempt store.Attempt, cal
 // ended. A diff the executor could not read does not stop the wait: the snapshot names the cause
 // instead, so that the analysis knows why the diff is absent.
 func (d *Dispatcher) snapshot(ctx context.Context, attempt store.Attempt, call store.Call) error {
-	workspace, err := d.store.Workspace(ctx, attempt.TaskID)
+	workspace, err := d.workspace(ctx, attempt.TaskID)
 	kept := store.Snapshot{AttemptID: attempt.ID, CallID: call.ID, Branch: workspace.Branch}
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -342,10 +350,13 @@ func (d *Dispatcher) waitedPull(ctx context.Context, attempt store.Attempt) (Res
 	if err != nil {
 		return Result{}, err
 	}
-	if call.ID == 0 || d.now().Before(d.waitEnd(call, asked)) {
+	// The wait is bounded by the end of the call. An entry of the wait that names no call,
+	// which the dispatcher does not write, is bounded by the time of the entry itself; without
+	// any entry there is nothing to count from, and the wait stands.
+	if asked.IsZero() || d.now().Before(d.waitEnd(call, asked)) {
 		return saved, nil
 	}
-	cause, err := d.pullWaitEnded(ctx, call)
+	cause, err := d.pullWaitEnded(ctx, attempt.ID, call)
 	if err != nil {
 		return Result{}, err
 	}
@@ -353,24 +364,28 @@ func (d *Dispatcher) waitedPull(ctx context.Context, attempt store.Attempt) (Res
 }
 
 // waitedFor returns the call of the developer whose end started the wait of the attempt for the
-// pull request, and the time the journal got the entry of the wait. The last entry of the
-// journal is the one of the wait and names the call, as waitingPull writes it; without such a
-// entry the wait is for no call, and a call of ID 0 comes back.
+// pull request, and the time the journal got its last entry. The last entry of the journal is
+// the one of the wait and names the call, as waitPull writes it; an entry that names no call
+// leaves a call of ID 0, and without any entry the time is zero.
 func (d *Dispatcher) waitedFor(ctx context.Context, attempt store.Attempt) (store.Call, time.Time, error) {
 	events, err := d.store.Events(ctx, attempt.ID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return store.Call{}, time.Time{}, err
 	}
-	if len(events) == 0 || events[len(events)-1].CallID == 0 {
+	if len(events) == 0 {
 		return store.Call{}, time.Time{}, nil
 	}
 	entry := events[len(events)-1]
+	if entry.CallID == 0 {
+		return store.Call{}, entry.CreatedAt, nil
+	}
 	call, err := d.store.Call(ctx, entry.CallID)
 	return call, entry.CreatedAt, err
 }
 
 // waitEnd is the moment the wait for the pull request ends: the timeout of the target project
-// after the end of the call, or after asked when the record of the call keeps no end.
+// after the end of the call, or after asked when the record of the call keeps no end or the
+// wait names no call.
 func (d *Dispatcher) waitEnd(call store.Call, asked time.Time) time.Time {
 	if call.FinishedAt.IsZero() {
 		return asked.Add(d.config.Timeout)
@@ -388,13 +403,16 @@ func (d *Dispatcher) waitBound(call store.Call, asked time.Time) string {
 // pullWaitEnded is the cause of the analysis that ends the wait for the pull request: the
 // original cause of the call of the developer, the pull request GitHub did not have within the
 // timeout of the target project, and what became of the local diff of the worktree.
-func (d *Dispatcher) pullWaitEnded(ctx context.Context, call store.Call) (string, error) {
+func (d *Dispatcher) pullWaitEnded(ctx context.Context, attemptID int64, call store.Call) (string, error) {
 	cause := "вызов developer завершился без ошибки"
-	if call.Err != "" {
+	switch {
+	case call.ID == 0:
+		cause = "запись ожидания не называет вызова developer"
+	case call.Err != "":
 		cause = "вызов developer остановлен с ошибкой: " + call.Err
 	}
 	diff := "снимок worktree не сохранён"
-	if kept, err := d.store.Snapshot(ctx, call.AttemptID); err == nil {
+	if kept, err := d.store.Snapshot(ctx, attemptID); err == nil {
 		diff = "снимок worktree: " + keptDiff(kept)
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return "", err

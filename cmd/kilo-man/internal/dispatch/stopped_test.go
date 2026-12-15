@@ -2,8 +2,10 @@ package dispatch
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -391,5 +393,140 @@ func TestGitHubFailureDoesNotEndTheWaitForAPullRequest(t *testing.T) {
 					len(f.gh.labeled))
 			}
 		})
+	}
+}
+
+// snapshotRefusal is a way to make the snapshot of the worktree fail inside a check; install
+// sets it up and returns the part of the cause the step names and what ends the refusal.
+type snapshotRefusal struct {
+	name    string
+	install func(t *testing.T, f *fixture) (cause string, end func())
+}
+
+func TestFailedSnapshotInTheCheckLeavesTheCallToBeFoundAgain(t *testing.T) {
+	// Отказ снимка внутри сверки — хранилище не сохраняет снимок или не отдаёт worktree — даёт
+	// ошибку шага без единой записи; следующий Step находит тот же вызов и приходит к ожиданию
+	// PR, а не ко второму developer. Повтор прямого шага идёт через ту же сверку.
+	for _, refuse := range []snapshotRefusal{
+		{name: "snapshots refused", install: refusedSnapshots},
+		{name: "workspace unreadable", install: unreadableWorkspace},
+	} {
+		for _, way := range firstCallWays {
+			t.Run(refuse.name+" "+way.name, func(t *testing.T) {
+				f := newFixture(t, 0)
+				call := f.stoppedCall(refusal)
+				cause, end := refuse.install(t, f)
+				if _, err := way.again(f); err == nil || !strings.Contains(err.Error(), cause) {
+					t.Fatalf("%s() при отказе error = %v; want ошибка с %q", way.name, err, cause)
+				}
+				f.expectStage(store.StageDeveloping, "", "")
+				if entries := journal(t, f); len(entries) != 0 || len(f.gh.labels) != 0 || len(f.roles.commands) != 0 {
+					t.Fatalf("после отказа записей %d, меток %v, команд %d; want ни одной: отказ снимка не оставляет следов",
+						len(entries), f.gh.labels, len(f.roles.commands))
+				}
+				end()
+				returned := f.step()
+				if returned.Stage != store.StageWaitingPR || len(f.roles.commands) != 0 ||
+					f.interruptions(call.ID) != 1 {
+					t.Errorf("Step() после отказа = %+v, команд %d, записей о прерывании %d; want ожидание PR без второй выдачи и с одной записью",
+						returned, len(f.roles.commands), f.interruptions(call.ID))
+				}
+				if kept, err := f.st.Snapshot(context.Background(), f.attempt.ID); err != nil || kept.CallID != call.ID {
+					t.Errorf("Snapshot() = %+v, %v; want снимок вызова %d, взятый повторным шагом", kept, err, call.ID)
+				}
+			})
+		}
+		t.Run(refuse.name+" direct step", func(t *testing.T) {
+			// Шаг, которому вернулся вызов, не смог сохранить снимок: вызов остаётся без записи,
+			// и следующий Step повторяет через ту же сверку.
+			f := newFixture(t, 0)
+			f.roles.failed = refusal
+			cause, end := refuse.install(t, f)
+			if _, err := f.d.Step(context.Background(), f.task.ID); err == nil || !strings.Contains(err.Error(), cause) {
+				t.Fatalf("Step() при отказе error = %v; want ошибка с %q", err, cause)
+			}
+			f.expectStage(store.StageDeveloping, "", "")
+			if entries := journal(t, f); len(entries) != 0 || len(f.roles.commands) != 1 {
+				t.Fatalf("после отказа записей %d, команд %d; want ни одной записи и одна выдача", len(entries),
+					len(f.roles.commands))
+			}
+			call := f.roles.calls[0]
+			end()
+			returned := f.step()
+			if returned.Stage != store.StageWaitingPR || len(f.roles.commands) != 1 || f.interruptions(call.ID) != 1 {
+				t.Errorf("Step() после отказа = %+v, команд %d, записей о прерывании %d; want ожидание PR без второй выдачи",
+					returned, len(f.roles.commands), f.interruptions(call.ID))
+			}
+		})
+	}
+}
+
+// refusedSnapshots makes the database refuse every write to the table of the snapshots, as a
+// storage that fails does; end removes the refusal.
+func refusedSnapshots(t *testing.T, f *fixture) (string, func()) {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+url.PathEscape(f.dbPath)+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("open %s: %v", f.dbPath, err)
+	}
+	drop := func() {
+		for _, event := range []string{"INSERT", "UPDATE"} {
+			if _, err := db.Exec(`DROP TRIGGER IF EXISTS refuse_snapshots_` + event); err != nil {
+				t.Errorf("DROP TRIGGER error = %v", err)
+			}
+		}
+	}
+	for _, event := range []string{"INSERT", "UPDATE"} {
+		if _, err := db.Exec(`CREATE TRIGGER refuse_snapshots_` + event + ` BEFORE ` + event + ` ON snapshots
+			BEGIN SELECT RAISE(ABORT, 'снимки недоступны'); END`); err != nil {
+			t.Fatalf("CREATE TRIGGER error = %v", err)
+		}
+	}
+	t.Cleanup(func() {
+		drop()
+		db.Close()
+	})
+	return "снимки недоступны", drop
+}
+
+// unreadableWorkspace makes the reading of the worktree of the task fail, as a storage that
+// fails does: the dispatcher reads the worktree through its function; end restores it.
+func unreadableWorkspace(t *testing.T, f *fixture) (string, func()) {
+	t.Helper()
+	former := f.d.workspace
+	const cause = "хранилище недоступно"
+	f.d.workspace = func(context.Context, int64) (store.Workspace, error) {
+		return store.Workspace{}, errors.New(cause)
+	}
+	t.Cleanup(func() { f.d.workspace = former })
+	return cause, func() { f.d.workspace = former }
+}
+
+func TestWaitingEntryWithoutACallEndsByTheTimeoutOfTheEntry(t *testing.T) {
+	// Запись ожидания без вызова через диспетчер не возникает; если она есть, ожидание всё равно
+	// ограничено — временем самой записи плюс таймаут ТП.
+	f := newFixture(t, 0)
+	ctx := context.Background()
+	const reason = "вызов developer завершён, PR с веткой feature/11 в develop не найден"
+	if _, err := f.st.SetStage(ctx, f.attempt.ID, store.StageWaitingPR, reason, "", 0, ""); err != nil {
+		t.Fatalf("SetStage() error = %v", err)
+	}
+	entries := journal(t, f)
+	if len(entries) != 1 {
+		t.Fatalf("записей = %d; want одна запись ожидания", len(entries))
+	}
+	clock := f.clock()
+	*clock = entries[0].CreatedAt.Add(f.config.Timeout).Add(-time.Second)
+	if kept := f.step(); kept.Stage != store.StageWaitingPR || kept.Reason != reason || len(f.gh.labels) != 0 {
+		t.Fatalf("Step() до границы = %+v, метки %v; want ожидание как было", kept, f.gh.labels)
+	}
+	*clock = entries[0].CreatedAt.Add(f.config.Timeout)
+	ended := f.step()
+	if ended.Stage != store.StageNeedsHuman || !strings.Contains(ended.Reason, "не называет вызова") ||
+		!strings.Contains(ended.Reason, "таймаут ТП") || !strings.Contains(ended.Reason, "снимок worktree не сохранён") {
+		t.Errorf("Step() после границы = %+v; want needs-human с причиной записи без вызова", ended)
+	}
+	if len(f.gh.labeled) != 1 || len(f.roles.commands) != 0 {
+		t.Errorf("меток %d, команд %d; want метка один раз и без выдачи", len(f.gh.labeled), len(f.roles.commands))
 	}
 }
