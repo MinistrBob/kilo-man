@@ -387,13 +387,15 @@ func TestPassedChecksWaitForAFreeSlotBeforeTheReviewer(t *testing.T) {
 		t.Fatalf("Step() при идущем CI на B = %+v, команд %d; want ожидание без выдачи", got, len(f.roles.commands))
 	}
 
-	// Обязательный CI на B прошёл, слот занят: ожидание ревью, доработка повторно не выдаётся.
+	// Обязательный CI на B прошёл, слот занят: ожидание ревью с нулём повторов на B, доработка
+	// повторно не выдаётся.
 	delete(f.gh.ci, headB)
 	result := f.step()
-	if result.Stage != store.StageWaitingReview || result.SHA != headB || result.Reason != NoSlot {
-		t.Errorf("Step() = %+v; want %s на %s с причиной %q", result, store.StageWaitingReview, headB, NoSlot)
+	if result.Stage != store.StageWaitingReview || result.SHA != headB || result.Reason != slotWait(0, DefaultReworks) {
+		t.Errorf("Step() = %+v; want %s на %s с причиной %q", result, store.StageWaitingReview, headB,
+			slotWait(0, DefaultReworks))
 	}
-	f.expectStage(store.StageWaitingReview, headB, NoSlot)
+	f.expectStage(store.StageWaitingReview, headB, slotWait(0, DefaultReworks))
 	// Опрос при занятом слоте не дублирует одинаковую запись ожидания.
 	entries := len(events(t, f))
 	if again := f.step(); again != result || len(f.roles.commands) != 2 || len(f.gh.labeled) != 0 ||
@@ -517,7 +519,8 @@ func TestRecoverCallsTheReviewerAgainWithoutAVerdict(t *testing.T) {
 		reason string
 	}{
 		{name: "free slot", reason: "вердикта нет"},
-		{name: "slot reserved", busy: true, reason: NoSlot},
+		// Прерванный перезапуском вызов повтор не расходует: в ожидании слота ноль потраченных.
+		{name: "slot reserved", busy: true, reason: slotWait(0, DefaultReworks)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t, 0)

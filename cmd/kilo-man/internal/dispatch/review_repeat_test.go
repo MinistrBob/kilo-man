@@ -307,13 +307,15 @@ func TestReviewRepeatWaitsForAFreeSlot(t *testing.T) {
 		t.Fatalf("Reserve() другой задачи error = %v", err)
 	}
 
+	// Причина ожидания называет и потраченные повторы: один вызов без вердикта на HEAD.
 	waited := f.step()
-	if waited.Stage != store.StageWaitingReview || waited.SHA != headA || waited.Reason != NoSlot ||
+	reason := slotWait(1, DefaultReworks)
+	if waited.Stage != store.StageWaitingReview || waited.SHA != headA || waited.Reason != reason ||
 		len(f.roles.commands) != 2 {
 		t.Fatalf("Step() при занятом слоте = %+v, команд %d; want %s с причиной %q без выдачи",
-			waited, len(f.roles.commands), store.StageWaitingReview, NoSlot)
+			waited, len(f.roles.commands), store.StageWaitingReview, reason)
 	}
-	f.expectStage(store.StageWaitingReview, headA, NoSlot)
+	f.expectStage(store.StageWaitingReview, headA, reason)
 	// Опрос при занятом слоте не дублирует запись ожидания.
 	count := len(events(t, f))
 	if again := f.step(); again != waited || len(events(t, f)) != count {

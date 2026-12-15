@@ -458,7 +458,8 @@ func (r recovery) cutOffByRestart() bool {
 
 // reviewWait keeps the attempt waiting for the start of a new call of the reviewer on the
 // current HEAD: the stage reviewing follows the start itself. Without a free slot the reason
-// says so.
+// names the repeats of the review spent on the HEAD before the interrupted call, which spends
+// none: its entry is of the kind of the interruption.
 func (d *Dispatcher) reviewWait(ctx context.Context, attempt store.Attempt, lead string) (Result, error) {
 	free, err := d.store.FreeSlot(ctx, d.config.Slots)
 	if err != nil {
@@ -466,7 +467,11 @@ func (d *Dispatcher) reviewWait(ctx context.Context, attempt store.Attempt, lead
 	}
 	reason := lead + "; reviewer будет запущен заново"
 	if !free {
-		reason = NoSlot
+		spent, err := d.spentOnHead(ctx, attempt)
+		if err != nil {
+			return Result{}, err
+		}
+		reason = d.noSlot(spent)
 	}
 	if _, err := d.setStage(ctx, attempt, store.StageWaitingReview, reason, store.Call{}); err != nil {
 		return Result{}, err
