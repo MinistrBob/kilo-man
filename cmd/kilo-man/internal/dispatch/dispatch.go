@@ -23,7 +23,9 @@ var ErrInvalid = errors.New("недопустимые параметры дис�
 // ErrNoInterruptedCall means the attempt has no call whose stop a check could confirm.
 var ErrNoInterruptedCall = errors.New("по попытке нет вызова без подтверждения остановки")
 
-// NoSlot is the reason of the wait for a free slot for the reviewer.
+// NoSlot leads the reason of the wait for a free slot for the reviewer. The reason ends with
+// the repeats of the review already spent on the HEAD of the attempt, of the limit the reworks
+// of the task set, with the same words as the entry about a call without a verdict.
 const NoSlot = "Нет свободного слота"
 
 // unconfirmedReview leads the entry of the journal about a call of the reviewer that ended
@@ -500,7 +502,11 @@ func (d *Dispatcher) waitCI(ctx context.Context, attempt store.Attempt) (Result,
 			return Result{}, err
 		}
 		if !free {
-			return d.waitsForSlot(ctx, attempt)
+			spent, err := d.spentOnHead(ctx, attempt)
+			if err != nil {
+				return Result{}, err
+			}
+			return d.waitsForSlot(ctx, attempt, spent)
 		}
 		if _, err := d.setStage(ctx, attempt, store.StageReviewing, "обязательный CI успешен", store.Call{}); err != nil {
 			return Result{}, err
@@ -517,15 +523,18 @@ func (d *Dispatcher) waitCI(ctx context.Context, attempt store.Attempt) (Result,
 }
 
 // waitsForSlot keeps the attempt waiting for a free slot for the reviewer: the stage reviewing
-// follows the start of the call. A poll that finds the slot taken again leaves the entry it wrote
-// before.
-func (d *Dispatcher) waitsForSlot(ctx context.Context, attempt store.Attempt) (Result, error) {
-	if attempt.Stage != store.StageWaitingReview || attempt.Reason != NoSlot {
-		if _, err := d.setStage(ctx, attempt, store.StageWaitingReview, NoSlot, store.Call{}); err != nil {
+// follows the start of the call. spent is how many calls of the reviewer ended without a
+// confirmed verdict on the HEAD of the attempt: the reason names them, of the limit of the
+// reworks. The wait spends no repeat, so a poll that finds the slot taken again leaves the
+// entry it wrote before.
+func (d *Dispatcher) waitsForSlot(ctx context.Context, attempt store.Attempt, spent int) (Result, error) {
+	reason := d.noSlot(spent)
+	if attempt.Stage != store.StageWaitingReview || attempt.Reason != reason {
+		if _, err := d.setStage(ctx, attempt, store.StageWaitingReview, reason, store.Call{}); err != nil {
 			return Result{}, err
 		}
 	}
-	return Result{Stage: store.StageWaitingReview, Reason: NoSlot, SHA: attempt.SHA}, nil
+	return Result{Stage: store.StageWaitingReview, Reason: reason, SHA: attempt.SHA}, nil
 }
 
 // review calls the reviewer in a fresh session when the attempt has no call of the role whose
@@ -576,7 +585,7 @@ func (d *Dispatcher) callReviewer(ctx context.Context, attempt store.Attempt, pu
 			return Result{}, err
 		}
 		if !free {
-			return d.waitsForSlot(ctx, attempt)
+			return d.waitsForSlot(ctx, attempt, spent)
 		}
 	}
 	task, err := d.store.TaskByID(ctx, attempt.TaskID)
@@ -630,8 +639,7 @@ func (d *Dispatcher) verdictOf(ctx context.Context, attempt store.Attempt, pull 
 		}
 		return d.callReviewer(ctx, attempt, pull, spent)
 	}
-	reason := unconfirmedReview + check.reason +
-		fmt.Sprintf("; повторов ревью потрачено %d из %d", spent+1, d.config.Reworks)
+	reason := unconfirmedReview + check.reason + "; " + d.repeatsSpent(spent+1)
 	if _, err := d.setStage(ctx, attempt, store.StageReviewing, reason, call); err != nil {
 		return Result{}, err
 	}
@@ -999,6 +1007,28 @@ func spentReviews(events []store.Event, sha string) int {
 		}
 	}
 	return len(calls)
+}
+
+// spentOnHead is how many calls of the reviewer ended without a confirmed verdict on the HEAD
+// of the attempt, as spentReviews counts them by the journal.
+func (d *Dispatcher) spentOnHead(ctx context.Context, attempt store.Attempt) (int, error) {
+	events, err := d.store.Events(ctx, attempt.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return 0, err
+	}
+	return spentReviews(events, attempt.SHA), nil
+}
+
+// noSlot is the reason of the wait for a free slot for the reviewer: the repeats of the review
+// spent on the current HEAD, of the limit of the reworks. The wait itself spends none, and on
+// a new HEAD the journal has no call without a verdict yet, so the count starts at zero.
+func (d *Dispatcher) noSlot(spent int) string {
+	return NoSlot + "; " + d.repeatsSpent(spent)
+}
+
+// repeatsSpent names the repeats of the review spent on a commit, of the limit of the reworks.
+func (d *Dispatcher) repeatsSpent(spent int) string {
+	return fmt.Sprintf("повторов ревью потрачено %d из %d", spent, d.config.Reworks)
 }
 
 // unentered returns the last call of the reviewer that no entry of the journal names when it

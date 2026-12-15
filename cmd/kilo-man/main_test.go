@@ -24,6 +24,7 @@ import (
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/policy"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/web"
 )
 
 func TestHelp(t *testing.T) {
@@ -850,6 +851,143 @@ func TestDispatchRecoverAndRecheck(t *testing.T) {
 	if code != 1 || out != "" || !strings.Contains(errText, "нет вызова без подтверждения остановки") ||
 		!strings.Contains(errText, "прежнее состояние сохранено") {
 		t.Errorf("dispatch --recheck без вызова = %d, stdout = %q, stderr = %q; want 1 и понятная ошибка", code, out, errText)
+	}
+}
+
+// TestDispatchShowsTheRepeatsOfTheWaitForASlot leads an attempt to the wait for a free slot
+// for the reviewer through the CLI — GitHub shows the passed checks of its HEAD while the only
+// slot is held by another task — and reads the same database with the panel: the answer of the
+// step, the journal and the card of the task with its history show the stage and the reason
+// that names the repeats of the review spent on the HEAD, of the limit of the reworks.
+func TestDispatchShowsTheRepeatsOfTheWaitForASlot(t *testing.T) {
+	const (
+		head   = "bbbb000000000000000000000000000000000000"
+		branch = "feature/58-slot-retry-reason"
+		spec   = "https://github.com/example/tp/blob/644fba9/docs/spec.md"
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/example/tp/actions/runs":
+			io.WriteString(w, `{"total_count":1,"workflow_runs":[{"id":1,"event":"pull_request","head_branch":"`+
+				branch+`","head_sha":"`+head+`"}]}`)
+		case "/repos/example/tp/actions/runs/1/jobs":
+			io.WriteString(w, `{"total_count":1,"jobs":[{"id":1,"name":"check","status":"completed","conclusion":"success","html_url":""}]}`)
+		case "/repos/example/tp/pulls":
+			io.WriteString(w, `[{"number":7,"html_url":"https://github.com/example/tp/pull/7","head":{"ref":"`+branch+
+				`","sha":"`+head+`"},"base":{"ref":"develop","sha":"cccc0000"}}]`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"message":"Not Found"}`)
+		}
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	root := t.TempDir()
+	db := filepath.Join(root, "kilo-man.db")
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	ctx := context.Background()
+	reserved, err := st.Reserve(ctx, github.Issue{RepoID: "R", IssueID: "I_11", Number: 11,
+		Title: "Нет свободного слота", Body: "<!-- kilo-man-plan:M2 -->\n\n## Цель\n\nПоказать повторы.",
+		URL: "https://github.com/example/tp/issues/11"}, 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	attempt := reserved.Attempt.ID
+	// The attempt waits for the checks of the HEAD of its pull request and holds no slot: the
+	// calls hold and release the slot themselves.
+	if err := st.ReleaseSlot(ctx, attempt); err != nil {
+		t.Fatalf("ReleaseSlot() error = %v", err)
+	}
+	if err := st.SavePullRequest(ctx, store.PullRequest{AttemptID: attempt, Number: 7, Repo: "example/tp",
+		HeadBranch: branch, BaseBranch: "develop", HeadSHA: head, BaseSHA: "cccc0000",
+		URL: "https://github.com/example/tp/pull/7"}); err != nil {
+		t.Fatalf("SavePullRequest() error = %v", err)
+	}
+	if _, err := st.SetStage(ctx, attempt, store.StageWaitingPRCI, "открыт PR #7, HEAD "+head, head, 0, ""); err != nil {
+		t.Fatalf("SetStage(waiting-pr-ci) error = %v", err)
+	}
+	// Another task of the same limit of one slot holds the slot.
+	if _, err := st.Reserve(ctx, github.Issue{RepoID: "R", IssueID: "I_12", Number: 12, Title: "Другая задача",
+		Body: "Тело", URL: "https://github.com/example/tp/issues/12"}, 1); err != nil {
+		t.Fatalf("Reserve() другой задачи error = %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	task := strconv.Itoa(int(reserved.Task.ID))
+	step := func() (int, string, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		// Kilo CLI is not on the path of the test: an issued reviewer would fail the command.
+		code := run([]string{"dispatch", "--db", db, "--task", task, "--github", "example/tp", "--repo", root,
+			"--worktree", filepath.Join(root, "issue-11"), "--branch", branch, "--spec", spec, "--checks", "check",
+			"--reviewer", "reviewer-bot", "--model", "provider/model", "--slots", "1"}, &stdout, &stderr)
+		return code, stdout.String(), stderr.String()
+	}
+	want := dispatch.Result{Stage: store.StageWaitingReview, Reason: "Нет свободного слота; повторов ревью потрачено 0 из 3",
+		SHA: head}
+	code, out, errs := step()
+	var result dispatch.Result
+	if err := json.Unmarshal([]byte(out), &result); err != nil || code != 0 || errs != "" || result != want {
+		t.Fatalf("dispatch() при занятом слоте = %d, stdout = %q, stderr = %q; want %+v", code, out, errs, want)
+	}
+	// A poll finds the slot taken again: the same answer with the same count.
+	first := out
+	if code, out, errs = step(); code != 0 || errs != "" || out != first {
+		t.Errorf("повторный dispatch() = %d, stdout = %q, stderr = %q; want тот же ответ:\n%s", code, out, errs, first)
+	}
+	// The journal keeps one entry of the wait with the stage, the HEAD and the reason.
+	st, err = store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() после шага error = %v", err)
+	}
+	events, err := st.Events(ctx, attempt)
+	if err != nil || len(events) != 2 || events[1].Stage != store.StageWaitingReview ||
+		events[1].Reason != want.Reason || events[1].SHA != head {
+		t.Errorf("Events() = %+v, %v; want две записи, последняя — ожидание слота на %s с причиной %q",
+			events, err, head, want.Reason)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	// The panel reads the same database: the card names the stage and the reason, as the
+	// reason of the attempt and in its history.
+	const password = "secret-пароль"
+	passwordFile := filepath.Join(root, "web.passwd")
+	if err := os.WriteFile(passwordFile, []byte(password+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	auth, err := web.NewAuth("owner", passwordFile)
+	if err != nil {
+		t.Fatalf("NewAuth() error = %v", err)
+	}
+	panel := web.Handler(web.New(web.NewSource(db), 1, nil), auth)
+	get := func(target string) *httptest.ResponseRecorder {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodGet, target, nil)
+		request.SetBasicAuth("owner", password)
+		recorder := httptest.NewRecorder()
+		panel.ServeHTTP(recorder, request)
+		return recorder
+	}
+	card := get("/tasks/" + task)
+	if body := card.Body.String(); card.Code != http.StatusOK || !strings.Contains(body, "Ожидание ревью") ||
+		!strings.Contains(body, want.Reason) {
+		t.Errorf("GET /tasks/%s = %d; want карточка со стадией «Ожидание ревью» и причиной %q:\n%s",
+			task, card.Code, want.Reason, card.Body.String())
+	}
+	state := get("/tasks/" + task + "/state.json")
+	var shown web.Card
+	if err := json.Unmarshal(state.Body.Bytes(), &shown); err != nil || state.Code != http.StatusOK ||
+		shown.Stage != store.StageWaitingReview || shown.Reason != want.Reason || shown.SHA != head ||
+		len(shown.Events) != 2 || shown.Events[1].Stage != store.StageWaitingReview || shown.Events[1].Reason != want.Reason {
+		t.Errorf("GET /tasks/%s/state.json = %d, %s; want карточка в %s на %s с причиной %q у попытки и в истории",
+			task, state.Code, state.Body.String(), store.StageWaitingReview, head, want.Reason)
 	}
 }
 
