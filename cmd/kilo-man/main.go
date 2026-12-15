@@ -834,7 +834,7 @@ func runDispatch(args []string, stdout, stderr io.Writer) int {
 	}
 	dispatcher, err := dispatch.New(st, githubClient(),
 		calls, dispatch.Config{Repo: *githubRepo, Base: prBranch(*base), Worktree: *worktree, Branch: *branch,
-			Spec: *spec, Checks: names, Reviewer: *reviewer, Model: *model, Timeout: *timeout, Reworks: *reworks,
+			Spec: *spec, Checks: requiredChecks(settings, names), Reviewer: *reviewer, Model: *model, Timeout: *timeout, Reworks: *reworks,
 			Slots: *slots})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -919,7 +919,8 @@ func runAdmit(args []string, stdout, stderr io.Writer) int {
 		*base = defaultBase
 	}
 	admission, err := dispatch.NewAdmission(st, githubClient(),
-		dispatch.AdmissionConfig{Repo: *githubRepo, Base: prBranch(*base), Checks: names, Allowed: allowed, Reviewer: *reviewer})
+		dispatch.AdmissionConfig{Repo: *githubRepo, Base: prBranch(*base), Checks: requiredChecks(settings, names), Allowed: allowed,
+			Reviewer: *reviewer})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -996,7 +997,7 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 		*base = defaultBase
 	}
 	merger, err := dispatch.NewMerger(st, githubClient(),
-		dispatch.MergeConfig{Repo: *githubRepo, Base: prBranch(*base), Checks: names, Reviewer: *reviewer,
+		dispatch.MergeConfig{Repo: *githubRepo, Base: prBranch(*base), Checks: requiredChecks(settings, names), Reviewer: *reviewer,
 			Allowed: allowed, Method: *method})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -1023,6 +1024,16 @@ func checkNames(checks string) []string {
 		}
 	}
 	return names
+}
+
+// requiredChecks are the checks the commands of the dispatcher observe: those of the policy of
+// a registered project, with their sources, or the jobs of GitHub Actions the flag --checks
+// names, as in the installation without a policy.
+func requiredChecks(settings *policy.Policy, names []string) []github.Required {
+	if settings != nil {
+		return settings.Checks
+	}
+	return github.Actions(names...)
 }
 
 // prBranch names the base branch of the pull request for the working branch of the target

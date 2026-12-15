@@ -1712,6 +1712,118 @@ func TestRegisteredProjectTakesTheTrustedParametersFromThePolicy(t *testing.T) {
 	}
 }
 
+// TestRegisteredProjectObservesTheCheckOfAnApplicationFromThePolicy leads the admission of a
+// task of a registered project whose policy requires a check of an application next to a job
+// of Actions: the command asks GitHub for the workflow runs and for the check runs and the
+// commit statuses of the commit, and holds the merge by the name of the check nobody reported
+// while the job of Actions passed. A check run of the application that passed takes the hold
+// away.
+func TestRegisteredProjectObservesTheCheckOfAnApplicationFromThePolicy(t *testing.T) {
+	root := t.TempDir()
+	const head = "bbbb000000000000000000000000000000000000"
+	var remote struct {
+		requests  []string
+		checkRuns string
+		statuses  string
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remote.requests = append(remote.requests, r.Method+" "+r.URL.RequestURI())
+		switch r.URL.Path {
+		case "/repos/example/tp":
+			io.WriteString(w, `{"id":123,"node_id":"R_kgDOB","full_name":"example/tp"}`)
+		case "/repos/example/tp/pulls/7":
+			io.WriteString(w, `{"id":1,"node_id":"PR_kwD","number":7,"state":"open","merged":false,"html_url":"https://github.com/example/tp/pull/7","head":{"ref":"feature/11-with-policy","sha":"`+head+`"},"base":{"ref":"develop","sha":"cccc0000"}}`)
+		case "/repos/example/tp/issues/7/comments", "/repos/example/tp/pulls/7/reviews":
+			io.WriteString(w, `[]`)
+		case "/repos/example/tp/pulls/7/files":
+			io.WriteString(w, `[{"filename":"cmd/kilo-man/main.go","status":"modified"}]`)
+		case "/repos/example/tp/issues/11":
+			io.WriteString(w, `{"id":456,"node_id":"I_11","number":11,"title":"Политика","body":"## Критерии приёмки","html_url":"https://github.com/example/tp/issues/11"}`)
+		case "/repos/example/tp/actions/runs":
+			io.WriteString(w, `{"total_count":1,"workflow_runs":[{"id":1,"event":"pull_request","head_branch":"feature/11-with-policy","head_sha":"`+head+`"}]}`)
+		case "/repos/example/tp/actions/runs/1/jobs":
+			io.WriteString(w, `{"total_count":1,"jobs":[{"id":1,"name":"check","status":"completed","conclusion":"success","html_url":"https://github.com/example/tp/actions/runs/1/job/1"}]}`)
+		case "/repos/example/tp/commits/" + head + "/check-runs":
+			io.WriteString(w, remote.checkRuns)
+		case "/repos/example/tp/commits/" + head + "/status":
+			io.WriteString(w, remote.statuses)
+		case "/repos/example/tp/branches/develop":
+			io.WriteString(w, `{"name":"develop","commit":{"sha":"cccc0000"}}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"message":"Not Found"}`)
+		}
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	policy := withPolicy(`"checks": [{"source": "github-actions", "name": "check"}]`,
+		`"checks": [{"source": "github-actions", "name": "check"}, {"source": "github-app", "name": "GitGuardian"}]`)
+	db, task, _ := registeredProject(t, root, policy)
+	id := strconv.FormatInt(task, 10)
+	before := attemptOf(t, db, task)
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	if err := st.SavePullRequest(context.Background(), store.PullRequest{AttemptID: before.ID, Number: 7, Repo: "example/tp",
+		HeadBranch: "feature/11-with-policy", BaseBranch: "develop", HeadSHA: head, BaseSHA: "cccc0000",
+		URL: "https://github.com/example/tp/pull/7"}); err != nil {
+		t.Fatalf("SavePullRequest() error = %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	admit := func() dispatch.Decision {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{"admit", "--db", db, "--task", id}, &stdout, &stderr); code != 0 {
+			t.Fatalf("admit() = %d, stdout = %q, stderr = %q; want JSON решения", code, stdout.String(), stderr.String())
+		}
+		var decision dispatch.Decision
+		if err := json.Unmarshal(stdout.Bytes(), &decision); err != nil {
+			t.Fatalf("invalid decision %q: %v", stdout.String(), err)
+		}
+		return decision
+	}
+	// held returns the reason of the hold about the required CI, or empty when the CI passed.
+	held := func(decision dispatch.Decision) string {
+		t.Helper()
+		for _, reason := range decision.Reasons {
+			if strings.HasPrefix(reason, "обязательный CI на ") {
+				return reason
+			}
+		}
+		return ""
+	}
+
+	// Задание Actions прошло, проверку приложения никто не отчитал: ожидание по её имени.
+	remote.checkRuns = `{"total_count":0,"check_runs":[]}`
+	remote.statuses = `{"state":"pending","sha":"` + head + `","total_count":0,"statuses":[]}`
+	if reason := held(admit()); !strings.Contains(reason, "GitGuardian: отсутствует") || strings.Contains(reason, "check:") {
+		t.Errorf("причина об удержании = %q; want ожидание GitGuardian без ожидания check", reason)
+	}
+	want := "GET /repos/example/tp/actions/runs?branch=feature%2F11-with-policy&event=pull_request&head_sha=" + head + "&page=1&per_page=100|" +
+		"GET /repos/example/tp/actions/runs/1/jobs?page=1&per_page=100|" +
+		"GET /repos/example/tp/commits/" + head + "/check-runs?page=1&per_page=100|" +
+		"GET /repos/example/tp/commits/" + head + "/status?page=1&per_page=100"
+	var ci []string
+	for _, request := range remote.requests {
+		if strings.Contains(request, "/actions/runs") || strings.Contains(request, "/commits/") {
+			ci = append(ci, request)
+		}
+	}
+	if got := strings.Join(ci, "|"); got != want {
+		t.Errorf("GitHub CI = %q; want %q: запуски Actions, затем check runs и commit statuses коммита", got, want)
+	}
+
+	// Check run приложения прошёл: ожидания обязательного CI больше нет.
+	remote.checkRuns = `{"total_count":1,"check_runs":[{"id":1,"name":"GitGuardian","head_sha":"` + head + `","status":"completed","conclusion":"success","html_url":"https://github.com/example/tp/runs/1","app":{"slug":"gitguardian"}}]}`
+	if reason := held(admit()); reason != "" {
+		t.Errorf("причина об удержании = %q; want проверка приложения засчитана", reason)
+	}
+}
+
 // TestPolicyThatCannotBeUsedBlocksTheNewActionsOfTheProject covers the policy of a
 // registered project that cannot be used — an unknown key, a value of the wrong type, a
 // function that is not implemented, a file that is gone or a policy of another project: the

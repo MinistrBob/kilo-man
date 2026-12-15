@@ -757,7 +757,7 @@ func TestAdmitHoldsTheMergeWhenThePassDoesNotNameTheOpenItem(t *testing.T) {
 
 func TestNewAdmissionRejectsInvalidConfig(t *testing.T) {
 	f := newFixture(t, 0)
-	valid := AdmissionConfig{Repo: repo, Base: base, Checks: []string{"check"}, Allowed: []string{"cmd/kilo-man/"},
+	valid := AdmissionConfig{Repo: repo, Base: base, Checks: github.Actions("check"), Allowed: []string{"cmd/kilo-man/"},
 		Reviewer: reviewer}
 	if _, err := NewAdmission(nil, f.gh, valid); !errors.Is(err, ErrInvalid) {
 		t.Errorf("NewAdmission() без хранилища error = %v; want %v", err, ErrInvalid)
@@ -794,7 +794,7 @@ func TestNewAdmissionRejectsInvalidConfig(t *testing.T) {
 		reasons[0] != "файлы вне разрешённых путей: cmd/kilo-man-other/x.go, docs/dev/note.md" {
 		t.Errorf("paths() вне разрешённого = %q; want оба файла в одной причине", reasons)
 	}
-	none, err := NewAdmission(f.st, f.gh, AdmissionConfig{Repo: repo, Base: base, Checks: []string{"check"},
+	none, err := NewAdmission(f.st, f.gh, AdmissionConfig{Repo: repo, Base: base, Checks: github.Actions("check"),
 		Reviewer: reviewer})
 	if err != nil {
 		t.Fatalf("NewAdmission() без разрешённых путей error = %v", err)

@@ -51,7 +51,7 @@ func TestSyncWithGitHubIsMarkedForThePanel(t *testing.T) {
 		issue: github.Issue{RepoID: "R_kgDOB", IssueID: "I_kwD", Number: 11, Title: "Мерж", Body: issueBody,
 			URL: "https://github.com/example/tp/issues/11"}},
 		entered: make(chan struct{}), release: make(chan struct{})}
-	merger, err := NewMerger(st, held, MergeConfig{Repo: repo, Base: base, Checks: []string{"check"},
+	merger, err := NewMerger(st, held, MergeConfig{Repo: repo, Base: base, Checks: github.Actions("check"),
 		Reviewer: reviewer, Allowed: []string{"cmd/kilo-man/"}})
 	if err != nil {
 		t.Fatalf("NewMerger() error = %v", err)
@@ -120,7 +120,7 @@ func TestSyncWithGitHubIsMarkedForThePanel(t *testing.T) {
 	// Диспетчер шага и его допуск делят один адаптер с отметками.
 	held.pullErr = nil
 	dispatcher, err := New(st, held, &fakeRoles{st: st, dir: t.TempDir()}, Config{Repo: repo, Base: base,
-		Worktree: filepath.Join(t.TempDir(), "issue-11"), Branch: branch, Spec: spec, Checks: []string{"check"},
+		Worktree: filepath.Join(t.TempDir(), "issue-11"), Branch: branch, Spec: spec, Checks: github.Actions("check"),
 		Allowed: []string{"cmd/kilo-man/"}, Reviewer: reviewer, Model: "provider/model", Timeout: time.Minute, Slots: 1})
 	if err != nil {
 		t.Fatalf("New() error = %v", err)

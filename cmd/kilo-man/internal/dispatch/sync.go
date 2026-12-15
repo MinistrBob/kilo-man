@@ -96,7 +96,7 @@ func (g *syncedGitHub) Issue(ctx context.Context, repo string, number int) (gith
 }
 
 // RequiredChecks reads the checks with the marks of the sync.
-func (g *syncedGitHub) RequiredChecks(ctx context.Context, key github.CIKey, required []string) (github.CI, error) {
+func (g *syncedGitHub) RequiredChecks(ctx context.Context, key github.CIKey, required []github.Required) (github.CI, error) {
 	var ci github.CI
 	err := g.around(ctx, func() error {
 		var err error

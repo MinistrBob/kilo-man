@@ -32,11 +32,11 @@ var (
 
 // AdmissionConfig is what the admission of the merge reads from the target project.
 type AdmissionConfig struct {
-	Repo     string   // GitHub owner/name of the target project
-	Base     string   // working branch of the target project, the base of the pull request
-	Checks   []string // names of the required checks of the event of the pull request
-	Allowed  []string // paths a pull request may change: a file or a directory with its content
-	Reviewer string   // GitHub account that publishes the verdicts of the reviewer
+	Repo     string            // GitHub owner/name of the target project
+	Base     string            // working branch of the target project, the base of the pull request
+	Checks   []github.Required // required checks with their sources, for the event of the pull request
+	Allowed  []string          // paths a pull request may change: a file or a directory with its content
+	Reviewer string            // GitHub account that publishes the verdicts of the reviewer
 }
 
 // Decision is the admission of one task for the current HEAD of its pull request.

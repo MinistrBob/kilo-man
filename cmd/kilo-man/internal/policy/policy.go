@@ -12,6 +12,8 @@ import (
 	"os"
 	"slices"
 	"strings"
+
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 )
 
 // ErrUnavailable means the file of the policy cannot be read.
@@ -22,10 +24,10 @@ var ErrUnavailable = errors.New("недоступна")
 // observe, or a function that is not implemented yet.
 var ErrInvalid = errors.New("недействительна")
 
-// SourceActions is the source of the required checks the coordinator observes: GitHub Actions
-// of the target project. A check of another source is refused until the adapter of GitHub
-// learns it (M2-02).
-const SourceActions = "github-actions"
+// sources are the sources of the required checks the adapter of GitHub observes: the jobs of
+// GitHub Actions and the checks of third-party applications, their check runs and commit
+// statuses.
+var sources = []string{github.SourceActions, github.SourceApp}
 
 // HumanFlags are the flags of the participation of the human in the order of the table of
 // change 001. A flag that is on waits for the human; every one is on by default.
@@ -37,11 +39,10 @@ var HumanFlags = []string{
 // keys are the keys of the file of the policy.
 var keys = []string{"automation", "human", "repo", "branches", "checks", "paths", "reviewer"}
 
-// Check is one required check of the target project with its source.
-type Check struct {
-	Source string `json:"source"`
-	Name   string `json:"name"`
-}
+// Check is one required check of the target project with its source. It is the pair the
+// adapter of GitHub matches, github.Required, so the checks of a registered project reach the
+// adapter as the policy names them.
+type Check = github.Required
 
 // Policy is one version of the settings of a target project. Version is the SHA-256 of the
 // bytes of the file: two files with the same settings have the same version, and a decision
@@ -256,9 +257,9 @@ func checksOf(path string, file map[string]json.RawMessage, p *Policy) error {
 				return err
 			}
 		}
-		if one.Source = strings.TrimSpace(one.Source); one.Source != SourceActions {
-			return invalid(path, "ключ checks[%d].source: источник %q не наблюдается, ожидается %s (другие источники — M2-02)",
-				i, one.Source, SourceActions)
+		if one.Source = strings.TrimSpace(one.Source); !slices.Contains(sources, one.Source) {
+			return invalid(path, "ключ checks[%d].source: источник %q не наблюдается, ожидается %s",
+				i, one.Source, strings.Join(sources, " или "))
 		}
 		if one.Name = strings.TrimSpace(one.Name); one.Name == "" {
 			return invalid(path, "ключ checks[%d].name: укажите имя проверки", i)

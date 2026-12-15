@@ -74,12 +74,12 @@ func (d *Dispatcher) Merge(ctx context.Context, taskID int64) (MergeResult, erro
 
 // MergeConfig is what the merge steps of the tasks read from the target project.
 type MergeConfig struct {
-	Repo     string   // GitHub owner/name of the target project
-	Base     string   // working branch of the target project, the base of the pull request
-	Checks   []string // names of the required checks
-	Reviewer string   // GitHub account that publishes the verdicts of the reviewer
-	Allowed  []string // paths a pull request may change: a file or a directory with its content
-	Method   string   // merge, squash or rebase; the merge commit by default
+	Repo     string            // GitHub owner/name of the target project
+	Base     string            // working branch of the target project, the base of the pull request
+	Checks   []github.Required // required checks with their sources
+	Reviewer string            // GitHub account that publishes the verdicts of the reviewer
+	Allowed  []string          // paths a pull request may change: a file or a directory with its content
+	Method   string            // merge, squash or rebase; the merge commit by default
 }
 
 // NewMerger returns the dispatcher for the merge steps of the tasks of the store: the admission
