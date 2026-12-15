@@ -50,7 +50,8 @@ func reviewMessage(task store.Task, pull store.PullRequest, sha string, c Config
 		"Сверь дифф с критериями. Опубликуй вердикт комментарием в PR от учётной записи " + c.Reviewer +
 		" и выведи его в конце вызова вместе со ссылкой на комментарий в формате:\n" + VerdictFormat +
 		"\n\nВ свидетельстве FIXED указывай полный SHA головного коммита PR — тот же, что в HEAD, — " +
-		"плюс имя теста или команду воспроизведения."
+		"плюс имя теста или команду воспроизведения. Исходный пункт записывай в виде " +
+		"`<ссылка на комментарий>, пункт N` — ссылка на комментарий прежнего вердикта и номер пункта после неё."
 }
 
 // reworkMessage is what the developer gets after a failed check or a FAIL verdict: the pull

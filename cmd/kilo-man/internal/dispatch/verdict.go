@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
@@ -251,9 +252,21 @@ type itemRef struct {
 	fresh  bool   // «новое»: a new item of the comment of the verdict
 }
 
+// punctuation is what the sentence puts next to the link to an item and between the link and
+// the number of the item in words; it belongs to neither of them.
+const punctuation = ".,;:!?()—–-"
+
+// besideItem reports whether the rune is whitespace or punctuation: what the sentence puts
+// between the link to an item and its number belongs to neither of them.
+func besideItem(r rune) bool {
+	return unicode.IsSpace(r) || strings.ContainsRune(punctuation, r)
+}
+
 // parseItemRef reads the source of a remark. A link may carry the number of the item either
-// as its fragment (URL#2) or in words (URL п. 2); without a number the item is the one record
-// of the comment when the comment has exactly one.
+// as its fragment (URL#2) or in words after it (URL п. 2); without a number the item is the
+// one record of the comment when the comment has exactly one. The punctuation between the link
+// and the number is the way the sentence is written, not of the item: «URL, пункт 2»,
+// «URL (пункт 2)» and «URL — п. 2» read like «URL пункт 2».
 func parseItemRef(source string) itemRef {
 	source = strings.Trim(strings.TrimSpace(source), "«»\"'`")
 	if source == "" || strings.EqualFold(source, "новое") || strings.EqualFold(source, "new") {
@@ -263,6 +276,7 @@ func parseItemRef(source string) itemRef {
 		return itemRef{}
 	}
 	link, rest, _ := strings.Cut(source, " ")
+	link = strings.TrimRightFunc(link, besideItem)
 	if at := strings.LastIndex(link, "#"); at > 0 {
 		if n, err := strconv.Atoi(link[at+1:]); err == nil && n > 0 && isCommentLink(link[:at]) {
 			return itemRef{link: link[:at], number: n}
@@ -271,7 +285,7 @@ func parseItemRef(source string) itemRef {
 	if !isCommentLink(link) {
 		return itemRef{}
 	}
-	rest = strings.TrimSpace(rest)
+	rest = strings.TrimFunc(rest, besideItem)
 	if rest == "" {
 		return itemRef{link: link}
 	}
