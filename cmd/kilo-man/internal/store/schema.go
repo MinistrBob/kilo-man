@@ -53,7 +53,7 @@ var referenceSchema = sync.OnceValues(func() (map[string][]string, error) {
 	// One connection creates the schema and reads its shape: a memory database lives as long
 	// as a connection to it is open.
 	db.SetMaxOpenConns(1)
-	for _, part := range []string{schema, historySchema, metaSchema} {
+	for _, part := range []string{schema, historySchema, metaSchema, snapshotSchema} {
 		if _, err := db.Exec(part); err != nil {
 			return nil, fmt.Errorf("опорная схема: %w", err)
 		}

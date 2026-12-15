@@ -193,6 +193,11 @@ type fakeRoles struct {
 	bare   bool
 	posted bool
 	lost   bool
+	// changes is what the question of the local diff answers for the worktree of the task;
+	// changesErr refuses it. asked collects the worktrees the question was about.
+	changes    runner.Changes
+	changesErr error
+	asked      []string
 }
 
 func (f *fakeRoles) Assign(ctx context.Context, taskID int64, path, branch string) (store.Workspace, error) {
@@ -290,6 +295,18 @@ func (f *fakeRoles) Recheck(ctx context.Context, call store.Call) (store.Call, e
 		return store.Call{}, err
 	}
 	return f.st.Call(ctx, call.ID)
+}
+
+func (f *fakeRoles) Changes(ctx context.Context, workspace store.Workspace) (runner.Changes, error) {
+	f.asked = append(f.asked, workspace.Path)
+	if f.changesErr != nil {
+		return runner.Changes{}, f.changesErr
+	}
+	// The worktree stands on the assigned branch unless the test moves it.
+	if f.changes.Branch == "" {
+		f.changes.Branch = workspace.Branch
+	}
+	return f.changes, nil
 }
 
 type fixture struct {

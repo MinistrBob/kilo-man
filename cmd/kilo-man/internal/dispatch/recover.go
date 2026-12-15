@@ -252,7 +252,11 @@ func (d *Dispatcher) toHuman(ctx context.Context, attempt store.Attempt, call st
 
 // recoveredDeveloping settles the interrupted first call of the developer: GitHub names the
 // pull request of the branch of the task and the commit of the working branch, and the attempt
-// waits for its checks or for the pull request itself. A first call that failed before the role
+// waits for its checks or for the pull request itself. The wait for the pull request is not for
+// ever: the local diff of the worktree is kept with the attempt, and a later step ends the
+// wait by the timeout of the target project, as for a call the step itself saw end. A failure
+// of GitHub ends the check before anything changes: it does not say that there is no pull
+// request. A first call that failed before the role
 // started goes to the human instead, as on the step that saw it: that step may have failed on
 // the label or have been cut off before the entry, and the call is found here without one. The
 // record of the call decides and not the command: the stop may have been confirmed by this very
@@ -285,10 +289,7 @@ func (d *Dispatcher) recoveredDeveloping(ctx context.Context, attempt store.Atte
 			lead = "вызов developer первой выдачи прерван перезапуском КМ"
 		}
 		reason := lead + ", PR с веткой " + d.config.Branch + " в " + d.config.Base + " не найден"
-		if _, err := d.setStage(ctx, attempt, store.StageWaitingPR, reason, r.call); err != nil {
-			return Result{}, err
-		}
-		return Result{Stage: store.StageWaitingPR, Reason: reason, SHA: attempt.SHA}, nil
+		return d.waitingPull(ctx, attempt, r.call, reason)
 	}
 	return d.opened(ctx, attempt, pull, branch, r.call)
 }
