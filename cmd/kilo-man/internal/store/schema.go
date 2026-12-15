@@ -1,12 +1,40 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 )
+
+// schemaMigrations records the versions of the schema the database stands at.
+const schemaMigrations = `
+CREATE TABLE IF NOT EXISTS schema_migrations (
+	version    INTEGER PRIMARY KEY,
+	applied_at TEXT NOT NULL
+);
+`
+
+// migrations are the versioned changes of the schema after the base tables, applied in order
+// and recorded in schema_migrations. Version 1 registers the target projects.
+var migrations = []struct {
+	version int
+	apply   func(tx *sql.Tx) error
+}{
+	{version: 1, apply: func(tx *sql.Tx) error {
+		_, err := tx.Exec(projectSchema)
+		return err
+	}},
+}
+
+// Migration is one recorded version of the schema with the time it was applied.
+type Migration struct {
+	Version   int
+	AppliedAt time.Time
+}
 
 // ErrSchema means the database was created by a former schema: it lacks a table or a column
 // of the current one. The coordinator of the current version adds them when it opens the
@@ -39,6 +67,80 @@ var referenceSchema = sync.OnceValues(func() (map[string][]string, error) {
 	}
 	return shape, nil
 })
+
+// migrate brings a database of a former schema to the current one: the columns of the final
+// M1 schema are added where they are missing, then every versioned change that is not
+// recorded yet is applied and recorded. A second opening of the database finds nothing to do.
+func migrate(db *sql.DB) error {
+	if err := migrateColumns(db); err != nil {
+		return err
+	}
+	if _, err := db.Exec(schemaMigrations); err != nil {
+		return fmt.Errorf("таблица миграций: %w", err)
+	}
+	for _, change := range migrations {
+		if err := applyMigration(db, change.version, change.apply); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// applyMigration brings the database to the version unless it stands there already, and
+// records the version together with the change in one transaction. The check of the record
+// and the change sit in the same transaction, so two coordinators opening one database at the
+// same time apply the change once.
+func applyMigration(db *sql.DB, version int, apply func(tx *sql.Tx) error) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("миграция %d: %w", version, err)
+	}
+	defer tx.Rollback()
+	var recorded int
+	if err := tx.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = ?`, version).Scan(&recorded); err != nil {
+		return fmt.Errorf("миграция %d: %w", version, err)
+	}
+	if recorded > 0 {
+		return nil
+	}
+	if _, err := tx.Exec(`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
+		version, formatTime(now())); err != nil {
+		return fmt.Errorf("миграция %d: %w", version, err)
+	}
+	if err := apply(tx); err != nil {
+		return fmt.Errorf("миграция %d: %w", version, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("миграция %d: %w", version, err)
+	}
+	return nil
+}
+
+// Migrations returns the recorded versions of the schema in order.
+func (s *Store) Migrations(ctx context.Context) ([]Migration, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT version, applied_at FROM schema_migrations ORDER BY version`)
+	if err != nil {
+		return nil, fmt.Errorf("чтение миграций: %w", err)
+	}
+	defer rows.Close()
+	var applied []Migration
+	for rows.Next() {
+		var version int
+		var at string
+		if err := rows.Scan(&version, &at); err != nil {
+			return nil, fmt.Errorf("чтение миграций: %w", err)
+		}
+		when, err := parseTime(at)
+		if err != nil {
+			return nil, fmt.Errorf("чтение миграций: %w", err)
+		}
+		applied = append(applied, Migration{Version: version, AppliedAt: when})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("чтение миграций: %w", err)
+	}
+	return applied, nil
+}
 
 // checkSchema reports ErrSchema naming the first table or column the database lacks against
 // the schema of this version, or nil when every part is in place.

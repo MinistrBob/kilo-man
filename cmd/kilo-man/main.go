@@ -17,6 +17,7 @@ import (
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/dispatch"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/policy"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/projectspec"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/runner"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
@@ -24,21 +25,25 @@ import (
 )
 
 const checkSpecUsage = "kilo-man check-spec --repo <репозиторий> --path <путь в Git> --ref <ссылка> --accepted <SHA>\n"
-const connectUsage = "kilo-man connect --repo <репозиторий> --path <путь в Git> --ref <ссылка> --accepted <SHA> --github <owner/name> --issue <номер>\n"
+const connectUsage = "kilo-man connect --repo <репозиторий> --path <путь в Git> --ref <ссылка> --accepted <SHA> --github <owner/name> --issue <номер> [--db <база SQLite> --policy <файл политики JSON>]\n"
 const executorFlagsUsage = "[--executor-image <образ> --executor-network <сеть> [--executor-user uid:gid] [--executor-binds host:container[:mode]]... [--executor-env-file <файл>]... [--docker <сокет>]]"
-const runUsage = "kilo-man run --db <база SQLite> --task <id> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --role <роль> --model <модель> --timeout <длительность> --message <текст> " + executorFlagsUsage + "\n"
-const dispatchUsage = "kilo-man dispatch --db <база SQLite> --task <id> --github <owner/name> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --spec <ссылка> --checks <имена через запятую> --reviewer <учётная запись> --model <модель> [--base <ветка ТП>] [--timeout <длительность>] [--reworks <предел>] [--kilo <путь>] [--slots <предел>] [--recover | --recheck] " + executorFlagsUsage + "\n"
-const admitUsage = "kilo-man admit --db <база SQLite> --task <id> --github <owner/name> --checks <имена через запятую> --reviewer <учётная запись> --allow <путь> [--base <ветка ТП>] " + executorFlagsUsage + "\n"
-const mergeUsage = "kilo-man merge --db <база SQLite> --task <id> --github <owner/name> --checks <имена через запятую> --reviewer <учётная запись> --allow <путь> [--base <ветка ТП>] [--merge-method <merge|squash|rebase>] " + executorFlagsUsage + "\n"
+const runUsage = "kilo-man run --db <база SQLite> --task <id> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --role <роль> --model <модель> --timeout <длительность> --message <текст> [--base <ветка ТП>] " + executorFlagsUsage + "\n"
+const dispatchUsage = "kilo-man dispatch --db <база SQLite> --task <id> [--github <owner/name>] --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --spec <ссылка> --model <модель> [--checks <имена через запятую>] [--reviewer <учётная запись>] [--base <ветка ТП>] [--timeout <длительность>] [--reworks <предел>] [--kilo <путь>] [--slots <предел>] [--recover | --recheck] " + executorFlagsUsage + "\n"
+const admitUsage = "kilo-man admit --db <база SQLite> --task <id> [--github <owner/name>] [--checks <имена через запятую>] [--reviewer <учётная запись>] [--allow <путь>] [--base <ветка ТП>] " + executorFlagsUsage + "\n"
+const mergeUsage = "kilo-man merge --db <база SQLite> --task <id> [--github <owner/name>] [--checks <имена через запятую>] [--reviewer <учётная запись>] [--allow <путь>] [--base <ветка ТП>] [--merge-method <merge|squash|rebase>] " + executorFlagsUsage + "\n"
 const executorUsage = "kilo-man executor --listen <адрес> --logs <каталог> [--kilo <путь>]\n"
 const coordinatorUsage = "kilo-man coordinator --db <база SQLite> [--interval <длительность>] " + executorFlagsUsage + "\n"
 const confirmUsage = "kilo-man confirm --db <база SQLite> --task <id> " + executorFlagsUsage + "\n"
 const webUsage = "kilo-man web --db <база SQLite> --listen <адрес> --user <имя> --password-file <файл> [--slots <предел>]\n"
 
+// policyUsage says where the arguments in square brackets come from for a registered project.
+const policyUsage = "\nДля зарегистрированного ТП репозиторий, рабочая ветка, обязательные проверки, reviewer и разрешённые пути берутся из его политики: аргумент в квадратных скобках принимается, когда совпадает с ней или опущен, и отклоняется, когда расходится.\n"
+
 // usage is the general text of the usage with the line of every command of run. A merge lost
 // web from it in PR #38; TestUsageListsEveryCommand catches such a loss.
-const usage = "kilo-man — координатор разработки\n\nkilo-man [--help]\n" + checkSpecUsage + connectUsage + runUsage +
-	dispatchUsage + admitUsage + mergeUsage + executorUsage + coordinatorUsage + confirmUsage + webUsage
+const usage = "kilo-man — координатор разработки\n\nkilo-man [--help]\n" + checkSpecUsage + connectUsage +
+	runUsage + dispatchUsage + admitUsage + mergeUsage + executorUsage + coordinatorUsage +
+	confirmUsage + webUsage + policyUsage
 
 // githubAPIEnv overrides the GitHub REST API base URL.
 const githubAPIEnv = "KILO_MAN_GITHUB_API_URL"
@@ -71,9 +76,13 @@ func kiloPath() string {
 	return "kilo"
 }
 
+// connectResult is the answer of connect. Project and Policy stand there only when the
+// command registered the project in the database.
 type connectResult struct {
-	Spec  projectspec.Result `json:"spec"`
-	Issue github.Issue       `json:"issue"`
+	Spec    projectspec.Result `json:"spec"`
+	Issue   github.Issue       `json:"issue"`
+	Project *store.Project     `json:"project,omitempty"`
+	Policy  *policy.Policy     `json:"policy,omitempty"`
 }
 
 type callResult struct {
@@ -243,6 +252,9 @@ func runCheckSpec(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// runConnect checks the accepted revision of the spec and reads the prepared issue. With
+// --db and --policy it also registers the target project in the database: the policy is
+// read and checked before GitHub is asked, and the registration keeps the path of its file.
 func runConnect(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("connect", flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -250,10 +262,18 @@ func runConnect(args []string, stdout, stderr io.Writer) int {
 	spec := parseSpecFlags(flags)
 	githubRepo := flags.String("github", "", "репозиторий GitHub в виде owner/name")
 	issue := flags.Int("issue", 0, "номер подготовленной issue")
+	db := flags.String("db", "", "база SQLite КМ, в которой регистрируется ТП; вместе с --policy")
+	policyFile := flags.String("policy", "", "файл политики ТП в JSON вне рабочей копии ролей; вместе с --db")
 	if err := flags.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
 		}
+		return 2
+	}
+	register := *db != "" || *policyFile != ""
+	if register && (*db == "" || *policyFile == "") {
+		fmt.Fprintln(stderr, "Укажите --db и --policy вместе, без позиционных аргументов: регистрация ТП хранит путь к его политике в базе.")
+		flags.Usage()
 		return 2
 	}
 	if flags.NArg() != 0 || spec.missing() || *githubRepo == "" || *issue <= 0 {
@@ -267,6 +287,27 @@ func runConnect(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+	var settings *policy.Policy
+	if register {
+		// The policy is checked before GitHub is asked: a configuration that cannot be used
+		// stops the connection here, and the path is kept absolute for the registration.
+		path, err := filepath.Abs(*policyFile)
+		if err != nil {
+			fmt.Fprintf(stderr, "Файл политики %s: %v\n", *policyFile, err)
+			return 1
+		}
+		loaded, err := policy.Load(path)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		if !strings.EqualFold(loaded.Repo, *githubRepo) {
+			fmt.Fprintf(stderr, "Подключение остановлено: политика %s относится к ТП %s, а подключается %s.\n",
+				loaded.Path, loaded.Repo, *githubRepo)
+			return 1
+		}
+		settings = &loaded
+	}
 
 	client := githubClient()
 	prepared, err := client.Issue(context.Background(), *githubRepo, *issue)
@@ -274,7 +315,23 @@ func runConnect(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "Подключение остановлено: %v.\n", err)
 		return 1
 	}
-	if err := json.NewEncoder(stdout).Encode(connectResult{Spec: checked, Issue: prepared}); err != nil {
+	result := connectResult{Spec: checked, Issue: prepared}
+	if register {
+		st, err := store.Open(*db)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		defer st.Close()
+		project, err := st.RegisterProject(context.Background(), store.Project{RepoID: prepared.RepoID,
+			Name: *githubRepo, PolicyPath: settings.Path})
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		result.Project, result.Policy = &project, settings
+	}
+	if err := json.NewEncoder(stdout).Encode(result); err != nil {
 		fmt.Fprintf(stderr, "ТЗ %q: не удалось вывести результат: %v\n", spec.path, err)
 		return 1
 	}
@@ -292,7 +349,7 @@ func runCall(args []string, stdout, stderr io.Writer) int {
 	db := flags.String("db", "", "база SQLite КМ")
 	task := flags.Int64("task", 0, "идентификатор задачи в базе")
 	repo := flags.String("repo", "", "локальный репозиторий ТП; в контейнерном режиме — путь клона внутри контейнера")
-	base := flags.String("base", "origin/develop", "ветка ТП, от которой задача начинает свою")
+	base := flags.String("base", "", "ветка ТП, от которой задача начинает свою; по умолчанию origin/develop, для зарегистрированного ТП — из политики")
 	worktree := flags.String("worktree", "", "абсолютный путь worktree задачи")
 	branch := flags.String("branch", "", "ветка задачи")
 	role := flags.String("role", "", "роль, например developer или reviewer")
@@ -328,6 +385,21 @@ func runCall(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer st.Close()
+	// For a registered project the working branch comes from its policy: an argument that
+	// names another branch refuses the call before the worktree is touched.
+	settings, err := projectOf(context.Background(), st, *task)
+	if err != nil {
+		return refused(stderr, err)
+	}
+	if settings != nil {
+		if *base != "" && prBranch(*base) != prBranch(settings.Working) {
+			return refused(stderr, substitution(settings, "--base", *base, settings.Working))
+		}
+		*base = settings.Working
+	}
+	if *base == "" {
+		*base = defaultBase
+	}
 	calls, err := buildCalls(st, containers, spec, runner.Workspace{Repo: *repo, Base: *base}, *kilo, *slots,
 		filepath.Join(filepath.Dir(*db), "logs"))
 	if err != nil {
@@ -440,6 +512,12 @@ func serveCoordinator(ctx context.Context, db string, interval time.Duration, ex
 	if _, err := st.UnconfirmedCalls(ctx); err != nil {
 		return storageFailed(ctx, stderr, err)
 	}
+	// The configuration of every registered project is checked before the service starts: a
+	// policy that cannot be read or cannot be used keeps the service from starting, with the
+	// cause. An installation without a registered project has nothing to check.
+	if _, err := configuration(ctx, st); err != nil {
+		return configurationFailed(ctx, stderr, err)
+	}
 	// The start of the service is the restart of the coordinator for the panel: until its next
 	// successful sync with GitHub the stage and the SHA are the last known ones.
 	if err := st.CoordinatorStarted(ctx); err != nil {
@@ -487,6 +565,35 @@ func storageFailed(ctx context.Context, stderr io.Writer, err error) int {
 	}
 	fmt.Fprintf(stderr, "Хранилище недоступно: %v\n", err)
 	return 1
+}
+
+// configurationFailed reports why the configuration of the registered projects cannot be
+// used, as storageFailed does for the storage.
+func configurationFailed(ctx context.Context, stderr io.Writer, err error) int {
+	if ctx.Err() != nil {
+		return 0
+	}
+	fmt.Fprintf(stderr, "Конфигурация недействительна, служба не запущена: %v\n", err)
+	return 1
+}
+
+// configuration reads the policy of every registered project for the start of the service
+// and returns the policies in the order of the projects. The first policy that cannot be
+// read or cannot be used is the error, with the project, the path and the cause.
+func configuration(ctx context.Context, st *store.Store) ([]policy.Policy, error) {
+	projects, err := st.Projects(ctx)
+	if err != nil {
+		return nil, err
+	}
+	policies := make([]policy.Policy, 0, len(projects))
+	for _, project := range projects {
+		loaded, err := policyOf(project)
+		if err != nil {
+			return nil, fmt.Errorf("ТП %s: %w", project.Name, err)
+		}
+		policies = append(policies, loaded)
+	}
+	return policies, nil
 }
 
 // runWeb serves the panel of the owner until SIGINT or SIGTERM ends it.
@@ -649,7 +756,7 @@ func runDispatch(args []string, stdout, stderr io.Writer) int {
 	task := flags.Int64("task", 0, "идентификатор задачи в базе")
 	githubRepo := flags.String("github", "", "репозиторий GitHub ТП в виде owner/name")
 	repo := flags.String("repo", "", "локальный репозиторий ТП; в контейнерном режиме — путь клона внутри контейнера")
-	base := flags.String("base", "origin/develop", "рабочая ветка ТП в виде origin/develop или develop; с «/» в имени — вместе с удалённым хранилищем, как origin/e2e/m1")
+	base := flags.String("base", "", "рабочая ветка ТП в виде origin/develop или develop; с «/» в имени — вместе с удалённым хранилищем, как origin/e2e/m1; по умолчанию origin/develop, для зарегистрированного ТП — из политики")
 	worktree := flags.String("worktree", "", "абсолютный путь worktree первой выдачи")
 	branch := flags.String("branch", "", "ветка задачи")
 	spec := flags.String("spec", "", "ссылка на принятую редакцию ТЗ")
@@ -674,10 +781,8 @@ func runDispatch(args []string, stdout, stderr io.Writer) int {
 		flags.Usage()
 		return 2
 	}
-	names := checkNames(*checks)
-	if flags.NArg() != 0 || *db == "" || *task <= 0 || *githubRepo == "" || *repo == "" || *worktree == "" ||
-		*branch == "" || *spec == "" || *reviewer == "" || *model == "" || len(names) == 0 {
-		fmt.Fprintln(stderr, "Укажите --db, положительный --task, --github, --repo, --worktree, --branch, --spec, --checks, --reviewer и --model без позиционных аргументов.")
+	if flags.NArg() != 0 || *db == "" || *task <= 0 {
+		fmt.Fprintln(stderr, dispatchParams)
 		flags.Usage()
 		return 2
 	}
@@ -693,6 +798,34 @@ func runDispatch(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer st.Close()
+	ctx := context.Background()
+	// For a registered project the trusted parameters come from its policy; the installation
+	// without one takes them from the arguments as in M1.
+	settings, err := projectOf(ctx, st, *task)
+	if err != nil {
+		return refused(stderr, err)
+	}
+	if settings != nil {
+		if *repo == "" || *worktree == "" || *branch == "" || *spec == "" || *model == "" {
+			fmt.Fprintln(stderr, dispatchProjectParams)
+			flags.Usage()
+			return 2
+		}
+		if err := (governed{repo: githubRepo, base: base, checks: checks, reviewer: reviewer}).take(settings); err != nil {
+			return refused(stderr, err)
+		}
+	} else {
+		if names := checkNames(*checks); *githubRepo == "" || *repo == "" || *worktree == "" || *branch == "" ||
+			*spec == "" || *reviewer == "" || *model == "" || len(names) == 0 {
+			fmt.Fprintln(stderr, dispatchParams)
+			flags.Usage()
+			return 2
+		}
+	}
+	names := checkNames(*checks)
+	if *base == "" {
+		*base = defaultBase
+	}
 	calls, err := buildCalls(st, containers, boundary, runner.Workspace{Repo: *repo, Base: *base},
 		*kilo, *slots, filepath.Join(filepath.Dir(*db), "logs"))
 	if err != nil {
@@ -739,7 +872,7 @@ func runAdmit(args []string, stdout, stderr io.Writer) int {
 	db := flags.String("db", "", "база SQLite КМ")
 	task := flags.Int64("task", 0, "идентификатор задачи в базе")
 	githubRepo := flags.String("github", "", "репозиторий GitHub ТП в виде owner/name")
-	base := flags.String("base", "origin/develop", "рабочая ветка ТП в виде origin/develop или develop; с «/» в имени — вместе с удалённым хранилищем, как origin/e2e/m1")
+	base := flags.String("base", "", "рабочая ветка ТП в виде origin/develop или develop; с «/» в имени — вместе с удалённым хранилищем, как origin/e2e/m1; по умолчанию origin/develop, для зарегистрированного ТП — из политики")
 	checks := flags.String("checks", "", "имена обязательных проверок через запятую")
 	reviewer := flags.String("reviewer", "", "учётная запись GitHub роли reviewer")
 	var allowed []string
@@ -756,9 +889,8 @@ func runAdmit(args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
-	names := checkNames(*checks)
-	if flags.NArg() != 0 || *db == "" || *task <= 0 || *githubRepo == "" || *reviewer == "" || len(names) == 0 {
-		fmt.Fprintln(stderr, "Укажите --db, положительный --task, --github, --checks и --reviewer без позиционных аргументов.")
+	if flags.NArg() != 0 || *db == "" || *task <= 0 {
+		fmt.Fprintln(stderr, admitParams)
 		flags.Usage()
 		return 2
 	}
@@ -769,6 +901,23 @@ func runAdmit(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer st.Close()
+	settings, err := projectOf(context.Background(), st, *task)
+	if err != nil {
+		return refused(stderr, err)
+	}
+	if settings != nil {
+		if err := (governed{repo: githubRepo, base: base, checks: checks, reviewer: reviewer, allowed: &allowed}).take(settings); err != nil {
+			return refused(stderr, err)
+		}
+	} else if names := checkNames(*checks); *githubRepo == "" || *reviewer == "" || len(names) == 0 {
+		fmt.Fprintln(stderr, admitParams)
+		flags.Usage()
+		return 2
+	}
+	names := checkNames(*checks)
+	if *base == "" {
+		*base = defaultBase
+	}
 	admission, err := dispatch.NewAdmission(st, githubClient(),
 		dispatch.AdmissionConfig{Repo: *githubRepo, Base: prBranch(*base), Checks: names, Allowed: allowed, Reviewer: *reviewer})
 	if err != nil {
@@ -799,7 +948,7 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 	db := flags.String("db", "", "база SQLite КМ")
 	task := flags.Int64("task", 0, "идентификатор задачи в базе")
 	githubRepo := flags.String("github", "", "репозиторий GitHub ТП в виде owner/name")
-	base := flags.String("base", "origin/develop", "рабочая ветка ТП в виде origin/develop или develop; с «/» в имени — вместе с удалённым хранилищем, как origin/e2e/m1")
+	base := flags.String("base", "", "рабочая ветка ТП в виде origin/develop или develop; с «/» в имени — вместе с удалённым хранилищем, как origin/e2e/m1; по умолчанию origin/develop, для зарегистрированного ТП — из политики")
 	checks := flags.String("checks", "", "имена обязательных проверок через запятую")
 	reviewer := flags.String("reviewer", "", "учётная запись GitHub роли reviewer")
 	method := flags.String("merge-method", github.MergeCommit, "метод мержа: merge, squash или rebase")
@@ -817,9 +966,8 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
-	names := checkNames(*checks)
-	if flags.NArg() != 0 || *db == "" || *task <= 0 || *githubRepo == "" || *reviewer == "" || len(names) == 0 {
-		fmt.Fprintln(stderr, "Укажите --db, положительный --task, --github, --checks и --reviewer без позиционных аргументов.")
+	if flags.NArg() != 0 || *db == "" || *task <= 0 {
+		fmt.Fprintln(stderr, admitParams)
 		flags.Usage()
 		return 2
 	}
@@ -830,6 +978,23 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer st.Close()
+	settings, err := projectOf(context.Background(), st, *task)
+	if err != nil {
+		return refused(stderr, err)
+	}
+	if settings != nil {
+		if err := (governed{repo: githubRepo, base: base, checks: checks, reviewer: reviewer, allowed: &allowed}).take(settings); err != nil {
+			return refused(stderr, err)
+		}
+	} else if names := checkNames(*checks); *githubRepo == "" || *reviewer == "" || len(names) == 0 {
+		fmt.Fprintln(stderr, admitParams)
+		flags.Usage()
+		return 2
+	}
+	names := checkNames(*checks)
+	if *base == "" {
+		*base = defaultBase
+	}
 	merger, err := dispatch.NewMerger(st, githubClient(),
 		dispatch.MergeConfig{Repo: *githubRepo, Base: prBranch(*base), Checks: names, Reviewer: *reviewer,
 			Allowed: allowed, Method: *method})
@@ -870,4 +1035,114 @@ func prBranch(base string) string {
 		return name
 	}
 	return base
+}
+
+// defaultBase is the working branch of the target project when neither the command line nor
+// the policy names it, as in M1.
+const defaultBase = "origin/develop"
+
+const dispatchParams = "Укажите --db, положительный --task, --github, --repo, --worktree, --branch, --spec, --checks, --reviewer и --model без позиционных аргументов."
+const dispatchProjectParams = "Укажите --repo, --worktree, --branch, --spec и --model без позиционных аргументов: --github, --base, --checks и --reviewer зарегистрированный ТП берёт из своей политики."
+const admitParams = "Укажите --db, положительный --task, --github, --checks и --reviewer без позиционных аргументов."
+
+// governed are the arguments of the commands of the dispatcher that the policy of a
+// registered project sets: the repository, the working branch, the names of the required
+// checks, the account of the reviewer and the paths a pull request may change. The last one
+// is nil for a command without --allow.
+type governed struct {
+	repo     *string
+	base     *string
+	checks   *string
+	reviewer *string
+	allowed  *[]string
+}
+
+// take fills the arguments the command left out with the values of the policy and refuses an
+// argument that names another value: the policy is the source, and the command line can only
+// repeat it. An argument that repeats the policy in another form — another case of the name,
+// the branch without its remote, another order of the names — counts as the same.
+func (g governed) take(pol *policy.Policy) error {
+	if *g.repo != "" && !strings.EqualFold(*g.repo, pol.Repo) {
+		return substitution(pol, "--github", *g.repo, pol.Repo)
+	}
+	*g.repo = pol.Repo
+	if *g.base != "" && prBranch(*g.base) != prBranch(pol.Working) {
+		return substitution(pol, "--base", *g.base, pol.Working)
+	}
+	*g.base = pol.Working
+	if *g.checks != "" && !policy.SameSet(checkNames(*g.checks), pol.CheckNames()) {
+		return substitution(pol, "--checks", *g.checks, strings.Join(pol.CheckNames(), ", "))
+	}
+	*g.checks = strings.Join(pol.CheckNames(), ", ")
+	if *g.reviewer != "" && !strings.EqualFold(*g.reviewer, pol.Reviewer) {
+		return substitution(pol, "--reviewer", *g.reviewer, pol.Reviewer)
+	}
+	*g.reviewer = pol.Reviewer
+	if g.allowed == nil {
+		return nil
+	}
+	if len(*g.allowed) != 0 && !policy.SameSet(*g.allowed, pol.Paths) {
+		return substitution(pol, "--allow", strings.Join(*g.allowed, ", "), strings.Join(pol.Paths, ", "))
+	}
+	*g.allowed = pol.Paths
+	return nil
+}
+
+// substitution is the refusal of an argument of the command line that names another value
+// than the policy of the registered project does.
+func substitution(pol *policy.Policy, flag, given, wanted string) error {
+	return fmt.Errorf("аргумент %s %q расходится с политикой ТП %s: в %s задано %q", flag, given, pol.Repo, pol.Path, wanted)
+}
+
+// policyOf reads the policy of the registered project and checks that it still names the
+// registered repository.
+func policyOf(project store.Project) (policy.Policy, error) {
+	loaded, err := policy.Load(project.PolicyPath)
+	if err != nil {
+		return policy.Policy{}, err
+	}
+	if !strings.EqualFold(loaded.Repo, project.Name) {
+		return policy.Policy{}, fmt.Errorf("политика %s относится к ТП %s, а в базе зарегистрирован %s",
+			loaded.Path, loaded.Repo, project.Name)
+	}
+	return loaded, nil
+}
+
+// projectOf returns the policy of the registered project the task belongs to, or nil for an
+// installation without a single registered project: its commands take the trusted
+// parameters from the arguments as in M1. In an installation with registered projects a task
+// of a repository that is not registered gets no policy — the mode without a policy is
+// reserved for the installation without registered projects — and a policy that cannot be
+// read or cannot be used blocks the action. Both are errors that name the cause.
+func projectOf(ctx context.Context, st *store.Store, taskID int64) (*policy.Policy, error) {
+	projects, err := st.Projects(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(projects) == 0 {
+		return nil, nil
+	}
+	task, err := st.TaskByID(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	for _, project := range projects {
+		if project.RepoID != task.RepoID {
+			continue
+		}
+		loaded, err := policyOf(project)
+		if err != nil {
+			return nil, err
+		}
+		return &loaded, nil
+	}
+	return nil, fmt.Errorf("репозиторий %s задачи %d не зарегистрирован в этой базе: в установке с зарегистрированными ТП действия без политики недоступны",
+		task.RepoID, taskID)
+}
+
+// refused reports a command that was not performed, so that the state of the task stands as
+// it was, and names the cause.
+func refused(stderr io.Writer, err error) int {
+	fmt.Fprintf(stderr, "Команда отклонена, состояние не изменено: %v.\n", err)
+	return 1
 }

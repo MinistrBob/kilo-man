@@ -1,0 +1,366 @@
+// Package policy loads the settings of a target project that live outside the working copy
+// of the roles, checks them and names their version.
+package policy
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+)
+
+// ErrUnavailable means the file of the policy cannot be read.
+var ErrUnavailable = errors.New("недоступна")
+
+// ErrInvalid means the policy cannot be used as it is written: an unknown key, a value of the
+// wrong type, a required setting that is missing, a check of a source the coordinator does not
+// observe, or a function that is not implemented yet.
+var ErrInvalid = errors.New("недействительна")
+
+// SourceActions is the source of the required checks the coordinator observes: GitHub Actions
+// of the target project. A check of another source is refused until the adapter of GitHub
+// learns it (M2-02).
+const SourceActions = "github-actions"
+
+// HumanFlags are the flags of the participation of the human in the order of the table of
+// change 001. A flag that is on waits for the human; every one is on by default.
+var HumanFlags = []string{
+	"spec", "change", "plan", "pr", "close_issue", "exception", "milestone", "release", "protected",
+	"production", "cleanup",
+}
+
+// keys are the keys of the file of the policy.
+var keys = []string{"automation", "human", "repo", "branches", "checks", "paths", "reviewer"}
+
+// Check is one required check of the target project with its source.
+type Check struct {
+	Source string `json:"source"`
+	Name   string `json:"name"`
+}
+
+// Policy is one version of the settings of a target project. Version is the SHA-256 of the
+// bytes of the file: two files with the same settings have the same version, and a decision
+// taken under the policy names it. Human holds every flag of HumanFlags.
+type Policy struct {
+	Path       string          `json:"path"`
+	Version    string          `json:"version"`
+	Repo       string          `json:"repo"`
+	Working    string          `json:"working_branch"`
+	Release    string          `json:"release_branch"`
+	Checks     []Check         `json:"checks"`
+	Paths      []string        `json:"paths"`
+	Reviewer   string          `json:"reviewer"`
+	Automation bool            `json:"automation"`
+	Human      map[string]bool `json:"human"`
+}
+
+// Load reads the policy at path, checks it and returns it with its version. A file that
+// cannot be read is ErrUnavailable; an unknown key, a value of the wrong type, a missing
+// required setting, a check of an unknown source and a function that is not implemented yet
+// are ErrInvalid. Every error names the path and the cause.
+func Load(path string) (Policy, error) {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return Policy{}, fmt.Errorf("политика %s: %w: %v", path, ErrUnavailable, err)
+	}
+	loaded, err := parse(path, content)
+	if err != nil {
+		return Policy{}, err
+	}
+	sum := sha256.Sum256(content)
+	loaded.Version = hex.EncodeToString(sum[:])
+	return loaded, nil
+}
+
+// CheckNames returns the names of the required checks in the order of the policy.
+func (p Policy) CheckNames() []string {
+	names := make([]string, 0, len(p.Checks))
+	for _, check := range p.Checks {
+		names = append(names, check.Name)
+	}
+	return names
+}
+
+// SameSet reports whether both lists name the same values: the spaces and the trailing slash
+// of every value are dropped, empty values and repetitions are ignored, the order does not
+// matter. Two empty lists are the same set.
+func SameSet(a, b []string) bool {
+	return slices.Equal(normalized(a), normalized(b))
+}
+
+// normalized returns the values of the list without spaces and trailing slashes, without
+// empty values and repetitions, in order.
+func normalized(values []string) []string {
+	var out []string
+	for _, value := range values {
+		if value = strings.TrimSuffix(strings.TrimSpace(value), "/"); value != "" && !slices.Contains(out, value) {
+			out = append(out, value)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// parse checks the content of the policy at path and returns it without its version.
+func parse(path string, content []byte) (Policy, error) {
+	if text := bytes.TrimSpace(content); len(text) > 0 && text[0] != '{' {
+		return Policy{}, invalid(path, "ожидается объект с ключами настроек, получено %s", typeName(text))
+	}
+	var file map[string]json.RawMessage
+	if err := json.Unmarshal(content, &file); err != nil {
+		return Policy{}, invalid(path, "не удалось разобрать JSON: %v", err)
+	}
+	if file == nil {
+		return Policy{}, invalid(path, "ожидается объект с ключами настроек, получено null")
+	}
+	for _, name := range sortedKeys(file) {
+		if !slices.Contains(keys, name) {
+			return Policy{}, invalid(path, "неизвестный ключ %q", name)
+		}
+	}
+	p := Policy{Path: path}
+	if raw, ok := file["automation"]; ok {
+		if err := value(path, "automation", raw, &p.Automation); err != nil {
+			return Policy{}, err
+		}
+		if p.Automation {
+			return Policy{}, invalid(path, "ключ automation: фоновая выдача не реализована (M2-06); оставьте false")
+		}
+	}
+	p.Human = map[string]bool{}
+	for _, flag := range HumanFlags {
+		p.Human[flag] = true
+	}
+	if raw, ok := file["human"]; ok {
+		if err := flagsOf(path, raw, p.Human); err != nil {
+			return Policy{}, err
+		}
+	}
+	if err := required(path, file, "repo", &p.Repo); err != nil {
+		return Policy{}, err
+	}
+	if owner, project, found := strings.Cut(p.Repo, "/"); !found || owner == "" || project == "" ||
+		strings.Contains(project, "/") {
+		return Policy{}, invalid(path, "ключ repo: укажите репозиторий в виде owner/name, получено %q", p.Repo)
+	}
+	if err := branchesOf(path, file, &p); err != nil {
+		return Policy{}, err
+	}
+	if err := checksOf(path, file, &p); err != nil {
+		return Policy{}, err
+	}
+	if err := pathsOf(path, file, &p); err != nil {
+		return Policy{}, err
+	}
+	if err := required(path, file, "reviewer", &p.Reviewer); err != nil {
+		return Policy{}, err
+	}
+	if p.Reviewer = strings.TrimSpace(p.Reviewer); p.Reviewer == "" {
+		return Policy{}, invalid(path, "ключ reviewer: укажите учётную запись GitHub роли reviewer")
+	}
+	return p, nil
+}
+
+// flagsOf reads the object of the flags of the human into human, which already holds the
+// defaults. A flag that is off turns the decision of the coordinator on, which no task has
+// implemented yet: it is refused with the cause.
+func flagsOf(path string, raw json.RawMessage, human map[string]bool) error {
+	flags := map[string]json.RawMessage{}
+	if err := value(path, "human", raw, &flags); err != nil {
+		return err
+	}
+	for _, name := range sortedKeys(flags) {
+		if !slices.Contains(HumanFlags, name) {
+			return invalid(path, "неизвестный ключ %q", "human."+name)
+		}
+		var on bool
+		if err := value(path, "human."+name, flags[name], &on); err != nil {
+			return err
+		}
+		if !on {
+			return invalid(path, "ключ human.%s: собственное решение КМ по флагу %s не реализовано; оставьте true",
+				name, name)
+		}
+		human[name] = on
+	}
+	return nil
+}
+
+// branchesOf reads the working and the release branch of the target project.
+func branchesOf(path string, file map[string]json.RawMessage, p *Policy) error {
+	var raw json.RawMessage
+	if err := required(path, file, "branches", &raw); err != nil {
+		return err
+	}
+	branches := map[string]json.RawMessage{}
+	if err := value(path, "branches", raw, &branches); err != nil {
+		return err
+	}
+	for _, name := range sortedKeys(branches) {
+		if name != "working" && name != "release" {
+			return invalid(path, "неизвестный ключ %q", "branches."+name)
+		}
+	}
+	for _, branch := range []struct {
+		key    string
+		branch *string
+	}{{"working", &p.Working}, {"release", &p.Release}} {
+		raw, ok := branches[branch.key]
+		if !ok {
+			return invalid(path, "ключ branches.%s: обязательный ключ отсутствует", branch.key)
+		}
+		if err := value(path, "branches."+branch.key, raw, branch.branch); err != nil {
+			return err
+		}
+		if *branch.branch = strings.TrimSpace(*branch.branch); *branch.branch == "" {
+			return invalid(path, "ключ branches.%s: укажите ветку ТП", branch.key)
+		}
+	}
+	return nil
+}
+
+// checksOf reads the required checks with their sources: at least one, every name once.
+func checksOf(path string, file map[string]json.RawMessage, p *Policy) error {
+	items := []json.RawMessage{}
+	if err := required(path, file, "checks", &items); err != nil {
+		return err
+	}
+	if len(items) == 0 {
+		return invalid(path, "ключ checks: нужна хотя бы одна обязательная проверка")
+	}
+	for i, item := range items {
+		check := map[string]json.RawMessage{}
+		if err := value(path, fmt.Sprintf("checks[%d]", i), item, &check); err != nil {
+			return err
+		}
+		for _, name := range sortedKeys(check) {
+			if name != "source" && name != "name" {
+				return invalid(path, "неизвестный ключ %q", fmt.Sprintf("checks[%d].%s", i, name))
+			}
+		}
+		var one Check
+		for _, part := range []struct {
+			key string
+			to  *string
+		}{{"source", &one.Source}, {"name", &one.Name}} {
+			raw, ok := check[part.key]
+			if !ok {
+				return invalid(path, "ключ checks[%d].%s: обязательный ключ отсутствует", i, part.key)
+			}
+			if err := value(path, fmt.Sprintf("checks[%d].%s", i, part.key), raw, part.to); err != nil {
+				return err
+			}
+		}
+		if one.Source = strings.TrimSpace(one.Source); one.Source != SourceActions {
+			return invalid(path, "ключ checks[%d].source: источник %q не наблюдается, ожидается %s (другие источники — M2-02)",
+				i, one.Source, SourceActions)
+		}
+		if one.Name = strings.TrimSpace(one.Name); one.Name == "" {
+			return invalid(path, "ключ checks[%d].name: укажите имя проверки", i)
+		}
+		if slices.Contains(p.CheckNames(), one.Name) {
+			return invalid(path, "ключ checks: проверка %q повторяется", one.Name)
+		}
+		p.Checks = append(p.Checks, one)
+	}
+	return nil
+}
+
+// pathsOf reads the paths a pull request may change: relative paths of the project, at least
+// one, every path once.
+func pathsOf(path string, file map[string]json.RawMessage, p *Policy) error {
+	items := []json.RawMessage{}
+	if err := required(path, file, "paths", &items); err != nil {
+		return err
+	}
+	if len(items) == 0 {
+		return invalid(path, "ключ paths: нужен хотя бы один разрешённый путь")
+	}
+	for i, item := range items {
+		var allowed string
+		if err := value(path, fmt.Sprintf("paths[%d]", i), item, &allowed); err != nil {
+			return err
+		}
+		if allowed = strings.TrimSuffix(strings.TrimSpace(allowed), "/"); allowed == "" ||
+			strings.HasPrefix(allowed, "/") || strings.Contains(allowed, "..") {
+			return invalid(path, "ключ paths[%d]: путь должен быть относительным путём в проекте, а в файле путь %q", i, allowed)
+		}
+		if slices.Contains(p.Paths, allowed) {
+			return invalid(path, "ключ paths: путь %q повторяется", allowed)
+		}
+		p.Paths = append(p.Paths, allowed)
+	}
+	return nil
+}
+
+// required reads the key that the policy cannot do without into into.
+func required(path string, file map[string]json.RawMessage, key string, into any) error {
+	raw, ok := file[key]
+	if !ok {
+		return invalid(path, "ключ %s: обязательный ключ отсутствует", key)
+	}
+	return value(path, key, raw, into)
+}
+
+// value reads the key into into and refuses a value of another type or a missing one. The
+// keys of an object and the items of an array are read by the caller.
+func value(path, key string, raw json.RawMessage, into any) error {
+	raw = json.RawMessage(bytes.TrimSpace(raw))
+	if len(raw) > 0 && raw[0] != 'n' && json.Unmarshal(raw, into) == nil {
+		return nil
+	}
+	return invalid(path, "ключ %s: ожидается %s, а в файле %s", key, expected(into), typeName(raw))
+}
+
+// expected names the type the key is read into for the diagnostics.
+func expected(into any) string {
+	switch into.(type) {
+	case *bool:
+		return "логическое значение"
+	case *string:
+		return "строка"
+	case *map[string]json.RawMessage:
+		return "объект"
+	case *[]json.RawMessage:
+		return "массив"
+	}
+	return "значение"
+}
+
+// typeName names the type of the value of the file for the diagnostics.
+func typeName(raw json.RawMessage) string {
+	switch {
+	case len(raw) == 0 || raw[0] == 'n':
+		return "null"
+	case raw[0] == '{':
+		return "объект"
+	case raw[0] == '[':
+		return "массив"
+	case raw[0] == '"':
+		return "строка"
+	case raw[0] == 't' || raw[0] == 'f':
+		return "логическое значение"
+	}
+	return "число"
+}
+
+// sortedKeys returns the keys of the object in order, so that the diagnostics of one file do
+// not depend on the order of a map.
+func sortedKeys(object map[string]json.RawMessage) []string {
+	names := make([]string, 0, len(object))
+	for name := range object {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
+
+// invalid returns ErrInvalid naming the path and the cause.
+func invalid(path, format string, args ...any) error {
+	return fmt.Errorf("политика %s: %w: %s", path, ErrInvalid, fmt.Sprintf(format, args...))
+}
