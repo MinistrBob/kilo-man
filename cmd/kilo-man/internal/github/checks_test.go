@@ -24,13 +24,19 @@ const (
 )
 
 // checkURL is the page of a check run of an application, statusURL the target of its commit
-// status, commitsPath the commits of the repository and guardian the slug of the application.
+// status, commitsPath the commits of the repository, guardian the slug of the application and
+// guardianBot its bot account, the creator of its commit statuses. codecov is another
+// application of the installation, person an account of a person.
 const (
 	checkURL    = "https://github.com/example/tp/runs/2"
 	statusURL   = "https://app.example/example/tp/status/1"
 	commitsPath = "/repos/example/tp/commits"
 	guardian    = "gitguardian"
+	guardianBot = "gitguardian[bot]"
+	codecov     = "codecov"
 	actionsApp  = "github-actions"
+	actionsBot  = "github-actions[bot]"
+	person      = "octocat"
 )
 
 // The fields of CIKey go in the order repository, branch, event and commit.
@@ -94,11 +100,16 @@ func statusCheck(name, state, status, conclusion string) Check {
 	return Check{Source: SourceApp, Name: name, State: state, Status: status, Conclusion: conclusion, URL: statusURL}
 }
 
-// ofApp returns the required checks of SourceApp with the names.
+// ofApp returns the required checks of SourceApp bound to the application guardian, with the
+// names; ofAppOf is the same for the application given.
 func ofApp(names ...string) []Required {
+	return ofAppOf(guardian, names...)
+}
+
+func ofAppOf(app string, names ...string) []Required {
 	var required []Required
 	for _, name := range names {
-		required = append(required, Required{Source: SourceApp, Name: name})
+		required = append(required, Required{Source: SourceApp, App: app, Name: name})
 	}
 	return required
 }
@@ -121,9 +132,17 @@ func checkRunOf(id int64, sha, name, app, status, conclusion string) string {
 		id, name, sha, status, conclusion, checkURL, application)
 }
 
-// statusOf is one commit status of the context as GitHub lists it in the combined status.
+// statusOf is one commit status of the context as GitHub lists the statuses of a commit, set
+// by the bot account of the application guardian. statusBy is the same status set by the
+// account of the login and the type: the bot account of an application has the type Bot, an
+// account of a person the type User.
 func statusOf(id int64, context, state string) string {
-	return fmt.Sprintf(`{"id":%d,"state":%q,"context":%q,"target_url":%q}`, id, state, context, statusURL)
+	return statusBy(guardianBot, BotType, id, context, state)
+}
+
+func statusBy(login, kind string, id int64, context, state string) string {
+	return fmt.Sprintf(`{"id":%d,"state":%q,"context":%q,"target_url":%q,"creator":{"login":%q,"type":%q}}`,
+		id, state, context, statusURL, login, kind)
 }
 
 func runsQuery(key CIKey) string {
@@ -135,13 +154,13 @@ func jobsQuery(id int64) string {
 }
 
 // checkRunsQuery and statusQuery are the request for one page of the check runs and of the
-// combined status of the commit, as GitHub pages both lists.
+// statuses of the commit, as GitHub pages both lists.
 func checkRunsQuery(sha string, page int) string {
 	return "GET " + commitsPath + "/" + sha + "/check-runs?page=" + strconv.Itoa(page) + "&per_page=100"
 }
 
 func statusQuery(sha string, page int) string {
-	return "GET " + commitsPath + "/" + sha + "/status?page=" + strconv.Itoa(page) + "&per_page=100"
+	return "GET " + commitsPath + "/" + sha + "/statuses?page=" + strconv.Itoa(page) + "&per_page=100"
 }
 
 // pageOf returns the items of the page the request asks for, as GitHub pages a list: the
@@ -173,9 +192,10 @@ type commitChecks struct {
 
 // runsServer answers the list of runs with every run whatever filter the request carries,
 // so the adapter has to match the key itself, answers the jobs of the run in the path and, for
-// the commits of the fixture, their check runs and their combined status.
-// Both answers repeat the documented form of GitHub Actions: an object with the count
-// and the array under the field workflow_runs or jobs.
+// the commits of the fixture, their check runs and their statuses.
+// The answers of Actions repeat the documented form of GitHub Actions: an object with the
+// count and the array under the field workflow_runs or jobs. The statuses of a commit are
+// the list itself, as GitHub answers them.
 type runsServer struct {
 	runs       []workflowRun
 	runsStatus int
@@ -244,7 +264,7 @@ func (s *runsServer) start(t *testing.T) *httptest.Server {
 			seen := s.commits[sha]
 			io.WriteString(w, fmt.Sprintf(`{"total_count":%d,"check_runs":[%s]}`, len(seen.checkRuns),
 				strings.Join(pageOf(r, seen.checkRuns), ",")))
-		case strings.HasPrefix(r.URL.Path, commitsPath+"/") && strings.HasSuffix(r.URL.Path, "/status"):
+		case strings.HasPrefix(r.URL.Path, commitsPath+"/") && strings.HasSuffix(r.URL.Path, "/statuses"):
 			if s.statusesStatus != 0 || s.statusesBody != "" {
 				if s.statusesStatus != 0 {
 					w.WriteHeader(s.statusesStatus)
@@ -252,10 +272,9 @@ func (s *runsServer) start(t *testing.T) *httptest.Server {
 				io.WriteString(w, s.statusesBody)
 				return
 			}
-			sha := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, commitsPath+"/"), "/status")
+			sha := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, commitsPath+"/"), "/statuses")
 			seen := s.commits[sha]
-			io.WriteString(w, fmt.Sprintf(`{"state":"pending","sha":%q,"total_count":%d,"statuses":[%s]}`,
-				sha, len(seen.statuses), strings.Join(pageOf(r, seen.statuses), ",")))
+			io.WriteString(w, fmt.Sprintf(`[%s]`, strings.Join(pageOf(r, seen.statuses), ",")))
 		default:
 			t.Errorf("unexpected request %s", r.URL.RequestURI())
 			http.NotFound(w, r)
@@ -541,6 +560,111 @@ func TestRequiredChecks(t *testing.T) {
 			commits:   map[string]commitChecks{shaB: {checkRuns: []string{checkRunOf(1, shaB, "check", "", "completed", "success")}}},
 			wantState: CIPending, wantChecks: []Check{awaited}, wantPaths: appAsks(shaB),
 		},
+		{
+			// The reports of #101, first example: the check is bound to the application, and a
+			// check run of the same name of another application and of Actions is no report of it.
+			name: "check runs of another application and of Actions are not the check bound to the application",
+			key:  prKey, required: ofApp("GitGuardian"),
+			commits: map[string]commitChecks{shaB: {checkRuns: []string{
+				checkRunOf(1, shaB, "GitGuardian", codecov, "completed", "success"),
+				checkRunOf(2, shaB, "GitGuardian", actionsApp, "completed", "success"),
+			}}},
+			wantState: CIPending, wantChecks: []Check{{Source: SourceApp, Name: "GitGuardian", State: CIPending}},
+			wantPaths: appAsks(shaB),
+		},
+		{
+			// The reports of #101, second example: the failure of the bound application is not
+			// covered by the success of another one, even a newer one.
+			name: "the success of another application does not cover the failure of the application bound",
+			key:  prKey, required: ofApp("check"),
+			commits: map[string]commitChecks{shaB: {checkRuns: []string{
+				checkRunOf(1, shaB, "check", guardian, "completed", "failure"),
+				checkRunOf(2, shaB, "check", codecov, "completed", "success"),
+			}}},
+			wantState: CIFailure, wantChecks: []Check{appCheck("check", CIFailure, "completed", "failure")}, wantPaths: appAsks(shaB),
+		},
+		{
+			name: "the newest check run of the bound application decides, whatever another application reported",
+			key:  prKey, required: ofApp("check"),
+			commits: map[string]commitChecks{shaB: {checkRuns: []string{
+				checkRunOf(1, shaB, "check", guardian, "completed", "failure"),
+				checkRunOf(2, shaB, "check", guardian, "completed", "success"),
+				checkRunOf(3, shaB, "check", codecov, "completed", "failure"),
+			}}},
+			wantState: CISuccess, wantChecks: []Check{appCheck("check", CISuccess, "completed", "success")}, wantPaths: appAsks(shaB),
+		},
+		{
+			name: "a commit status set by a person is not the check of the application", key: prKey, required: ofApp("check"),
+			commits:   map[string]commitChecks{shaB: {statuses: []string{statusBy(person, "User", 1, "check", "success")}}},
+			wantState: CIPending, wantChecks: []Check{awaited}, wantPaths: appAsks(shaB),
+		},
+		{
+			name: "a commit status made by Actions is not the check of the application", key: prKey, required: ofApp("check"),
+			commits:   map[string]commitChecks{shaB: {statuses: []string{statusBy(actionsBot, BotType, 1, "check", "success")}}},
+			wantState: CIPending, wantChecks: []Check{awaited}, wantPaths: appAsks(shaB),
+		},
+		{
+			name: "a commit status of another application is not the check of the application", key: prKey, required: ofApp("check"),
+			commits:   map[string]commitChecks{shaB: {statuses: []string{statusBy("codecov[bot]", BotType, 1, "check", "success")}}},
+			wantState: CIPending, wantChecks: []Check{awaited}, wantPaths: appAsks(shaB),
+		},
+		{
+			name: "a commit status without a creator is not the check of the application", key: prKey, required: ofApp("check"),
+			commits: map[string]commitChecks{shaB: {statuses: []string{
+				`{"id":1,"state":"success","context":"check","target_url":"` + statusURL + `"}`,
+			}}},
+			wantState: CIPending, wantChecks: []Check{awaited}, wantPaths: appAsks(shaB),
+		},
+		{
+			name: "a bot login of the type of a person is not the bot account of the application", key: prKey, required: ofApp("check"),
+			commits:   map[string]commitChecks{shaB: {statuses: []string{statusBy(guardianBot, "User", 1, "check", "success")}}},
+			wantState: CIPending, wantChecks: []Check{awaited}, wantPaths: appAsks(shaB),
+		},
+		{
+			// The reports of #101, third example: statuses of a person and of Actions next to the
+			// check run of the bound application: the check run decides.
+			name: "commit statuses of a person and of Actions do not change the failed check run of the bound application",
+			key:  prKey, required: ofApp("check"),
+			commits: map[string]commitChecks{shaB: {
+				checkRuns: []string{checkRunOf(1, shaB, "check", guardian, "completed", "failure")},
+				statuses:  []string{statusBy(person, "User", 2, "check", "success"), statusBy(actionsBot, BotType, 3, "check", "success")},
+			}},
+			wantState: CIFailure, wantChecks: []Check{appCheck("check", CIFailure, "completed", "failure")}, wantPaths: appAsks(shaB),
+		},
+		{
+			name: "statuses of a person and of Actions do not change the check run of the application that passed",
+			key:  prKey, required: ofApp("check"),
+			commits: map[string]commitChecks{shaB: {
+				checkRuns: []string{checkRunOf(1, shaB, "check", guardian, "completed", "success")},
+				statuses:  []string{statusBy(person, "User", 2, "check", "failure"), statusBy(actionsBot, BotType, 3, "check", "pending")},
+			}},
+			wantState: CISuccess, wantChecks: []Check{appCheck("check", CISuccess, "completed", "success")}, wantPaths: appAsks(shaB),
+		},
+		{
+			name: "the newest status of the application decides over a newer status of a person", key: prKey, required: ofApp("check"),
+			commits:   map[string]commitChecks{shaB: {statuses: []string{statusOf(1, "check", "failure"), statusBy(person, "User", 2, "check", "success")}}},
+			wantState: CIFailure, wantChecks: []Check{statusCheck("check", CIFailure, "completed", "failure")}, wantPaths: appAsks(shaB),
+		},
+		{
+			name: "every check takes the reports of the application it is bound to alone",
+			key:  prKey, required: append(ofApp("check"), ofAppOf(codecov, "scan")...),
+			commits: map[string]commitChecks{shaB: {
+				checkRuns: []string{
+					checkRunOf(1, shaB, "check", codecov, "completed", "failure"),
+					checkRunOf(2, shaB, "scan", guardian, "completed", "success"),
+					checkRunOf(5, shaB, "check", guardian, "completed", "success"),
+				},
+				statuses: []string{statusBy("codecov[bot]", BotType, 3, "check", "failure"), statusBy("codecov[bot]", BotType, 4, "scan", "pending")},
+			}},
+			wantState:  CIPending,
+			wantChecks: []Check{appCheck("check", CISuccess, "completed", "success"), statusCheck("scan", CIPending, "in_progress", "")},
+			wantPaths:  appAsks(shaB),
+		},
+		{
+			name: "commit status of the application passed on B is not the check of the merge commit M", key: pushKey, required: ofApp("check"),
+			commits:   map[string]commitChecks{shaB: {statuses: []string{statusOf(1, "check", "success")}}},
+			wantState: CIPending, wantChecks: []Check{awaited}, wantPaths: appAsks(shaM),
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -574,6 +698,7 @@ func TestRequiredChecksAccessError(t *testing.T) {
 	tests := []struct {
 		name            string
 		runs            []workflowRun
+		commits         map[string]commitChecks
 		runsStatus      int
 		jobsStatus      int
 		checkRunsStatus int
@@ -617,13 +742,18 @@ func TestRequiredChecksAccessError(t *testing.T) {
 			wantErr: ErrUnauthorized, wantPaths: []string{checkRunsQuery(shaB, 1), statusQuery(shaB, 1)}},
 		{name: "statuses unavailable", required: ofApp("check"), statusesStatus: http.StatusBadGateway,
 			wantErr: ErrUnavailable, wantPaths: []string{checkRunsQuery(shaB, 1), statusQuery(shaB, 1)}},
-		{name: "statuses truncated", required: ofApp("check"), statusesBody: `{"state":"success","statuses":[{"id":`,
+		{name: "statuses truncated", required: ofApp("check"), statusesBody: `[{"id":1,`,
 			wantErr: ErrUnavailable, wantPaths: []string{checkRunsQuery(shaB, 1), statusQuery(shaB, 1)}},
-		{name: "statuses answer without statuses", required: ofApp("check"), statusesBody: `{}`,
+		{name: "statuses answer is an object, not a list", required: ofApp("check"), statusesBody: `{"state":"success","statuses":[]}`,
 			wantErr: ErrUnavailable, wantPaths: []string{checkRunsQuery(shaB, 1), statusQuery(shaB, 1)}},
-		{name: "statuses fewer than total_count", required: ofApp("check"),
-			statusesBody: `{"state":"success","total_count":2,"statuses":[{"id":1,"state":"success","context":"check","target_url":"` + statusURL + `"}]}`,
-			wantErr:      ErrUnavailable, wantPaths: []string{checkRunsQuery(shaB, 1), statusQuery(shaB, 1)}},
+		{name: "statuses answer with an item that is not a status", required: ofApp("check"), statusesBody: `["success"]`,
+			wantErr: ErrUnavailable, wantPaths: []string{checkRunsQuery(shaB, 1), statusQuery(shaB, 1)}},
+		{name: "statuses forbidden next to the passed check run of the application", required: ofApp("check"),
+			commits: map[string]commitChecks{shaB: {
+				checkRuns: []string{checkRunOf(1, shaB, "check", guardian, "completed", "success")},
+			}},
+			statusesStatus: http.StatusForbidden, wantErr: ErrUnauthorized,
+			wantPaths: []string{checkRunsQuery(shaB, 1), statusQuery(shaB, 1)}},
 		{name: "check runs forbidden next to the passed jobs of Actions",
 			runs: []workflowRun{prRun(1, shaB, passedJob...)}, required: append(Actions("check"), ofApp("check")...),
 			checkRunsStatus: http.StatusForbidden, wantErr: ErrUnauthorized,
@@ -631,7 +761,7 @@ func TestRequiredChecksAccessError(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			fixture := runsServer{runs: tc.runs, runsStatus: tc.runsStatus, jobsStatus: tc.jobsStatus,
+			fixture := runsServer{runs: tc.runs, commits: tc.commits, runsStatus: tc.runsStatus, jobsStatus: tc.jobsStatus,
 				checkRunsStatus: tc.checkRunsStatus, checkRunsBody: tc.checkRunsBody, statusesStatus: tc.statusesStatus,
 				runsHeader: tc.runsHeader, runsBody: tc.runsBody, jobsBody: tc.jobsBody, statusesBody: tc.statusesBody}
 			server := fixture.start(t)
@@ -668,7 +798,9 @@ func TestRequiredChecksInvalidInputMakesNoRequest(t *testing.T) {
 		{"repository without owner", CIKey{"tp", "develop", EventPush, shaM}, Actions("check")},
 		{"source nobody observes", prKey, []Required{{Source: "travis", Name: "check"}}},
 		{"source missing", prKey, []Required{{Name: "check"}}},
-		{"name missing", prKey, []Required{{Source: SourceApp}}},
+		{"name missing", prKey, []Required{{Source: SourceApp}, {Source: SourceApp, App: guardian}}},
+		{"application missing", prKey, []Required{{Source: SourceApp, Name: "check"}}},
+		{"application is Actions", prKey, []Required{{Source: SourceApp, App: SourceActions, Name: "check"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			paths := 0

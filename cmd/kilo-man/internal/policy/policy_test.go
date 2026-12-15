@@ -84,8 +84,12 @@ func TestLoadRefusesWhatCannotBeUsed(t *testing.T) {
 			`неизвестный ключ "human.merge"`},
 		{"unknown branch", edit(`"release": "main"`, `"release": "main", "hotfix": "x"`),
 			`неизвестный ключ "branches.hotfix"`},
-		{"unknown key of a check", edit(`"name": "check"}`, `"name": "check", "app": "x"}`),
-			`неизвестный ключ "checks[0].app"`},
+		{"unknown key of a check", edit(`"name": "check"}`, `"name": "check", "tool": "x"}`),
+			`неизвестный ключ "checks[0].tool"`},
+		{"application of the wrong type", edit(`"source": "github-actions", "name": "check"}`, `"source": "github-app", "name": "check", "app": 7}`),
+			"ключ checks[0].app: ожидается строка, а в файле число"},
+		{"application missing its value", edit(`"source": "github-actions", "name": "check"}`, `"source": "github-app", "name": "check", "app": null}`),
+			"ключ checks[0].app: ожидается строка, а в файле null"},
 		{"automation of the wrong type", edit(`"repo"`, `"automation": "no", "repo"`),
 			"ключ automation: ожидается логическое значение, а в файле строка"},
 		{"automation missing its value", edit(`"repo"`, `"automation": null, "repo"`),
@@ -117,9 +121,17 @@ func TestLoadRefusesWhatCannotBeUsed(t *testing.T) {
 		{"blank reviewer", edit(`"reviewer": "reviewer-bot"`, `"reviewer": " "`), "ключ reviewer: укажите учётную запись GitHub"},
 		{"source nobody observes", edit(`"source": "github-actions"`, `"source": "gitguardian"`),
 			`ключ checks[0].source: источник "gitguardian" не наблюдается, ожидается github-actions или github-app`},
-		{"blank name of a check", edit(`"name": "check"`, `"name": " "`), "ключ checks[0].name: укажите имя проверки"},
+		{"blank name of a check", edit(`"name": "check"`, `"name": " "`), `ключ checks[0].name: укажите имя проверки`},
 		{"name of a check missing", edit(`, "name": "check"}`, `}`),
 			"ключ checks[0].name: обязательный ключ отсутствует"},
+		{"check of an application without an application", edit(`"source": "github-actions"`, `"source": "github-app"`),
+			"ключ checks[0].app: у проверки источника github-app не названо приложение; укажите slug приложения GitHub"},
+		{"check of an application with a blank application", edit(`"source": "github-actions", "name": "check"}`, `"source": "github-app", "name": "check", "app": " "}`),
+			"ключ checks[0].app: у проверки источника github-app не названо приложение; укажите slug приложения GitHub"},
+		{"application next to a job of Actions", edit(`"name": "check"}`, `"name": "check", "app": "gitguardian"}`),
+			"ключ checks[0].app: приложение называется только для источника github-app, а у проверки источник github-actions"},
+		{"check of an application bound to Actions", edit(`"source": "github-actions", "name": "check"}`, `"source": "github-app", "name": "check", "app": "github-actions"}`),
+			`ключ checks[0].app: приложение "github-actions" создаёт задания GitHub Actions; для них источник github-actions`},
 		{"check twice", edit(`"name": "check"}]`, `"name": "check"}, {"source": "github-actions", "name": "check"}]`),
 			`ключ checks: проверка "check" повторяется`},
 		{"absolute path", edit(`"paths": ["cmd/kilo-man/"]`, `"paths": ["/etc"]`),
@@ -150,20 +162,32 @@ func TestLoadRefusesWhatCannotBeUsed(t *testing.T) {
 }
 
 func TestLoadKeepsTheSourceOfEveryCheck(t *testing.T) {
-	// A check of an application is loaded with its source next to a job of Actions; the names
-	// stay the same list for the command line, the sources are kept for the adapter.
+	// A check of an application is loaded with its source and the application it is bound to,
+	// next to a job of Actions; the names stay the same list for the command line, the source
+	// and the application are kept for the adapter.
 	content := edit(`"checks": [{"source": "github-actions", "name": "check"}]`,
-		`"checks": [{"source": "github-actions", "name": "check"}, {"source": "github-app", "name": "GitGuardian"}]`)
+		`"checks": [{"source": "github-actions", "name": "check"}, {"source": "github-app", "name": "GitGuardian", "app": "gitguardian"}]`)
 	loaded, err := Load(write(t, "policy.json", content))
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	want := []github.Required{{Source: github.SourceActions, Name: "check"}, {Source: github.SourceApp, Name: "GitGuardian"}}
+	want := []github.Required{{Source: github.SourceActions, Name: "check"},
+		{Source: github.SourceApp, App: "gitguardian", Name: "GitGuardian"}}
 	if !reflect.DeepEqual(loaded.Checks, want) {
 		t.Errorf("Load().Checks = %+v; want %+v", loaded.Checks, want)
 	}
 	if got := loaded.CheckNames(); !reflect.DeepEqual(got, []string{"check", "GitGuardian"}) {
 		t.Errorf("CheckNames() = %q; want [check GitGuardian]", got)
+	}
+	// The application is read around its spaces and changes the version of the policy: a decision
+	// taken under the policy names the application the check is bound to.
+	padded, err := Load(write(t, "padded.json", strings.Replace(content, `"app": "gitguardian"`, `"app": " gitguardian "`, 1)))
+	if err != nil || !reflect.DeepEqual(padded.Checks, want) {
+		t.Errorf("Load() приложения с пробелами = %+v, %v; want %+v", padded.Checks, err, want)
+	}
+	other, err := Load(write(t, "other.json", strings.Replace(content, `"app": "gitguardian"`, `"app": "codecov"`, 1)))
+	if err != nil || other.Version == loaded.Version {
+		t.Errorf("Load() с другим приложением: версия %q, %v; want отличная от %q", other.Version, err, loaded.Version)
 	}
 }
 

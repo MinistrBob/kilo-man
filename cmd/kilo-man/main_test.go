@@ -1854,8 +1854,9 @@ func TestRegisteredProjectTakesTheTrustedParametersFromThePolicy(t *testing.T) {
 // task of a registered project whose policy requires a check of an application next to a job
 // of Actions: the command asks GitHub for the workflow runs and for the check runs and the
 // commit statuses of the commit, and holds the merge by the name of the check nobody reported
-// while the job of Actions passed. A check run of the application that passed takes the hold
-// away.
+// while the job of Actions passed. The policy binds the check to the application: a check run
+// of the same name of another application and of Actions and a status of the same context of a
+// person and of Actions leave the hold. A report of the application takes it away.
 func TestRegisteredProjectObservesTheCheckOfAnApplicationFromThePolicy(t *testing.T) {
 	root := t.TempDir()
 	const head = "bbbb000000000000000000000000000000000000"
@@ -1883,7 +1884,7 @@ func TestRegisteredProjectObservesTheCheckOfAnApplicationFromThePolicy(t *testin
 			io.WriteString(w, `{"total_count":1,"jobs":[{"id":1,"name":"check","status":"completed","conclusion":"success","html_url":"https://github.com/example/tp/actions/runs/1/job/1"}]}`)
 		case "/repos/example/tp/commits/" + head + "/check-runs":
 			io.WriteString(w, remote.checkRuns)
-		case "/repos/example/tp/commits/" + head + "/status":
+		case "/repos/example/tp/commits/" + head + "/statuses":
 			io.WriteString(w, remote.statuses)
 		case "/repos/example/tp/branches/develop":
 			io.WriteString(w, `{"name":"develop","commit":{"sha":"cccc0000"}}`)
@@ -1896,7 +1897,7 @@ func TestRegisteredProjectObservesTheCheckOfAnApplicationFromThePolicy(t *testin
 	t.Setenv(githubAPIEnv, server.URL)
 
 	policy := withPolicy(`"checks": [{"source": "github-actions", "name": "check"}]`,
-		`"checks": [{"source": "github-actions", "name": "check"}, {"source": "github-app", "name": "GitGuardian"}]`)
+		`"checks": [{"source": "github-actions", "name": "check"}, {"source": "github-app", "name": "GitGuardian", "app": "gitguardian"}]`)
 	db, task, _ := registeredProject(t, root, policy)
 	id := strconv.FormatInt(task, 10)
 	before := attemptOf(t, db, task)
@@ -1937,14 +1938,14 @@ func TestRegisteredProjectObservesTheCheckOfAnApplicationFromThePolicy(t *testin
 
 	// Задание Actions прошло, проверку приложения никто не отчитал: ожидание по её имени.
 	remote.checkRuns = `{"total_count":0,"check_runs":[]}`
-	remote.statuses = `{"state":"pending","sha":"` + head + `","total_count":0,"statuses":[]}`
+	remote.statuses = `[]`
 	if reason := held(admit()); !strings.Contains(reason, "GitGuardian: отсутствует") || strings.Contains(reason, "check:") {
 		t.Errorf("причина об удержании = %q; want ожидание GitGuardian без ожидания check", reason)
 	}
 	want := "GET /repos/example/tp/actions/runs?branch=feature%2F11-with-policy&event=pull_request&head_sha=" + head + "&page=1&per_page=100|" +
 		"GET /repos/example/tp/actions/runs/1/jobs?page=1&per_page=100|" +
 		"GET /repos/example/tp/commits/" + head + "/check-runs?page=1&per_page=100|" +
-		"GET /repos/example/tp/commits/" + head + "/status?page=1&per_page=100"
+		"GET /repos/example/tp/commits/" + head + "/statuses?page=1&per_page=100"
 	var ci []string
 	for _, request := range remote.requests {
 		if strings.Contains(request, "/actions/runs") || strings.Contains(request, "/commits/") {
@@ -1955,10 +1956,29 @@ func TestRegisteredProjectObservesTheCheckOfAnApplicationFromThePolicy(t *testin
 		t.Errorf("GitHub CI = %q; want %q: запуски Actions, затем check runs и commit statuses коммита", got, want)
 	}
 
+	// Одноимённые отчёты не приложения политики — check run другого приложения и задание Actions,
+	// commit status пользователя и Actions — проверкой не являются: ожидание сохраняется.
+	remote.checkRuns = `{"total_count":2,"check_runs":[` +
+		`{"id":1,"name":"GitGuardian","head_sha":"` + head + `","status":"completed","conclusion":"success","html_url":"https://github.com/example/tp/runs/1","app":{"slug":"codecov"}},` +
+		`{"id":2,"name":"GitGuardian","head_sha":"` + head + `","status":"completed","conclusion":"success","html_url":"https://github.com/example/tp/actions/runs/1/job/2","app":{"slug":"github-actions"}}]}`
+	remote.statuses = `[{"id":1,"state":"success","context":"GitGuardian","target_url":"https://app.example/status/1","creator":{"login":"octocat","type":"User"}},` +
+		`{"id":2,"state":"success","context":"GitGuardian","target_url":"https://github.com/example/tp/actions/runs/1","creator":{"login":"github-actions[bot]","type":"Bot"}}]`
+	if reason := held(admit()); !strings.Contains(reason, "GitGuardian: отсутствует") || strings.Contains(reason, "check:") {
+		t.Errorf("причина об удержании = %q; want ожидание GitGuardian: отчёты других приложений и Actions не считаются", reason)
+	}
+
 	// Check run приложения прошёл: ожидания обязательного CI больше нет.
 	remote.checkRuns = `{"total_count":1,"check_runs":[{"id":1,"name":"GitGuardian","head_sha":"` + head + `","status":"completed","conclusion":"success","html_url":"https://github.com/example/tp/runs/1","app":{"slug":"gitguardian"}}]}`
+	remote.statuses = `[]`
 	if reason := held(admit()); reason != "" {
 		t.Errorf("причина об удержании = %q; want проверка приложения засчитана", reason)
+	}
+
+	// Commit status приложения — от его ботовской учётной записи — засчитывается как check run.
+	remote.checkRuns = `{"total_count":0,"check_runs":[]}`
+	remote.statuses = `[{"id":1,"state":"success","context":"GitGuardian","target_url":"https://app.example/status/1","creator":{"login":"gitguardian[bot]","type":"Bot"}}]`
+	if reason := held(admit()); reason != "" {
+		t.Errorf("причина об удержании = %q; want commit status приложения засчитан", reason)
 	}
 }
 
