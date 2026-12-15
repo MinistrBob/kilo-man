@@ -1806,7 +1806,7 @@ func TestRegisteredProjectObservesTheCheckOfAnApplicationFromThePolicy(t *testin
 	want := "GET /repos/example/tp/actions/runs?branch=feature%2F11-with-policy&event=pull_request&head_sha=" + head + "&page=1&per_page=100|" +
 		"GET /repos/example/tp/actions/runs/1/jobs?page=1&per_page=100|" +
 		"GET /repos/example/tp/commits/" + head + "/check-runs?page=1&per_page=100|" +
-		"GET /repos/example/tp/commits/" + head + "/status?per_page=100"
+		"GET /repos/example/tp/commits/" + head + "/status?page=1&per_page=100"
 	var ci []string
 	for _, request := range remote.requests {
 		if strings.Contains(request, "/actions/runs") || strings.Contains(request, "/commits/") {

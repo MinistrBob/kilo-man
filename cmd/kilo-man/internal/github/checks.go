@@ -224,11 +224,12 @@ func (c *Client) actionsChecks(ctx context.Context, prefix string, key CIKey, re
 
 // appChecks reads the check runs and the commit statuses of the commit of the key and fills
 // found with the checks of SourceApp of the list. A check run is matched by name, a commit
-// status by its context. A check run of another commit and a check run GitHub Actions made
-// for its job are ignored even when the name is the one asked for: the source decides, not
-// the name. The newest check run of a name and the newest status of a context decide. When
-// an application reports one check both ways, a failure of either fails the check and a
-// pending one keeps the wait; otherwise the check run stands for the check.
+// status by its context. A check run of another commit, a check run GitHub Actions made for
+// its job and a check run without an application are ignored even when the name is the one
+// asked for: the source decides, not the name. The newest check run of a name and the newest
+// status of a context decide. When an application reports one check both ways, a failure of
+// either fails the check and a pending one keeps the wait; otherwise the check run stands for
+// the check.
 func (c *Client) appChecks(ctx context.Context, prefix string, key CIKey, required []Required, found map[Required]Check) error {
 	commit := prefix + "/commits/" + url.PathEscape(key.SHA)
 	type checkRun struct {
@@ -248,7 +249,7 @@ func (c *Client) appChecks(ctx context.Context, prefix string, key CIKey, requir
 		if err := json.Unmarshal(item, &raw); err != nil {
 			return fmt.Errorf("%w: не удалось разобрать check run: %v", ErrUnavailable, err)
 		}
-		if raw.HeadSHA == key.SHA && raw.App.Slug != SourceActions {
+		if raw.HeadSHA == key.SHA && raw.App.Slug != "" && raw.App.Slug != SourceActions {
 			listed = append(listed, raw)
 		}
 		return nil
@@ -263,21 +264,12 @@ func (c *Client) appChecks(ctx context.Context, prefix string, key CIKey, requir
 		}
 	}
 
-	type commitStatus struct {
-		ID        int64  `json:"id"`
-		State     string `json:"state"`
-		Context   string `json:"context"`
-		TargetURL string `json:"target_url"`
-	}
-	// The combined status of the commit carries every context of it in one answer.
-	var combined struct {
-		Statuses []commitStatus `json:"statuses"`
-	}
-	if err := c.get(ctx, commit+"/status?per_page=100", &combined); err != nil {
+	reported, err := c.commitStatuses(ctx, commit)
+	if err != nil {
 		return err
 	}
 	statuses := make(map[string]commitStatus)
-	for _, raw := range combined.Statuses {
+	for _, raw := range reported {
 		if known, seen := statuses[raw.Context]; !seen || raw.ID > known.ID {
 			statuses[raw.Context] = raw
 		}
@@ -318,6 +310,49 @@ func checkState(status, conclusion string) string {
 	default:
 		return CIFailure
 	}
+}
+
+// commitStatus is one status of a context in the combined status of a commit.
+type commitStatus struct {
+	ID        int64  `json:"id"`
+	State     string `json:"state"`
+	Context   string `json:"context"`
+	TargetURL string `json:"target_url"`
+}
+
+// commitStatuses reads the combined status of the commit page by page, as forEachPage reads
+// the other lists, and returns every status of it. An answer without the field statuses and a
+// list that carries fewer statuses than its total_count are ErrUnavailable: a required context
+// lost from a truncated list would read as a check nobody started.
+func (c *Client) commitStatuses(ctx context.Context, commit string) ([]commitStatus, error) {
+	var statuses []commitStatus
+	total := 0
+	for page := 1; ; page++ {
+		var answer struct {
+			TotalCount int             `json:"total_count"`
+			Statuses   json.RawMessage `json:"statuses"`
+		}
+		query := url.Values{"per_page": {strconv.Itoa(pageSize)}, "page": {strconv.Itoa(page)}}
+		if err := c.get(ctx, commit+"/status?"+query.Encode(), &answer); err != nil {
+			return nil, err
+		}
+		if answer.Statuses == nil {
+			return nil, fmt.Errorf("%w: не удалось разобрать ответ: в ответе нет поля %q", ErrUnavailable, "statuses")
+		}
+		var items []commitStatus
+		if err := json.Unmarshal(answer.Statuses, &items); err != nil {
+			return nil, fmt.Errorf("%w: не удалось разобрать ответ: %v", ErrUnavailable, err)
+		}
+		statuses = append(statuses, items...)
+		total = answer.TotalCount
+		if len(items) < pageSize {
+			break
+		}
+	}
+	if len(statuses) < total {
+		return nil, fmt.Errorf("%w: combined status %s: получено статусов %d из %d", ErrUnavailable, commit, len(statuses), total)
+	}
+	return statuses, nil
 }
 
 // commitStatusCheck is the check a commit status reports: a pending status is a check in

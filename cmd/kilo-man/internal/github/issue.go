@@ -166,12 +166,14 @@ func repoPath(repo string) (string, error) {
 	return "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(name), nil
 }
 
+// pageSize is the number of items of one page of a list of GitHub, the most it answers.
+const pageSize = 100
+
 // forEachPage reads the list at path, query being its fixed parameters, page by page
 // of pageSize items and hands every item to fn in order. wrapper names the field that keeps
 // the list in the answer, or is empty when the answer is the list itself. It stops at the
 // first short page.
 func (c *Client) forEachPage(ctx context.Context, path string, query url.Values, wrapper string, fn func(json.RawMessage) error) error {
-	const pageSize = 100
 	parameters := url.Values{}
 	for name, values := range query {
 		parameters[name] = values

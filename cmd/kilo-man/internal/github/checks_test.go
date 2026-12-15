@@ -104,16 +104,21 @@ func ofApp(names ...string) []Required {
 }
 
 // checkRunOf is one check run of the commit sha as GitHub lists it: app is the slug of the
-// application that created it, github-actions for a job of Actions. A check run that has not
+// application that created it, github-actions for a job of Actions, and empty for a check run
+// without an application, which GitHub answers as app: null. A check run that has not
 // completed has conclusion null.
 func checkRunOf(id int64, sha, name, app, status, conclusion string) string {
+	application := "null"
+	if app != "" {
+		application = fmt.Sprintf(`{"slug":%q}`, app)
+	}
 	if conclusion == "" {
 		conclusion = "null"
 	} else {
 		conclusion = strconv.Quote(conclusion)
 	}
-	return fmt.Sprintf(`{"id":%d,"name":%q,"head_sha":%q,"status":%q,"conclusion":%s,"html_url":%q,"app":{"slug":%q}}`,
-		id, name, sha, status, conclusion, checkURL, app)
+	return fmt.Sprintf(`{"id":%d,"name":%q,"head_sha":%q,"status":%q,"conclusion":%s,"html_url":%q,"app":%s}`,
+		id, name, sha, status, conclusion, checkURL, application)
 }
 
 // statusOf is one commit status of the context as GitHub lists it in the combined status.
@@ -129,12 +134,34 @@ func jobsQuery(id int64) string {
 	return fmt.Sprintf("GET %s/%d/jobs?page=1&per_page=100", runsPath, id)
 }
 
-func checkRunsQuery(sha string) string {
-	return "GET " + commitsPath + "/" + sha + "/check-runs?page=1&per_page=100"
+// checkRunsQuery and statusQuery are the request for one page of the check runs and of the
+// combined status of the commit, as GitHub pages both lists.
+func checkRunsQuery(sha string, page int) string {
+	return "GET " + commitsPath + "/" + sha + "/check-runs?page=" + strconv.Itoa(page) + "&per_page=100"
 }
 
-func statusQuery(sha string) string {
-	return "GET " + commitsPath + "/" + sha + "/status?per_page=100"
+func statusQuery(sha string, page int) string {
+	return "GET " + commitsPath + "/" + sha + "/status?page=" + strconv.Itoa(page) + "&per_page=100"
+}
+
+// pageOf returns the items of the page the request asks for, as GitHub pages a list: the
+// parameters of the request name the page and its size, 30 without per_page.
+func pageOf(r *http.Request, items []string) []string {
+	number, size := 1, 30
+	if asked, _ := strconv.Atoi(r.URL.Query().Get("page")); asked > 0 {
+		number = asked
+	}
+	if asked, _ := strconv.Atoi(r.URL.Query().Get("per_page")); asked > 0 {
+		size = asked
+	}
+	start := (number - 1) * size
+	if start >= len(items) {
+		return nil
+	}
+	if end := start + size; end < len(items) {
+		return items[start:end]
+	}
+	return items[start:]
 }
 
 // commitChecks is what GitHub reports for one commit: the JSON check runs and the JSON commit
@@ -215,7 +242,8 @@ func (s *runsServer) start(t *testing.T) *httptest.Server {
 			}
 			sha := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, commitsPath+"/"), "/check-runs")
 			seen := s.commits[sha]
-			io.WriteString(w, fmt.Sprintf(`{"total_count":%d,"check_runs":[%s]}`, len(seen.checkRuns), strings.Join(seen.checkRuns, ",")))
+			io.WriteString(w, fmt.Sprintf(`{"total_count":%d,"check_runs":[%s]}`, len(seen.checkRuns),
+				strings.Join(pageOf(r, seen.checkRuns), ",")))
 		case strings.HasPrefix(r.URL.Path, commitsPath+"/") && strings.HasSuffix(r.URL.Path, "/status"):
 			if s.statusesStatus != 0 || s.statusesBody != "" {
 				if s.statusesStatus != 0 {
@@ -227,7 +255,7 @@ func (s *runsServer) start(t *testing.T) *httptest.Server {
 			sha := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, commitsPath+"/"), "/status")
 			seen := s.commits[sha]
 			io.WriteString(w, fmt.Sprintf(`{"state":"pending","sha":%q,"total_count":%d,"statuses":[%s]}`,
-				sha, len(seen.statuses), strings.Join(seen.statuses, ",")))
+				sha, len(seen.statuses), strings.Join(pageOf(r, seen.statuses), ",")))
 		default:
 			t.Errorf("unexpected request %s", r.URL.RequestURI())
 			http.NotFound(w, r)
@@ -242,7 +270,15 @@ func TestRequiredChecks(t *testing.T) {
 	askPR := runsQuery(prKey)
 	askPush := runsQuery(pushKey)
 	// appAsks are the two requests for the checks of the applications of the commit.
-	appAsks := func(sha string) []string { return []string{checkRunsQuery(sha), statusQuery(sha)} }
+	appAsks := func(sha string) []string { return []string{checkRunsQuery(sha, 1), statusQuery(sha, 1)} }
+	// foreignStatuses and foreignRuns fill the first page of the answers about a commit, so
+	// that the required check follows on the second page.
+	foreignStatuses := make([]string, pageSize)
+	foreignRuns := make([]string, pageSize)
+	for i := range foreignStatuses {
+		foreignStatuses[i] = statusOf(int64(i+1), fmt.Sprintf("other-%d", i), "success")
+		foreignRuns[i] = checkRunOf(int64(i+1), shaB, fmt.Sprintf("other-%d", i), guardian, "completed", "success")
+	}
 
 	tests := []struct {
 		name       string
@@ -405,14 +441,14 @@ func TestRequiredChecks(t *testing.T) {
 				checkRunOf(2, shaB, "check", actionsApp, "completed", "failure"),
 			}}},
 			wantState: CIFailure, wantChecks: []Check{check(CIFailure, "completed", "failure"), appCheck("check", CISuccess, "completed", "success")},
-			wantPaths: []string{askPR, jobsQuery(1), checkRunsQuery(shaB), statusQuery(shaB)},
+			wantPaths: []string{askPR, jobsQuery(1), checkRunsQuery(shaB, 1), statusQuery(shaB, 1)},
 		},
 		{
 			name: "jobs of Actions and a check run of the application pass together", runs: []workflowRun{prRun(1, shaB, passedJob...)},
 			key: prKey, required: append(Actions("check"), ofApp("GitGuardian")...),
 			commits:   map[string]commitChecks{shaB: {checkRuns: []string{checkRunOf(1, shaB, "GitGuardian", guardian, "completed", "success")}}},
 			wantState: CISuccess, wantChecks: []Check{passed, appCheck("GitGuardian", CISuccess, "completed", "success")},
-			wantPaths: []string{askPR, jobsQuery(1), checkRunsQuery(shaB), statusQuery(shaB)},
+			wantPaths: []string{askPR, jobsQuery(1), checkRunsQuery(shaB, 1), statusQuery(shaB, 1)},
 		},
 		{
 			name: "check run of another commit is not the check of this one", key: prKey, required: ofApp("check"),
@@ -488,6 +524,23 @@ func TestRequiredChecks(t *testing.T) {
 			}},
 			wantState: CISuccess, wantChecks: []Check{statusCheck("check", CISuccess, "completed", "success")}, wantPaths: appAsks(shaB),
 		},
+		{
+			name: "check runs continued on the next page", key: prKey, required: ofApp("check"),
+			commits:   map[string]commitChecks{shaB: {checkRuns: append(foreignRuns, checkRunOf(101, shaB, "check", guardian, "completed", "success"))}},
+			wantState: CISuccess, wantChecks: []Check{appCheck("check", CISuccess, "completed", "success")},
+			wantPaths: []string{checkRunsQuery(shaB, 1), checkRunsQuery(shaB, 2), statusQuery(shaB, 1)},
+		},
+		{
+			name: "statuses continued on the next page", key: prKey, required: ofApp("check"),
+			commits:   map[string]commitChecks{shaB: {statuses: append(foreignStatuses, statusOf(101, "check", "success"))}},
+			wantState: CISuccess, wantChecks: []Check{statusCheck("check", CISuccess, "completed", "success")},
+			wantPaths: []string{checkRunsQuery(shaB, 1), statusQuery(shaB, 1), statusQuery(shaB, 2)},
+		},
+		{
+			name: "a check run without an application is not the check of the application", key: prKey, required: ofApp("check"),
+			commits:   map[string]commitChecks{shaB: {checkRuns: []string{checkRunOf(1, shaB, "check", "", "completed", "success")}}},
+			wantState: CIPending, wantChecks: []Check{awaited}, wantPaths: appAsks(shaB),
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -553,23 +606,28 @@ func TestRequiredChecksAccessError(t *testing.T) {
 		{name: "jobs answer without jobs", runs: []workflowRun{prRun(1, shaB, passedJob...)}, jobsBody: `{"total_count":0}`,
 			wantErr: ErrUnavailable, wantPaths: []string{askPR, jobsQuery(1)}},
 		{name: "check runs forbidden", required: ofApp("check"), checkRunsStatus: http.StatusForbidden,
-			wantErr: ErrUnauthorized, wantPaths: []string{checkRunsQuery(shaB)}},
+			wantErr: ErrUnauthorized, wantPaths: []string{checkRunsQuery(shaB, 1)}},
 		{name: "check runs unavailable", required: ofApp("check"), checkRunsStatus: http.StatusBadGateway,
-			wantErr: ErrUnavailable, wantPaths: []string{checkRunsQuery(shaB)}},
+			wantErr: ErrUnavailable, wantPaths: []string{checkRunsQuery(shaB, 1)}},
 		{name: "check runs answer without check_runs", required: ofApp("check"), checkRunsBody: `{"total_count":0}`,
-			wantErr: ErrUnavailable, wantPaths: []string{checkRunsQuery(shaB)}},
+			wantErr: ErrUnavailable, wantPaths: []string{checkRunsQuery(shaB, 1)}},
 		{name: "statuses unauthorized", required: ofApp("check"), statusesStatus: http.StatusUnauthorized,
-			wantErr: ErrUnauthorized, wantPaths: []string{checkRunsQuery(shaB), statusQuery(shaB)}},
+			wantErr: ErrUnauthorized, wantPaths: []string{checkRunsQuery(shaB, 1), statusQuery(shaB, 1)}},
 		{name: "statuses forbidden", required: ofApp("check"), statusesStatus: http.StatusForbidden,
-			wantErr: ErrUnauthorized, wantPaths: []string{checkRunsQuery(shaB), statusQuery(shaB)}},
+			wantErr: ErrUnauthorized, wantPaths: []string{checkRunsQuery(shaB, 1), statusQuery(shaB, 1)}},
 		{name: "statuses unavailable", required: ofApp("check"), statusesStatus: http.StatusBadGateway,
-			wantErr: ErrUnavailable, wantPaths: []string{checkRunsQuery(shaB), statusQuery(shaB)}},
+			wantErr: ErrUnavailable, wantPaths: []string{checkRunsQuery(shaB, 1), statusQuery(shaB, 1)}},
 		{name: "statuses truncated", required: ofApp("check"), statusesBody: `{"state":"success","statuses":[{"id":`,
-			wantErr: ErrUnavailable, wantPaths: []string{checkRunsQuery(shaB), statusQuery(shaB)}},
+			wantErr: ErrUnavailable, wantPaths: []string{checkRunsQuery(shaB, 1), statusQuery(shaB, 1)}},
+		{name: "statuses answer without statuses", required: ofApp("check"), statusesBody: `{}`,
+			wantErr: ErrUnavailable, wantPaths: []string{checkRunsQuery(shaB, 1), statusQuery(shaB, 1)}},
+		{name: "statuses fewer than total_count", required: ofApp("check"),
+			statusesBody: `{"state":"success","total_count":2,"statuses":[{"id":1,"state":"success","context":"check","target_url":"` + statusURL + `"}]}`,
+			wantErr:      ErrUnavailable, wantPaths: []string{checkRunsQuery(shaB, 1), statusQuery(shaB, 1)}},
 		{name: "check runs forbidden next to the passed jobs of Actions",
 			runs: []workflowRun{prRun(1, shaB, passedJob...)}, required: append(Actions("check"), ofApp("check")...),
 			checkRunsStatus: http.StatusForbidden, wantErr: ErrUnauthorized,
-			wantPaths: []string{askPR, jobsQuery(1), checkRunsQuery(shaB)}},
+			wantPaths: []string{askPR, jobsQuery(1), checkRunsQuery(shaB, 1)}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
