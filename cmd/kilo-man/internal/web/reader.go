@@ -1,0 +1,516 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
+)
+
+// syncWindow is how long an access to GitHub may last before the panel takes the sync for
+// interrupted: a coordinator that stopped in the middle of an access completes no mark.
+const syncWindow = 2 * time.Minute
+
+// interrupted is the cause of a sync the coordinator began and never completed.
+const interrupted = "сверка прервана: координатор не завершил обращение к GitHub"
+
+// planMarker opens the line of the body of an issue that names the milestone the plan of the
+// target project published the task for.
+const planMarker = "<!-- kilo-man-plan:"
+
+// Queue is the value of the filter by stage for the tasks without an attempt.
+const Queue = "queue"
+
+// Sync is what the panel knows about the sync of the coordinator with GitHub.
+type Sync struct {
+	// Syncing means an access to GitHub is in progress.
+	Syncing bool
+	// LastOK is the time of the last successful sync, zero when there was none.
+	LastOK time.Time
+	// Failure is the last sync that failed or was interrupted, nil when the last one succeeded.
+	Failure *SyncFailure
+	// LastKnown means the stage and the SHA are the last known ones: no sync with GitHub
+	// confirmed them since the coordinator started.
+	LastKnown bool
+}
+
+// SyncFailure is a sync with GitHub that failed or was interrupted: At the time, Cause what
+// the coordinator reported.
+type SyncFailure struct {
+	At    time.Time
+	Cause string
+}
+
+// Slots is the common limit of simultaneously running agents.
+type Slots struct {
+	Limit int
+	Busy  int
+	Free  int
+}
+
+// Run is one call of a role: CallID its identifier, TaskID and Number the task and its issue,
+// Role developer or reviewer, State active, stopped or unknown, with the start and the end of
+// the call, the end zero until the call ends. The output, the session and the mark of the call
+// stay in the service storages.
+type Run struct {
+	CallID     int64
+	TaskID     int64
+	Number     int
+	Title      string
+	Role       string
+	State      string
+	StartedAt  time.Time
+	FinishedAt time.Time
+}
+
+// Filter is what the list shows: the milestone and the stage, empty for every one.
+type Filter struct {
+	Milestone string
+	Stage     string
+}
+
+// TaskRow is one task of the list: the issue, the milestone the body of the issue names, the
+// stage with its reason and its SHA, the time of the last transition and the pull request.
+type TaskRow struct {
+	TaskID    int64
+	Number    int
+	Title     string
+	URL       string
+	Milestone string
+	Stage     string
+	Reason    string
+	SHA       string
+	ChangedAt time.Time
+	Pull      int
+	PullURL   string
+}
+
+// Pull is the pull request of the attempt with the HEAD GitHub reported last.
+type Pull struct {
+	Number     int
+	URL        string
+	HeadBranch string
+	BaseBranch string
+	HeadSHA    string
+	BaseSHA    string
+}
+
+// Check is one required check of an observation with the link to its job, empty when GitHub
+// named none.
+type Check struct {
+	Name  string
+	State string
+	URL   string
+}
+
+// Observation is one saved observation of the required checks of a commit: the event and the
+// branch of the workflow runs, the state of the observation and the link to the checks of the
+// commit on GitHub.
+type Observation struct {
+	Event      string
+	Branch     string
+	SHA        string
+	State      string
+	ChecksURL  string
+	ObservedAt time.Time
+	Checks     []Check
+}
+
+// Event is one entry of the journal: the stage, the reason, the SHA and the role it belongs
+// to; Kind marks the interruption of a call by a restart of the coordinator and its continuation.
+type Event struct {
+	ID        int64
+	Stage     string
+	Reason    string
+	SHA       string
+	Role      string
+	Kind      string
+	CreatedAt time.Time
+}
+
+// Card is one task with its active attempt for the owner. Stage and SHA are last known while
+// Sync.LastKnown is set. MergeSHA is the commit GitHub named as the result of the merge, empty
+// until the merge is confirmed.
+type Card struct {
+	Sync       Sync
+	TaskID     int64
+	Number     int
+	Title      string
+	URL        string
+	Milestone  string
+	Stage      string
+	Reason     string
+	SHA        string
+	MergeSHA   string
+	BaseBranch string
+	Pull       *Pull
+	Checks     []Observation
+	Events     []Event
+	Calls      []Run
+}
+
+// Overview is the state of the project for the owner. Milestone is the active one: the
+// milestone of the most recently changed task, or the one the filter names.
+type Overview struct {
+	Sync       Sync
+	Milestone  string
+	Milestones []string
+	Slots      Slots
+	Runs       []Run
+	Filter     Filter
+	Tasks      []TaskRow
+}
+
+// Reader reads the stored state of the coordinator for the owner through the source, on
+// every request anew. It writes nothing.
+type Reader struct {
+	source    *Source
+	slotLimit int
+	now       func() time.Time
+}
+
+// New returns the reader of the source with the common limit of the slots, the flag --slots of
+// the dispatcher. now is the clock of the reader, time.Now when nil.
+func New(source *Source, slotLimit int, now func() time.Time) *Reader {
+	if slotLimit < 1 {
+		slotLimit = 1
+	}
+	if now == nil {
+		now = time.Now
+	}
+	return &Reader{source: source, slotLimit: slotLimit, now: now}
+}
+
+// Overview returns the state of the project for the owner: the sync with GitHub, the active
+// milestone, the slots, the current runs and the tasks the filter selects.
+func (r *Reader) Overview(ctx context.Context, filter Filter) (Overview, error) {
+	var overview Overview
+	err := r.source.read(func(st *store.Store) (err error) {
+		overview, err = r.overview(ctx, st, filter)
+		return err
+	})
+	return overview, err
+}
+
+func (r *Reader) overview(ctx context.Context, st *store.Store, filter Filter) (Overview, error) {
+	overview := Overview{Filter: filter, Slots: Slots{Limit: r.slotLimit}, Milestones: []string{},
+		Runs: []Run{}, Tasks: []TaskRow{}}
+	var err error
+	if overview.Sync, err = r.sync(ctx, st); err != nil {
+		return Overview{}, err
+	}
+	slots, err := st.Slots(ctx)
+	if err != nil {
+		return Overview{}, err
+	}
+	overview.Slots.Busy = len(slots)
+	if free := r.slotLimit - len(slots); free > 0 {
+		overview.Slots.Free = free
+	}
+	tasks, err := st.Tasks(ctx)
+	if err != nil {
+		return Overview{}, err
+	}
+	var newest time.Time
+	for _, task := range tasks {
+		where, err := r.progress(ctx, st, task.ID)
+		if err != nil {
+			return Overview{}, err
+		}
+		row := TaskRow{TaskID: task.ID, Number: task.Number, Title: task.Title, URL: task.URL,
+			Milestone: milestoneOf(task.Body), Stage: where.stage, Reason: where.reason, SHA: where.sha,
+			ChangedAt: where.changed, Pull: where.pull, PullURL: where.pullURL}
+		if row.Milestone != "" && !contains(overview.Milestones, row.Milestone) {
+			overview.Milestones = append(overview.Milestones, row.Milestone)
+			if newest.IsZero() || row.ChangedAt.After(newest) {
+				overview.Milestone, newest = row.Milestone, row.ChangedAt
+			}
+		}
+		if matches(filter, row) {
+			overview.Tasks = append(overview.Tasks, row)
+		}
+	}
+	if filter.Milestone != "" {
+		overview.Milestone = filter.Milestone
+	}
+	calls, err := st.ActiveCalls(ctx)
+	if err != nil {
+		return Overview{}, err
+	}
+	for _, call := range calls {
+		run, err := r.run(ctx, st, call)
+		if err != nil {
+			return Overview{}, err
+		}
+		overview.Runs = append(overview.Runs, run)
+	}
+	return overview, nil
+}
+
+// Card returns the task with its active attempt for the owner, or store.ErrNotFound. A task
+// without an attempt has the queue for its stage and nothing else.
+func (r *Reader) Card(ctx context.Context, taskID int64) (Card, error) {
+	var card Card
+	err := r.source.read(func(st *store.Store) (err error) {
+		card, err = r.card(ctx, st, taskID)
+		return err
+	})
+	return card, err
+}
+
+func (r *Reader) card(ctx context.Context, st *store.Store, taskID int64) (Card, error) {
+	task, err := st.TaskByID(ctx, taskID)
+	if err != nil {
+		return Card{}, err
+	}
+	card := Card{TaskID: task.ID, Number: task.Number, Title: task.Title, URL: task.URL,
+		Milestone: milestoneOf(task.Body), Checks: []Observation{}, Events: []Event{}, Calls: []Run{}}
+	if card.Sync, err = r.sync(ctx, st); err != nil {
+		return Card{}, err
+	}
+	attempt, err := st.ActiveAttempt(ctx, task.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return card, nil
+	}
+	if err != nil {
+		return Card{}, err
+	}
+	card.Stage, card.Reason, card.SHA, card.MergeSHA = attempt.Stage, attempt.Reason, attempt.SHA, attempt.MergeSHA
+	saved, err := st.PullRequest(ctx, attempt.ID)
+	if err == nil {
+		card.Pull = &Pull{Number: saved.Number, URL: saved.URL, HeadBranch: saved.HeadBranch,
+			BaseBranch: saved.BaseBranch, HeadSHA: saved.HeadSHA, BaseSHA: saved.BaseSHA}
+		card.BaseBranch = saved.BaseBranch
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return Card{}, err
+	}
+	checks, err := st.Checks(ctx, attempt.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return Card{}, err
+	}
+	for _, check := range checks {
+		card.Checks = append(card.Checks, observation(check, task.URL))
+	}
+	events, err := st.Events(ctx, attempt.ID)
+	if err == nil {
+		for _, event := range events {
+			card.Events = append(card.Events, Event{ID: event.ID, Stage: event.Stage, Reason: event.Reason,
+				SHA: event.SHA, Role: event.Role, Kind: event.Kind, CreatedAt: event.CreatedAt})
+		}
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return Card{}, err
+	}
+	calls, err := st.AttemptCalls(ctx, attempt.ID)
+	if err != nil {
+		return Card{}, err
+	}
+	for _, call := range calls {
+		run, err := r.run(ctx, st, call)
+		if err != nil {
+			return Card{}, err
+		}
+		card.Calls = append(card.Calls, run)
+	}
+	return card, nil
+}
+
+// sync returns what the store knows about the sync with GitHub. An access that began and was
+// not completed counts as in progress within syncWindow and as interrupted after it. The stage
+// and the SHA are the last known ones while a sync is in progress, after a failure, before the
+// first successful sync and until the first successful sync after a start of the coordinator.
+func (r *Reader) sync(ctx context.Context, st *store.Store) (Sync, error) {
+	marks, err := st.Freshness(ctx)
+	if err != nil {
+		return Sync{}, err
+	}
+	sync := Sync{LastOK: marks.LastOK}
+	switch {
+	case marks.SyncStarted.IsZero():
+	case r.now().Sub(marks.SyncStarted) <= syncWindow:
+		sync.Syncing = true
+	default:
+		sync.Failure = &SyncFailure{At: marks.SyncStarted, Cause: interrupted}
+	}
+	if sync.Failure == nil && !marks.FailedAt.IsZero() {
+		sync.Failure = &SyncFailure{At: marks.FailedAt, Cause: marks.Failure}
+	}
+	sync.LastKnown = sync.Syncing || sync.Failure != nil || sync.LastOK.IsZero() ||
+		sync.LastOK.Before(marks.Started)
+	return sync, nil
+}
+
+// progress is where a task stands apart from its identity: the time of its last transition,
+// the stage with its reason, the checked SHA and its pull request.
+type progress struct {
+	changed time.Time
+	stage   string
+	reason  string
+	sha     string
+	pull    int
+	pullURL string
+}
+
+// progress returns where the task stands, zero values for a task without an attempt.
+func (r *Reader) progress(ctx context.Context, st *store.Store, taskID int64) (progress, error) {
+	attempt, err := st.ActiveAttempt(ctx, taskID)
+	if errors.Is(err, store.ErrNotFound) {
+		return progress{}, nil
+	}
+	if err != nil {
+		return progress{}, err
+	}
+	where := progress{changed: attempt.CreatedAt, stage: attempt.Stage, reason: attempt.Reason, sha: attempt.SHA}
+	if events, err := st.Events(ctx, attempt.ID); err == nil && len(events) > 0 {
+		where.changed = events[len(events)-1].CreatedAt
+	} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return progress{}, err
+	}
+	if pull, err := st.PullRequest(ctx, attempt.ID); err == nil {
+		where.pull, where.pullURL = pull.Number, pull.URL
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return progress{}, err
+	}
+	return where, nil
+}
+
+// run returns the call with the task it was made for.
+func (r *Reader) run(ctx context.Context, st *store.Store, call store.Call) (Run, error) {
+	attempt, err := st.Attempt(ctx, call.AttemptID)
+	if err != nil {
+		return Run{}, err
+	}
+	task, err := st.TaskByID(ctx, attempt.TaskID)
+	if err != nil {
+		return Run{}, err
+	}
+	return Run{CallID: call.ID, TaskID: task.ID, Number: task.Number, Title: task.Title, Role: call.Role,
+		State: call.State, StartedAt: call.StartedAt, FinishedAt: call.FinishedAt}, nil
+}
+
+// observation turns the saved observation into what the owner sees: the checks with the links
+// to their jobs and the link to the checks of the commit on GitHub.
+func observation(check store.Check, issueURL string) Observation {
+	seen := Observation{Event: check.Event, Branch: check.Branch, SHA: check.SHA, State: check.State,
+		ChecksURL: checksURL(issueURL, check.SHA), ObservedAt: check.ObservedAt, Checks: []Check{}}
+	var details []github.Check
+	if json.Unmarshal([]byte(check.Detail), &details) != nil {
+		return seen
+	}
+	for _, detail := range details {
+		seen.Checks = append(seen.Checks, Check{Name: detail.Name, State: detail.State, URL: detail.URL})
+	}
+	return seen
+}
+
+// checksURL returns the link to the checks of the commit on GitHub, derived from the link to
+// the issue of the task; empty when the issue names no repository or the commit is empty.
+func checksURL(issueURL, sha string) string {
+	base, _, found := strings.Cut(issueURL, "/issues/")
+	if !found || sha == "" {
+		return ""
+	}
+	return strings.TrimRight(base, "/") + "/commit/" + sha + "/checks"
+}
+
+// milestoneOf returns the milestone the body of the issue names, empty when it names none.
+func milestoneOf(body string) string {
+	_, rest, found := strings.Cut(body, planMarker)
+	if !found {
+		return ""
+	}
+	name, _, _ := strings.Cut(rest, "-->")
+	return strings.TrimSpace(name)
+}
+
+// matches reports whether the task passes the filter: the milestone as the body of its issue
+// names it, the stage as the dispatcher stores it, Queue for a task without an attempt.
+func matches(filter Filter, row TaskRow) bool {
+	stage := filter.Stage
+	if stage == Queue {
+		stage = ""
+	}
+	return (filter.Milestone == "" || filter.Milestone == row.Milestone) &&
+		(filter.Stage == "" || stage == row.Stage)
+}
+
+// contains reports whether the list holds the value.
+func contains(list []string, value string) bool {
+	for _, item := range list {
+		if item == value {
+			return true
+		}
+	}
+	return false
+}
+
+// StageLabel names the stage of the attempt for the owner. The empty stage is the queue: a
+// task without an attempt. A stage the panel does not know is named as it is stored.
+func StageLabel(stage string) string {
+	switch stage {
+	case "":
+		return "Очередь"
+	case store.StageDeveloping:
+		return "Выполнение"
+	case store.StageWaitingPR:
+		return "Ожидание PR"
+	case store.StageWaitingPRCI:
+		return "Ожидание CI в PR"
+	case store.StageWaitingReview:
+		return "Ожидание ревью"
+	case store.StageReviewing:
+		return "На ревью"
+	case store.StageRework:
+		return "Доработка"
+	case store.StageReviewed:
+		return "Ревью пройдено, ожидание мержа"
+	case store.StageNeedsHuman:
+		return "Ожидание решения владельца"
+	case store.StageTargetCI:
+		return "Ожидание CI в целевой ветке"
+	case store.StageDone:
+		return "Завершено"
+	}
+	return stage
+}
+
+// KindLabel names the kind of an entry of the journal: the interruption of a call by a restart
+// of the coordinator, or the continuation of such a call. A common transition names none.
+func KindLabel(kind string) string {
+	switch kind {
+	case store.EventInterrupt:
+		return "прерывание"
+	case store.EventResume:
+		return "продолжение"
+	}
+	return ""
+}
+
+// StateLabel names the state of an observation of the required checks.
+func StateLabel(state string) string {
+	switch state {
+	case github.CISuccess:
+		return "успешен"
+	case github.CIPending:
+		return "идёт или не запущен"
+	case github.CIFailure:
+		return "не прошёл"
+	}
+	return state
+}
+
+// CallStateLabel names the state of the process of a call.
+func CallStateLabel(state string) string {
+	switch state {
+	case store.CallActive:
+		return "работает"
+	case store.CallStopped:
+		return "остановлен"
+	case store.CallUnknown:
+		return "состояние неизвестно"
+	}
+	return state
+}

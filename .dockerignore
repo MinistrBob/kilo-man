@@ -1,0 +1,7 @@
+# В контекст сборки входят только go.mod, go.sum, Makefile и cmd.
+.git
+**/*
+!go.mod
+!go.sum
+!Makefile
+!cmd/**
