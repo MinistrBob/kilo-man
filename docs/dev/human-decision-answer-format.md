@@ -41,15 +41,22 @@
 5. **`Recheck` по старой копии записи разрешал действие.** `RevokeDecision` меняет базу, а не структуру
    на руках у вызывающего: повторная сверка по прежней копии видела неотменённое решение. Теперь `Recheck`
    перечитывает запись из базы по обращению и сверяет ID.
-6. **Снятие метки `status:needs-human`.** Это не ответ и не возобновляет задачу (ТЗ: «Снятие метки само
-   по себе задачу не возобновляет»). `notice.Standing.Labels` — список меток issue; метки нет → ответ не
-   читается вовсе, GitHub не запрашивается. `nil` — у объекта нет метки ожидания (обсуждение вне задачи),
-   проверка пропускается.
-7. **Изменение объекта.** Если версия объекта уже не та, на которой открыто обращение, `Answer` не читает
-   обсуждение: ответ на прежнюю версию не принимается. Следующий `WaitForDecision` с новой версией
-   закрывает прежнее обращение как `superseded` и создаёт новое с новым ID и своим событием доставки.
-   Тот же ключ (ТП, вид решения, объект, версия) возвращает открытое обращение без второго события; иная
-   причина или вопрос при том же ключе обновляют обращение, событие остаётся одно.
+6. **Снятие метки `status:needs-human`.** Первая трактовка — метка нужна для чтения ответа: без неё
+   `Answer` возвращал причину, не запрашивая обсуждение, и действительный ответ владельца не замечался
+   (замечание 2 ревью PR #108). ТЗ говорит другое: снятие метки само по себе задачу не возобновляет, а не
+   что метка — условие чтения ответа. Теперь обсуждение читается независимо от метки: действительный
+   ответ снимает ожидание и записывается решением, как при стоящей метке; без действительного ответа
+   причина называет снятую метку, обращение остаётся открытым, задача не запускается.
+   `notice.Standing.Labels` — список меток issue; `nil` — у объекта нет метки ожидания (обсуждение вне
+   задачи), метка в причину не попадает.
+7. **Изменение объекта и замена вопроса.** Если версия объекта уже не та, на которой открыто обращение,
+   `Answer` не читает обсуждение: ответ на прежнюю версию не принимается. Открытое обращение никогда не
+   меняется на месте (первая версия обновляла вопрос при той же версии — замечание 1 ревью PR #108:
+   владелец, читавший прежний вопрос, ответил бы строкой с тем же ID и версией на невиданный вопрос).
+   `WaitForDecision` возвращает прежнее обращение с тем же ID и тем же событием, только если совпадает
+   всё — версия, причина, вопрос, возможные решения, ссылка и версия политики; любое отличие закрывает
+   прежнее обращение как `superseded` и создаёт новое с новым ID и своим событием доставки. Ответ по ID
+   заменённого обращения — `store.ErrNoticeClosed`.
 8. **Роль developer не может запустить `gofmt` и `ls`.** `make lint` — единственный доступный способ
    проверить форматирование. Правило выравнивания полей структуры выведено из существующих файлов
    (`issueShape` в `github/issue.go`, `PullRequestByHead` в `github/pull.go`, `IssueEvents` в
@@ -69,7 +76,10 @@
 - В карточке панели нет блока «Вопрос владельцу», хотя стадия «Ожидание решения владельца»: задача
   переведена в ожидание диспетчером M1 без обращения (пункт 9).
 - `Answer` возвращает `store.ErrNoticeClosed`: ответ пришёл на обращение, которое уже решено или заменено
-  обращением новой версии, — идентификатор устарел.
+  обращением новой версии или нового вопроса, — идентификатор устарел. В причине `Result.Cause` то же
+  выглядит как «ответ на обращение N, а открыто M: идентификатор устарел».
+- Снятая метка `status:needs-human` в причине `Result.Cause`: действительного ответа в обсуждении нет;
+  сама метка ответ не закрывает и не мешает его прочитать.
 - После миграции падают прежние тесты `Migrations()` и `OpenReadonly` базы M1: новая таблица меняет
   число версий (теперь 3) и имя первой недостающей таблицы по алфавиту (теперь `decisions`).
 
@@ -84,16 +94,23 @@
   объектом: изменение объекта (содержимого или кандидата) или версии политики отменяет решение с причиной.
 - Подтверждение доставки (`store.ConfirmDelivery`) меняет только событие `deliveries`; обращение
   закрывает только `ResolveNotice`.
+- Изменившийся вопрос, причину, возможные решения или ссылку передавать новым вызовом
+  `WaitForDecision`: он заменит обращение и создаст событие доставки; править открытую запись `notices`
+  нельзя — ответ владельца привязан к показанному вопросу.
+- Снятую метку передавать в `Standing.Labels` только для причины: читать обсуждение и принимать
+  действительный ответ нужно и без неё.
 - При добавлении миграции обновлять в тестах число версий и имя первой отсутствующей таблицы (см.
   [versioned-migrations](versioned-migrations.md)).
 
 Проверки: `store/notice_test.go` (`TestWaitForDecisionKeepsTheNoticeAndItsDeliveryInOneTransaction`,
 `TestWaitForDecisionRepeatedInTheSameStateKeepsTheNoticeAndItsEvent`,
+`TestWaitForDecisionWithAnotherQuestionReplacesTheOpenNotice`,
 `TestWaitForDecisionForAnotherVersionReplacesTheOpenNotice`, `TestResolveNoticeClosesTheNoticeAndKeepsItsDelivery`,
 `TestConfirmDeliveryDoesNotCloseTheNotice`, `TestRevokeDecisionTakesTheDecisionBackOnce`),
 `github/comments_test.go` (`TestCommentsReadTheShapeOfTheLiveAnswer`, `TestCommentsReadEveryPage`,
 `TestCommentsRefuseWhatCannotBeRead`), `notice/notice_test.go` (`TestParseReadsTheLineOfTheAnswer`,
-`TestAnswerTakesTheValidDecisionOfTheOwner`, `TestAnswerRefusesWhatIsNotAValidDecision`,
+`TestAnswerTakesTheValidDecisionOfTheOwner`, `TestAnswerReadsTheValidAnswerThoughTheLabelIsTakenOff`,
+`TestAnswerAfterTheQuestionWasReplacedRefusesTheFormerIdentifier`, `TestAnswerRefusesWhatIsNotAValidDecision`,
 `TestAnswerTakesTheFirstValidAnswerAndIgnoresTheRepeatedOne`,
 `TestRecheckTakesBackTheDecisionOfAnotherVersion`), `policy/policy_test.go`
 (`TestLoadReadsTheOwnerAndTheAdministrators`), `web/reader_test.go`
