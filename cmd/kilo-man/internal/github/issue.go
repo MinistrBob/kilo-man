@@ -23,7 +23,9 @@ var ErrUnauthorized = errors.New("доступ к GitHub не разрешён")
 // ErrUnavailable means no usable answer came from GitHub.
 var ErrUnavailable = errors.New("GitHub недоступен")
 
-// Issue is one prepared issue with the identity SQLite uses.
+// Issue is one prepared issue with the identity SQLite uses. State is open or closed as
+// GitHub answers it, Author the login of the account that created the issue; both are empty
+// when the answer carries neither.
 type Issue struct {
 	RepoID  string `json:"repo_id"`
 	IssueID string `json:"issue_id"`
@@ -31,6 +33,8 @@ type Issue struct {
 	Title   string `json:"title"`
 	Body    string `json:"body"`
 	URL     string `json:"url"`
+	State   string `json:"state"`
+	Author  string `json:"author"`
 }
 
 // Client calls the GitHub REST API.
@@ -78,7 +82,11 @@ func (c *Client) Issue(ctx context.Context, repo string, number int) (Issue, err
 		Title    string          `json:"title"`
 		Body     string          `json:"body"`
 		HTMLURL  string          `json:"html_url"`
+		State    string          `json:"state"`
 		PullJSON json.RawMessage `json:"pull_request"`
+		User     struct {
+			Login string `json:"login"`
+		} `json:"user"`
 	}
 	if err := c.get(ctx, prefix+"/issues/"+strconv.Itoa(number), &raw); err != nil {
 		return Issue{}, fmt.Errorf("issue %s#%d: %w", repo, number, err)
@@ -89,7 +97,8 @@ func (c *Client) Issue(ctx context.Context, repo string, number int) (Issue, err
 	if raw.ID == "" || raw.Number != number || raw.HTMLURL == "" {
 		return Issue{}, fmt.Errorf("issue %s#%d: %w: неполный ответ", repo, number, ErrUnavailable)
 	}
-	return Issue{RepoID: repository.ID, IssueID: raw.ID, Number: raw.Number, Title: raw.Title, Body: raw.Body, URL: raw.HTMLURL}, nil
+	return Issue{RepoID: repository.ID, IssueID: raw.ID, Number: raw.Number, Title: raw.Title, Body: raw.Body, URL: raw.HTMLURL,
+		State: raw.State, Author: raw.User.Login}, nil
 }
 
 func (c *Client) get(ctx context.Context, path string, target any) error {

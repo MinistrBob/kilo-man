@@ -19,6 +19,7 @@ import (
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/policy"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/projectspec"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/queue"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/runner"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/web"
@@ -26,6 +27,8 @@ import (
 
 const checkSpecUsage = "kilo-man check-spec --repo <репозиторий> --path <путь в Git> --ref <ссылка> --accepted <SHA>\n"
 const connectUsage = "kilo-man connect --repo <репозиторий> --path <путь в Git> --ref <ссылка> --accepted <SHA> --github <owner/name> --issue <номер> [--db <база SQLite> --policy <файл политики JSON>]\n"
+const reserveUsage = "kilo-man reserve --db <база SQLite> --project <ТП> --issue <номер> [--slots <предел>]\n" +
+	"Для зарегистрированного ТП доверенные инициаторы (initiators) и принятая редакция ТЗ (spec) reserve берёт из его политики.\n"
 const executorFlagsUsage = "[--executor-image <образ> --executor-network <сеть> [--executor-user uid:gid] [--executor-binds host:container[:mode]]... [--executor-env-file <файл>]... [--docker <сокет>]]"
 const runUsage = "kilo-man run --db <база SQLite> --task <id> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --role <роль> --model <модель> --timeout <длительность> --message <текст> [--base <ветка ТП>] " + executorFlagsUsage + "\n"
 const dispatchUsage = "kilo-man dispatch --db <база SQLite> --task <id> [--github <owner/name>] --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --spec <ссылка> --model <модель> [--checks <имена через запятую>] [--reviewer <учётная запись>] [--base <ветка ТП>] [--timeout <длительность>] [--reworks <предел>] [--kilo <путь>] [--slots <предел>] [--recover | --recheck] " + executorFlagsUsage + "\n"
@@ -43,7 +46,7 @@ const policyUsage = "\nДля зарегистрированного ТП реп
 // web from it in PR #38; TestUsageListsEveryCommand catches such a loss.
 const usage = "kilo-man — координатор разработки\n\nkilo-man [--help]\n" + checkSpecUsage + connectUsage +
 	runUsage + dispatchUsage + admitUsage + mergeUsage + executorUsage + coordinatorUsage +
-	confirmUsage + webUsage + policyUsage
+	confirmUsage + webUsage + reserveUsage + policyUsage
 
 // githubAPIEnv overrides the GitHub REST API base URL.
 const githubAPIEnv = "KILO_MAN_GITHUB_API_URL"
@@ -100,6 +103,16 @@ type confirmResult struct {
 	Reason string `json:"reason"`
 }
 
+// reserveResult is the answer of reserve: the identifiers the work of the issue goes by. Slot
+// is null when the active attempt holds none, as while it waits for CI. Repeated tells that
+// the active attempt existed before the command: nothing was created and no slot was taken.
+type reserveResult struct {
+	Task     int64 `json:"task"`
+	Attempt  int64 `json:"attempt"`
+	Slot     *int  `json:"slot"`
+	Repeated bool  `json:"repeated"`
+}
+
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
@@ -114,6 +127,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runCheckSpec(args[1:], stdout, stderr)
 	case "connect":
 		return runConnect(args[1:], stdout, stderr)
+	case "reserve":
+		return runReserve(args[1:], stdout, stderr)
 	case "run":
 		return runCall(args[1:], stdout, stderr)
 	case "dispatch":
@@ -333,6 +348,52 @@ func runConnect(args []string, stdout, stderr io.Writer) int {
 	}
 	if err := json.NewEncoder(stdout).Encode(result); err != nil {
 		fmt.Fprintf(stderr, "ТЗ %q: не удалось вывести результат: %v\n", spec.path, err)
+		return 1
+	}
+	return 0
+}
+
+// runReserve verifies the inputs of the assignment of the issue of the registered project and
+// reserves the task and a slot for it through the operation the background poll uses. The
+// identifiers go to stdout as JSON. A refusal — the project is not registered, its policy or
+// the accepted spec cannot be used, GitHub is unavailable, the issue is closed or written by a
+// stranger, every slot is busy — names the cause on stderr and reserves nothing. A command
+// repeated while the attempt is active answers with the identifiers of that attempt.
+func runReserve(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("reserve", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.Usage = func() { fmt.Fprint(stderr, reserveUsage) }
+	db := flags.String("db", "", "база SQLite КМ")
+	project := flags.String("project", "", "зарегистрированный ТП в виде owner/name")
+	issue := flags.Int("issue", 0, "номер открытой issue ТП")
+	slots := flags.Int("slots", 1, "общий предел одновременно работающих агентов")
+	if err := flags.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	if flags.NArg() != 0 || *db == "" || *project == "" || *issue <= 0 || *slots < 1 {
+		fmt.Fprintln(stderr, "Укажите --db, --project и положительные --issue и --slots без позиционных аргументов.")
+		flags.Usage()
+		return 2
+	}
+
+	st, err := store.Open(*db)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer st.Close()
+	reserved, err := queue.Reserve(context.Background(), st, githubClient(),
+		queue.Input{Project: *project, Issue: *issue, Slots: *slots})
+	if err != nil {
+		fmt.Fprintf(stderr, "Резервирование не выполнено, состояние не изменено: %v.\n", err)
+		return 1
+	}
+	result := reserveResult{Task: reserved.Task, Attempt: reserved.Attempt, Slot: reserved.Slot, Repeated: reserved.Repeated}
+	if err := json.NewEncoder(stdout).Encode(result); err != nil {
+		fmt.Fprintf(stderr, "Задача %d: не удалось вывести результат: %v\n", result.Task, err)
 		return 1
 	}
 	return 0
@@ -1108,15 +1169,7 @@ func substitution(pol *policy.Policy, flag, given, wanted string) error {
 // policyOf reads the policy of the registered project and checks that it still names the
 // registered repository.
 func policyOf(project store.Project) (policy.Policy, error) {
-	loaded, err := policy.Load(project.PolicyPath)
-	if err != nil {
-		return policy.Policy{}, err
-	}
-	if !strings.EqualFold(loaded.Repo, project.Name) {
-		return policy.Policy{}, fmt.Errorf("политика %s относится к ТП %s, а в базе зарегистрирован %s",
-			loaded.Path, loaded.Repo, project.Name)
-	}
-	return loaded, nil
+	return policy.LoadRegistered(project.PolicyPath, project.Name)
 }
 
 // projectOf returns the policy of the registered project the task belongs to, or nil for an

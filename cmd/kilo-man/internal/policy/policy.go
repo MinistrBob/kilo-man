@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -39,8 +40,9 @@ var HumanFlags = []string{
 	"production", "cleanup",
 }
 
-// keys are the keys of the file of the policy.
-var keys = []string{"automation", "app_checks", "human", "repo", "branches", "checks", "paths", "reviewer"}
+// keys are the keys of the file of the policy. initiators and spec are optional: without them
+// the commands of M1 work as before, and the assignment of an issue refuses with the cause.
+var keys = []string{"automation", "app_checks", "human", "initiators", "repo", "branches", "checks", "paths", "reviewer", "spec"}
 
 // Check is one required check of the target project with its source and, for a check of an
 // application, the application it is bound to. It is what the adapter of GitHub matches,
@@ -52,7 +54,8 @@ type Check = github.Required
 // bytes of the file: two files with the same settings have the same version, and a decision
 // taken under the policy names it. Human holds every flag of HumanFlags. AppChecks tells
 // whether the checks of the applications of the list are observed: off unless the key
-// app_checks turns them on.
+// app_checks turns them on. Initiators are the accounts of GitHub whose issue the assignment
+// takes, and Spec the accepted revision of the spec; both are nil unless their key is set.
 type Policy struct {
 	Path       string          `json:"path"`
 	Version    string          `json:"version"`
@@ -65,6 +68,19 @@ type Policy struct {
 	Automation bool            `json:"automation"`
 	AppChecks  bool            `json:"app_checks"`
 	Human      map[string]bool `json:"human"`
+	Initiators []string        `json:"initiators,omitempty"`
+	Spec       *Spec           `json:"spec,omitempty"`
+}
+
+// Spec is the accepted revision of the spec of the target project: the four parameters of
+// check-spec and connect. Repo is the absolute path of the local clone of the project, Path
+// the spec from its root, Ref the checked Git link and Accepted the full SHA of the commit the
+// owner accepted.
+type Spec struct {
+	Repo     string `json:"repo"`
+	Path     string `json:"path"`
+	Ref      string `json:"ref"`
+	Accepted string `json:"accepted"`
 }
 
 // Load reads the policy at path, checks it and returns it with its version. A file that
@@ -86,6 +102,22 @@ func Load(path string) (Policy, error) {
 	return loaded, nil
 }
 
+// LoadRegistered reads the policy of the registered project at path and checks that it still
+// names the repository registered under the name owner/name: the registration and the policy
+// belong together, and a file that was replaced by the policy of another project does not
+// govern the actions of this one.
+func LoadRegistered(path, name string) (Policy, error) {
+	loaded, err := Load(path)
+	if err != nil {
+		return Policy{}, err
+	}
+	if !strings.EqualFold(loaded.Repo, name) {
+		return Policy{}, fmt.Errorf("политика %s относится к ТП %s, а в базе зарегистрирован %s",
+			loaded.Path, loaded.Repo, name)
+	}
+	return loaded, nil
+}
+
 // CheckNames returns the names of the required checks in the order of the policy.
 func (p Policy) CheckNames() []string {
 	names := make([]string, 0, len(p.Checks))
@@ -93,6 +125,12 @@ func (p Policy) CheckNames() []string {
 		names = append(names, check.Name)
 	}
 	return names
+}
+
+// Initiates reports whether the account is one of the trusted initiators of the project. The
+// names of GitHub ignore the case, and an account that is not named initiates nothing.
+func (p Policy) Initiates(login string) bool {
+	return slices.ContainsFunc(p.Initiators, func(trusted string) bool { return strings.EqualFold(trusted, login) })
 }
 
 // SameSet reports whether both lists name the same values: the spaces and the trailing slash
@@ -145,6 +183,16 @@ func parse(path string, content []byte) (Policy, error) {
 	// is off is refused by checksOf, with the list in hand.
 	if raw, ok := file["app_checks"]; ok {
 		if err := value(path, "app_checks", raw, &p.AppChecks); err != nil {
+			return Policy{}, err
+		}
+	}
+	if raw, ok := file["initiators"]; ok {
+		if err := initiatorsOf(path, raw, &p); err != nil {
+			return Policy{}, err
+		}
+	}
+	if raw, ok := file["spec"]; ok {
+		if err := specOf(path, raw, &p); err != nil {
 			return Policy{}, err
 		}
 	}
@@ -349,6 +397,79 @@ func pathsOf(path string, file map[string]json.RawMessage, p *Policy) error {
 		}
 		p.Paths = append(p.Paths, allowed)
 	}
+	return nil
+}
+
+// initiatorsOf reads the trusted initiators of the project: the accounts of GitHub whose issue
+// the assignment takes. At least one, every account once; the names of GitHub ignore the case.
+func initiatorsOf(path string, raw json.RawMessage, p *Policy) error {
+	items := []json.RawMessage{}
+	if err := value(path, "initiators", raw, &items); err != nil {
+		return err
+	}
+	if len(items) == 0 {
+		return invalid(path, "ключ initiators: нужен хотя бы один доверенный инициатор")
+	}
+	for i, item := range items {
+		var login string
+		if err := value(path, fmt.Sprintf("initiators[%d]", i), item, &login); err != nil {
+			return err
+		}
+		login = strings.TrimSpace(login)
+		if login == "" {
+			return invalid(path, "ключ initiators[%d]: укажите учётную запись GitHub", i)
+		}
+		if p.Initiates(login) {
+			return invalid(path, "ключ initiators: учётная запись %q повторяется", login)
+		}
+		p.Initiators = append(p.Initiators, login)
+	}
+	return nil
+}
+
+// specKeys are the keys of the accepted revision of the spec in the policy.
+var specKeys = []string{"accepted", "path", "ref", "repo"}
+
+// specOf reads the accepted revision of the spec: an object with the four parameters of
+// check-spec, everyone a filled string. The local clone is an absolute path, since the commands
+// read it from any working directory.
+func specOf(path string, raw json.RawMessage, p *Policy) error {
+	link := map[string]json.RawMessage{}
+	if err := value(path, "spec", raw, &link); err != nil {
+		return err
+	}
+	for _, name := range sortedKeys(link) {
+		if !slices.Contains(specKeys, name) {
+			return invalid(path, "неизвестный ключ %q", "spec."+name)
+		}
+	}
+	var one Spec
+	for _, part := range []struct {
+		key  string
+		hint string
+		to   *string
+	}{
+		{"repo", "абсолютный путь к локальному репозиторию ТП", &one.Repo},
+		{"path", "путь к ТЗ от корня репозитория", &one.Path},
+		{"ref", "проверяемую ссылку Git", &one.Ref},
+		{"accepted", "полный SHA принятого коммита", &one.Accepted},
+	} {
+		raw, ok := link[part.key]
+		if !ok {
+			return invalid(path, "ключ spec.%s: обязательный ключ отсутствует", part.key)
+		}
+		if err := value(path, "spec."+part.key, raw, part.to); err != nil {
+			return err
+		}
+		if *part.to = strings.TrimSpace(*part.to); *part.to == "" {
+			return invalid(path, "ключ spec.%s: укажите %s", part.key, part.hint)
+		}
+	}
+	if !filepath.IsAbs(one.Repo) {
+		return invalid(path, "ключ spec.repo: укажите абсолютный путь к локальному репозиторию ТП, получен %q", one.Repo)
+	}
+	one.Repo = filepath.Clean(one.Repo)
+	p.Spec = &one
 	return nil
 }
 

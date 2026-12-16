@@ -10,7 +10,7 @@ import (
 )
 
 const repositoryJSON = `{"id":123,"node_id":"R_kgDOB","full_name":"example/tp"}`
-const issueJSON = `{"id":456,"node_id":"I_kwD","number":7,"title":"M1-11","body":"Подключить issue","html_url":"https://github.com/example/tp/issues/7"}`
+const issueJSON = `{"id":456,"node_id":"I_kwD","number":7,"title":"M1-11","body":"Подключить issue","html_url":"https://github.com/example/tp/issues/7","state":"open","user":{"login":"MinistrBob"}}`
 const pullJSON = `{"id":456,"node_id":"PR_kwD","number":7,"title":"PR","html_url":"https://github.com/example/tp/pull/7","pull_request":{"url":"u"}}`
 
 func TestIssue(t *testing.T) {
@@ -24,7 +24,8 @@ func TestIssue(t *testing.T) {
 		{
 			name: "success", repo: "example/tp", issue: 7,
 			repositoryBody: repositoryJSON, issueBody: issueJSON,
-			want: Issue{RepoID: "R_kgDOB", IssueID: "I_kwD", Number: 7, Title: "M1-11", Body: "Подключить issue", URL: "https://github.com/example/tp/issues/7"},
+			want: Issue{RepoID: "R_kgDOB", IssueID: "I_kwD", Number: 7, Title: "M1-11", Body: "Подключить issue",
+				URL: "https://github.com/example/tp/issues/7", State: "open", Author: "MinistrBob"},
 		},
 		{name: "repository missing", repo: "example/tp", issue: 7, repositoryStatus: http.StatusNotFound, wantErr: ErrNotFound},
 		{name: "issue missing", repo: "example/tp", issue: 7, repositoryBody: repositoryJSON, issueStatus: http.StatusNotFound, wantErr: ErrNotFound},

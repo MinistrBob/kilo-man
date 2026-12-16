@@ -72,6 +72,26 @@ func (s *Store) Project(ctx context.Context, repoID string) (Project, error) {
 	return project, err
 }
 
+// ProjectByName returns the registration of the project of the name owner/name, or ErrNotFound
+// when no project of the database is registered under it. The name ignores the case, as the
+// name of a repository of GitHub does.
+func (s *Store) ProjectByName(ctx context.Context, name string) (Project, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return Project{}, fmt.Errorf("%w: имя ТП должно быть заполнено", ErrInvalid)
+	}
+	projects, err := s.Projects(ctx)
+	if err != nil {
+		return Project{}, err
+	}
+	for _, project := range projects {
+		if strings.EqualFold(project.Name, name) {
+			return project, nil
+		}
+	}
+	return Project{}, fmt.Errorf("ТП %s не зарегистрирован в этой базе: %w", name, ErrNotFound)
+}
+
 // Projects returns every registered project by name; an empty list means the installation
 // has no registered project.
 func (s *Store) Projects(ctx context.Context) ([]Project, error) {

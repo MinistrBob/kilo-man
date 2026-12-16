@@ -158,6 +158,31 @@ func TestLoadRefusesWhatCannotBeUsed(t *testing.T) {
 			"ключ automation: фоновая выдача не реализована (M2-06); оставьте false"},
 		{"decision of the coordinator not implemented", edit(`"repo"`, `"human": {"pr": false}, "repo"`),
 			"ключ human.pr: собственное решение КМ по флагу pr не реализовано; оставьте true"},
+		{"initiators of the wrong type", edit(`"repo"`, `"initiators": "MinistrBob", "repo"`),
+			"ключ initiators: ожидается массив, а в файле строка"},
+		{"initiator of the wrong type", edit(`"repo"`, `"initiators": [7], "repo"`),
+			"ключ initiators[0]: ожидается строка, а в файле число"},
+		{"no initiator", edit(`"repo"`, `"initiators": [], "repo"`),
+			"ключ initiators: нужен хотя бы один доверенный инициатор"},
+		{"blank initiator", edit(`"repo"`, `"initiators": [" "], "repo"`),
+			"ключ initiators[0]: укажите учётную запись GitHub"},
+		{"initiator twice", edit(`"repo"`, `"initiators": ["MinistrBob", "ministrbob"], "repo"`),
+			`ключ initiators: учётная запись "ministrbob" повторяется`},
+		{"spec of the wrong type", edit(`"repo"`, `"spec": "docs/spec.md", "repo"`),
+			"ключ spec: ожидается объект, а в файле строка"},
+		{"unknown key of the spec", edit(`"repo"`, `"spec": {"tool": "x"}, "repo"`),
+			`неизвестный ключ "spec.tool"`},
+		{"path of the spec missing", edit(`"repo"`, `"spec": {"repo": "/srv/tp"}, "repo"`),
+			"ключ spec.path: обязательный ключ отсутствует"},
+		{"accepted commit of the wrong type",
+			edit(`"repo"`, `"spec": {"repo": "/srv/tp", "path": "docs/spec.md", "ref": "origin/develop", "accepted": 7}, "repo"`),
+			"ключ spec.accepted: ожидается строка, а в файле число"},
+		{"blank ref of the spec",
+			edit(`"repo"`, `"spec": {"repo": "/srv/tp", "path": "docs/spec.md", "ref": " ", "accepted": "0c3f7b8"}, "repo"`),
+			"ключ spec.ref: укажите проверяемую ссылку Git"},
+		{"relative clone of the spec",
+			edit(`"repo"`, `"spec": {"repo": "tp", "path": "docs/spec.md", "ref": "origin/develop", "accepted": "0c3f7b8"}, "repo"`),
+			`ключ spec.repo: укажите абсолютный путь к локальному репозиторию ТП, получен "tp"`},
 		{"not an object", `[]`, "ожидается объект с ключами настроек"},
 		{"no content", `null`, "ожидается объект с ключами настроек"},
 		{"broken JSON", `{"repo": `, "не удалось разобрать JSON"},
@@ -275,6 +300,75 @@ func TestLoadNamesTheVersionByTheContent(t *testing.T) {
 	}
 	if len(first.Version) != 64 || strings.ToLower(first.Version) != first.Version {
 		t.Errorf("Version = %q; want SHA-256 в виде 16-ричной строки", first.Version)
+	}
+}
+
+// assigned is the manual policy with the trusted initiators and the accepted revision of the
+// spec: the two keys the assignment of an issue needs.
+const assigned = `{
+	"repo": "example/tp",
+	"branches": {"working": "origin/develop", "release": "main"},
+	"checks": [{"source": "github-actions", "name": "check"}],
+	"paths": ["cmd/kilo-man/"],
+	"reviewer": "reviewer-bot",
+	"initiators": ["MinistrBob", "architect-bot"],
+	"spec": {"repo": "/srv/tp", "path": "docs/spec.md", "ref": "origin/develop", "accepted": "0c3f7b857e474df1000699605e74fb70d067cb9a"}
+}`
+
+// TestLoadReadsTheInitiatorsAndTheAcceptedSpec covers the two optional keys of the assignment:
+// the trusted initiators with the case of GitHub ignored, and the accepted revision of the
+// spec with the four parameters of check-spec. A policy without them loads as before — nobody
+// initiates and no revision is accepted —, so the commands of M1 keep working.
+func TestLoadReadsTheInitiatorsAndTheAcceptedSpec(t *testing.T) {
+	loaded, err := Load(write(t, "assigned.json", assigned))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	want := Spec{Repo: "/srv/tp", Path: "docs/spec.md", Ref: "origin/develop",
+		Accepted: "0c3f7b857e474df1000699605e74fb70d067cb9a"}
+	if loaded.Spec == nil || *loaded.Spec != want {
+		t.Errorf("Load().Spec = %+v; want %+v", loaded.Spec, want)
+	}
+	if len(loaded.Initiators) != 2 || loaded.Initiators[0] != "MinistrBob" || loaded.Initiators[1] != "architect-bot" {
+		t.Errorf("Load().Initiators = %q; want [MinistrBob architect-bot]", loaded.Initiators)
+	}
+	// The names of GitHub ignore the case; an account that is not named initiates nothing.
+	for login, want := range map[string]bool{"MinistrBob": true, "ministrbob": true, "ARCHITECT-bot": true, "stranger": false, "": false} {
+		if got := loaded.Initiates(login); got != want {
+			t.Errorf("Initiates(%q) = %t; want %t", login, got, want)
+		}
+	}
+	// The values come without their spaces and the clone without its trailing slash.
+	padded := strings.Replace(strings.Replace(assigned, `"MinistrBob"`, `" MinistrBob "`, 1),
+		`"/srv/tp"`, `"/srv/tp/"`, 1)
+	paddedLoad, err := Load(write(t, "padded.json", padded))
+	if err != nil || paddedLoad.Spec == nil || *paddedLoad.Spec != want || paddedLoad.Initiators == nil ||
+		!paddedLoad.Initiates("ministrbob") {
+		t.Errorf("Load() значений с пробелами = %+v, %v; want та же редакция и инициаторы", paddedLoad, err)
+	}
+
+	plain, err := Load(write(t, "manual.json", manual))
+	if err != nil || plain.Spec != nil || plain.Initiators != nil || plain.Initiates("MinistrBob") {
+		t.Errorf("Load() без ключей = %+v, %v; want без инициаторов и принятой редакции", plain, err)
+	}
+}
+
+// TestLoadRegisteredChecksTheRegisteredRepository covers the policy of a registered project:
+// the name of the registration may differ from the policy in the case only, and a policy of
+// another project or without a file is the error of its cause.
+func TestLoadRegisteredChecksTheRegisteredRepository(t *testing.T) {
+	path := write(t, "policy.json", manual)
+	loaded, err := LoadRegistered(path, "Example/TP")
+	if err != nil || loaded.Repo != "example/tp" || loaded.Path != path {
+		t.Errorf("LoadRegistered() того же ТП = %+v, %v; want политика ТП", loaded, err)
+	}
+	if _, err := LoadRegistered(path, "example/other"); err == nil ||
+		!strings.Contains(err.Error(), "а в базе зарегистрирован example/other") {
+		t.Errorf("LoadRegistered() другого ТП error = %v; want политика относится к другому ТП", err)
+	}
+	absent := filepath.Join(t.TempDir(), "absent.json")
+	if _, err := LoadRegistered(absent, "example/tp"); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("LoadRegistered() без файла error = %v; want %v", err, ErrUnavailable)
 	}
 }
 
