@@ -100,6 +100,12 @@ type MergeConfig struct {
 	Reviewer string            // GitHub account that publishes the verdicts of the reviewer
 	Allowed  []string          // paths a pull request may change: a file or a directory with its content
 	Method   string            // merge, squash or rebase; the merge commit by default
+
+	// RetryPause is how long the dispatcher waits before it repeats a merge step that failed
+	// because GitHub was unavailable — at once when zero —, and Exception is what the policy of
+	// the registered project says of an exception of the task, nil without a policy.
+	RetryPause time.Duration
+	Exception  *Exception
 }
 
 // NewMerger returns the dispatcher for the merge steps of the tasks of the store: the admission
@@ -107,6 +113,14 @@ type MergeConfig struct {
 // needs neither the executor nor the parameters of the calls of the roles, so Step, Recover
 // and Recheck are not for the dispatcher it returns.
 func NewMerger(st *store.Store, gh GitHub, config MergeConfig) (*Dispatcher, error) {
+	switch {
+	case config.RetryPause < 0:
+		return nil, fmt.Errorf("%w: пауза повтора не может быть отрицательной, получен %s", ErrInvalid, config.RetryPause)
+	case config.Exception != nil && config.Exception.Version == "":
+		return nil, fmt.Errorf("%w: с политикой ТП нужна её версия", ErrInvalid)
+	case config.Exception != nil && config.Exception.Deciders == nil:
+		return nil, fmt.Errorf("%w: с политикой ТП нужно, кто решает за проект", ErrInvalid)
+	}
 	admit, err := NewAdmission(st, gh, AdmissionConfig{Repo: config.Repo, Base: config.Base,
 		Checks: config.Checks, Allowed: config.Allowed, Reviewer: config.Reviewer})
 	if err != nil {
@@ -119,7 +133,7 @@ func NewMerger(st *store.Store, gh GitHub, config MergeConfig) (*Dispatcher, err
 	}
 	return &Dispatcher{store: st, github: gh, admit: admit, now: time.Now,
 		config: Config{Repo: config.Repo, Base: config.Base, Checks: config.Checks, MergeMethod: method,
-			Retries: DefaultRetries}}, nil
+			Retries: DefaultRetries, RetryPause: config.RetryPause, Exception: config.Exception}}, nil
 }
 
 // mergePull is the merge step of an attempt in the reviewed stage. GitHub is read before

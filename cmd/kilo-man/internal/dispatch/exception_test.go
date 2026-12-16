@@ -739,3 +739,34 @@ func TestNewValidatesTheRepeatsAndTheException(t *testing.T) {
 		}
 	}
 }
+
+// TestNewMergerTakesThePauseAndTheException covers the dispatcher of the merge steps: it gets
+// the pause of the repeats, the limit by default and the exception of the policy of the project,
+// and refuses what New refuses for them.
+func TestNewMergerTakesThePauseAndTheException(t *testing.T) {
+	f := newFixture(t, 0)
+	config := MergeConfig{Repo: repo, Base: base, Checks: github.Actions("check"), Reviewer: reviewer,
+		RetryPause: time.Minute, Exception: &Exception{Human: false, Version: policyVersion, Deciders: theOwner}}
+	d, err := NewMerger(f.st, f.gh, config)
+	if err != nil {
+		t.Fatalf("NewMerger() error = %v", err)
+	}
+	if d.config.RetryPause != time.Minute || d.config.Retries != DefaultRetries || d.config.Exception != config.Exception ||
+		d.now == nil {
+		t.Errorf("конфигурация мержа = %+v; want пауза 1m, предел %d и исключение политики", d.config, DefaultRetries)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*MergeConfig)
+	}{
+		{"negative pause", func(c *MergeConfig) { c.RetryPause = -time.Second }},
+		{"exception without version", func(c *MergeConfig) { c.Exception = &Exception{Human: true, Deciders: theOwner} }},
+		{"exception without deciders", func(c *MergeConfig) { c.Exception = &Exception{Human: true, Version: policyVersion} }},
+	} {
+		broken := config
+		tc.change(&broken)
+		if _, err := NewMerger(f.st, f.gh, broken); !errors.Is(err, ErrInvalid) {
+			t.Errorf("NewMerger(%s) error = %v; want %v", tc.name, err, ErrInvalid)
+		}
+	}
+}
