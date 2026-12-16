@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 )
 
 // Events of the workflow runs the coordinator observes.
@@ -47,16 +48,25 @@ const (
 	// SourceApp is a check of a third-party application, which reports it as a check run or as
 	// a commit status of the commit. A job of Actions never stands for it, whatever its name.
 	SourceApp = "github-app"
+	// BotSuffix ends the login of the bot account of a GitHub App: <slug>[bot]. An application
+	// acts from that account when it reports with a commit status.
+	BotSuffix = "[bot]"
+	// BotType is the type of the account of GitHub that acts for a GitHub App.
+	BotType = "Bot"
 )
 
 // ConclusionCancelled is the GitHub conclusion of a job somebody cancelled: it did not pass.
 const ConclusionCancelled = "cancelled"
 
-// Required is one check the observation has to match: its source and its name. A check of
-// SourceActions is matched by name with the jobs of the workflow runs of the key, a check of
-// SourceApp by name with the check runs and the commit statuses of the commit of the key.
+// Required is one check the observation has to match: its source and its name, and for a check
+// of SourceApp the application it is bound to. A check of SourceActions is matched by name
+// with the jobs of the workflow runs of the key. A check of SourceApp is matched by name with
+// the check runs and the commit statuses of the commit of the key that its application made:
+// App is the slug of the application, the app field of its check runs and the slug in the
+// login of its bot account, <slug>[bot], the creator of its commit statuses.
 type Required struct {
 	Source string `json:"source"`
+	App    string `json:"app,omitempty"`
 	Name   string `json:"name"`
 }
 
@@ -92,10 +102,12 @@ type CI struct {
 // for. A check of SourceActions is matched with the jobs of the Actions workflow runs started
 // for the key: runs for another commit, branch or event are ignored even when GitHub returns
 // them. A check of SourceApp is matched by name with the check runs and the commit statuses
-// of the commit of the key; a job of Actions that GitHub lists as a check run of the same
-// name belongs to SourceActions alone. A check nobody has started yet, a running check and a
-// cancelled check keep the wait. An access or availability failure is returned as the error
-// without an observation, apart from the check state.
+// of the commit of the key that the application of the check made; a report of another
+// application and a job of Actions that GitHub lists as a check run of the same name are not
+// the check. A check of SourceApp has to name an application other than github-actions, and
+// is refused like a check of a source nobody observes. A check nobody has started yet, a
+// running check and a cancelled check keep the wait. An access or availability failure is
+// returned as the error without an observation, apart from the check state.
 func (c *Client) RequiredChecks(ctx context.Context, key CIKey, required []Required) (CI, error) {
 	prefix, err := repoPath(key.Repo)
 	if err != nil {
@@ -108,12 +120,17 @@ func (c *Client) RequiredChecks(ctx context.Context, key CIKey, required []Requi
 		return CI{}, fmt.Errorf("%w: список обязательных проверок пуст", ErrNotFound)
 	}
 	for _, check := range required {
-		if check.Source != SourceActions && check.Source != SourceApp {
+		switch {
+		case check.Source != SourceActions && check.Source != SourceApp:
 			return CI{}, fmt.Errorf("%w: источник проверки %q не наблюдается, ожидается %s или %s",
 				ErrNotFound, check.Source, SourceActions, SourceApp)
-		}
-		if check.Name == "" {
+		case check.Name == "":
 			return CI{}, fmt.Errorf("%w: имя обязательной проверки с источником %s не заполнено", ErrNotFound, check.Source)
+		case check.Source == SourceApp && check.App == "":
+			return CI{}, fmt.Errorf("%w: у обязательной проверки %q с источником %s не названо приложение", ErrNotFound, check.Name, SourceApp)
+		case check.Source == SourceApp && check.App == SourceActions:
+			return CI{}, fmt.Errorf("%w: обязательная проверка %q закреплена за приложением %s, а оно создаёт задания Actions; для них источник %s",
+				ErrNotFound, check.Name, SourceActions, SourceActions)
 		}
 	}
 	observation := fmt.Sprintf("CI %s: %s на %s, коммит %s", key.Repo, key.Event, key.Branch, key.SHA)
@@ -223,13 +240,16 @@ func (c *Client) actionsChecks(ctx context.Context, prefix string, key CIKey, re
 }
 
 // appChecks reads the check runs and the commit statuses of the commit of the key and fills
-// found with the checks of SourceApp of the list. A check run is matched by name, a commit
-// status by its context. A check run of another commit, a check run GitHub Actions made for
-// its job and a check run without an application are ignored even when the name is the one
-// asked for: the source decides, not the name. The newest check run of a name and the newest
-// status of a context decide. When an application reports one check both ways, a failure of
-// either fails the check and a pending one keeps the wait; otherwise the check run stands for
-// the check.
+// found with the checks of SourceApp of the list, each with the application it is bound to.
+// A check run stands for the check of an application when its app field names that
+// application and its name is the one asked for; a commit status, when its creator is the bot
+// account of the application, <slug>[bot], and its context is the one asked for. A check run
+// of another application, a job of Actions, a check run without an application, a check run
+// of another commit and a status that any other account set are ignored even when the name
+// is the one asked for: the application decides, not the name. The newest check run of an
+// application and name and the newest status of a creator and context decide. When the
+// application reports one check both ways, a failure of either fails the check and a pending
+// one keeps the wait; otherwise the check run stands for the check.
 func (c *Client) appChecks(ctx context.Context, prefix string, key CIKey, required []Required, found map[Required]Check) error {
 	commit := prefix + "/commits/" + url.PathEscape(key.SHA)
 	type checkRun struct {
@@ -249,7 +269,7 @@ func (c *Client) appChecks(ctx context.Context, prefix string, key CIKey, requir
 		if err := json.Unmarshal(item, &raw); err != nil {
 			return fmt.Errorf("%w: не удалось разобрать check run: %v", ErrUnavailable, err)
 		}
-		if raw.HeadSHA == key.SHA && raw.App.Slug != "" && raw.App.Slug != SourceActions {
+		if raw.HeadSHA == key.SHA {
 			listed = append(listed, raw)
 		}
 		return nil
@@ -257,10 +277,14 @@ func (c *Client) appChecks(ctx context.Context, prefix string, key CIKey, requir
 		return err
 	}
 	slices.SortFunc(listed, func(a, b checkRun) int { return cmp.Compare(b.ID, a.ID) })
-	runs := make(map[string]checkRun)
+
+	// A report is bound to an application and a name: the app field of a check run, the bot
+	// account of the creator of a commit status.
+	type binding struct{ app, name string }
+	runs := make(map[binding]checkRun)
 	for _, raw := range listed {
-		if _, seen := runs[raw.Name]; !seen {
-			runs[raw.Name] = raw
+		if _, seen := runs[binding{raw.App.Slug, raw.Name}]; !seen {
+			runs[binding{raw.App.Slug, raw.Name}] = raw
 		}
 	}
 
@@ -268,10 +292,10 @@ func (c *Client) appChecks(ctx context.Context, prefix string, key CIKey, requir
 	if err != nil {
 		return err
 	}
-	statuses := make(map[string]commitStatus)
+	statuses := make(map[binding]commitStatus)
 	for _, raw := range reported {
-		if known, seen := statuses[raw.Context]; !seen || raw.ID > known.ID {
-			statuses[raw.Context] = raw
+		if known, seen := statuses[binding{raw.app(), raw.Context}]; !seen || raw.ID > known.ID {
+			statuses[binding{raw.app(), raw.Context}] = raw
 		}
 	}
 
@@ -280,11 +304,11 @@ func (c *Client) appChecks(ctx context.Context, prefix string, key CIKey, requir
 			continue
 		}
 		var reports []Check
-		if raw, ok := runs[wanted.Name]; ok {
+		if raw, ok := runs[binding{wanted.App, wanted.Name}]; ok {
 			reports = append(reports, Check{State: checkState(raw.Status, raw.Conclusion),
 				Status: raw.Status, Conclusion: raw.Conclusion, URL: raw.URL})
 		}
-		if raw, ok := statuses[wanted.Name]; ok {
+		if raw, ok := statuses[binding{wanted.App, wanted.Name}]; ok {
 			reports = append(reports, commitStatusCheck(raw.State, raw.TargetURL))
 		}
 		if len(reports) > 0 {
@@ -312,47 +336,46 @@ func checkState(status, conclusion string) string {
 	}
 }
 
-// commitStatus is one status of a context in the combined status of a commit.
+// commitStatus is one status of a context of the commit, as GitHub lists the statuses of a
+// commit. Creator is the account that set the status: the bot account of an application that
+// set it as itself, <slug>[bot] of the type Bot, or an account of a person, of the type User.
 type commitStatus struct {
 	ID        int64  `json:"id"`
 	State     string `json:"state"`
 	Context   string `json:"context"`
 	TargetURL string `json:"target_url"`
+	Creator   struct {
+		Login string `json:"login"`
+		Type  string `json:"type"`
+	} `json:"creator"`
 }
 
-// commitStatuses reads the combined status of the commit page by page, as forEachPage reads
-// the other lists, and returns every status of it. An answer without the field statuses and a
-// list that carries fewer statuses than its total_count are ErrUnavailable: a required context
-// lost from a truncated list would read as a check nobody started.
+// app names the application whose bot account set the status, and nothing for a status that
+// any other account set: the slug before [bot] of a bot account.
+func (s commitStatus) app() string {
+	slug, bot := strings.CutSuffix(s.Creator.Login, BotSuffix)
+	if !bot || s.Creator.Type != BotType {
+		return ""
+	}
+	return slug
+}
+
+// commitStatuses reads the list of the commit statuses of the commit page by page, as
+// forEachPage reads the other lists, and returns every status with its creator. The combined
+// status of the commit is not read: its statuses come without the creator, so the report of
+// the application could not be told from the report of any account with the access to set
+// statuses. An answer that is not a list is ErrUnavailable.
 func (c *Client) commitStatuses(ctx context.Context, commit string) ([]commitStatus, error) {
 	var statuses []commitStatus
-	total := 0
-	for page := 1; ; page++ {
-		var answer struct {
-			TotalCount int             `json:"total_count"`
-			Statuses   json.RawMessage `json:"statuses"`
+	err := c.forEachPage(ctx, commit+"/statuses", nil, "", func(item json.RawMessage) error {
+		var raw commitStatus
+		if err := json.Unmarshal(item, &raw); err != nil {
+			return fmt.Errorf("%w: не удалось разобрать commit status: %v", ErrUnavailable, err)
 		}
-		query := url.Values{"per_page": {strconv.Itoa(pageSize)}, "page": {strconv.Itoa(page)}}
-		if err := c.get(ctx, commit+"/status?"+query.Encode(), &answer); err != nil {
-			return nil, err
-		}
-		if answer.Statuses == nil {
-			return nil, fmt.Errorf("%w: не удалось разобрать ответ: в ответе нет поля %q", ErrUnavailable, "statuses")
-		}
-		var items []commitStatus
-		if err := json.Unmarshal(answer.Statuses, &items); err != nil {
-			return nil, fmt.Errorf("%w: не удалось разобрать ответ: %v", ErrUnavailable, err)
-		}
-		statuses = append(statuses, items...)
-		total = answer.TotalCount
-		if len(items) < pageSize {
-			break
-		}
-	}
-	if len(statuses) < total {
-		return nil, fmt.Errorf("%w: combined status %s: получено статусов %d из %d", ErrUnavailable, commit, len(statuses), total)
-	}
-	return statuses, nil
+		statuses = append(statuses, raw)
+		return nil
+	})
+	return statuses, err
 }
 
 // commitStatusCheck is the check a commit status reports: a pending status is a check in

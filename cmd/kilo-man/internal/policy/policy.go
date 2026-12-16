@@ -21,12 +21,14 @@ var ErrUnavailable = errors.New("недоступна")
 
 // ErrInvalid means the policy cannot be used as it is written: an unknown key, a value of the
 // wrong type, a required setting that is missing, a check of a source the coordinator does not
-// observe, or a function that is not implemented yet.
+// observe, a check of an application that names no application or names Actions, or a function
+// that is not implemented yet.
 var ErrInvalid = errors.New("недействительна")
 
 // sources are the sources of the required checks the adapter of GitHub observes: the jobs of
 // GitHub Actions and the checks of third-party applications, their check runs and commit
-// statuses.
+// statuses. A check of an application is bound to it by the key app, the slug of the
+// application.
 var sources = []string{github.SourceActions, github.SourceApp}
 
 // HumanFlags are the flags of the participation of the human in the order of the table of
@@ -39,9 +41,10 @@ var HumanFlags = []string{
 // keys are the keys of the file of the policy.
 var keys = []string{"automation", "human", "repo", "branches", "checks", "paths", "reviewer"}
 
-// Check is one required check of the target project with its source. It is the pair the
-// adapter of GitHub matches, github.Required, so the checks of a registered project reach the
-// adapter as the policy names them.
+// Check is one required check of the target project with its source and, for a check of an
+// application, the application it is bound to. It is what the adapter of GitHub matches,
+// github.Required, so the checks of a registered project reach the adapter as the policy
+// names them.
 type Check = github.Required
 
 // Policy is one version of the settings of a target project. Version is the SHA-256 of the
@@ -225,7 +228,8 @@ func branchesOf(path string, file map[string]json.RawMessage, p *Policy) error {
 	return nil
 }
 
-// checksOf reads the required checks with their sources: at least one, every name once.
+// checksOf reads the required checks with their sources: at least one, every name once. A
+// check of an application names the application it is bound to.
 func checksOf(path string, file map[string]json.RawMessage, p *Policy) error {
 	items := []json.RawMessage{}
 	if err := required(path, file, "checks", &items); err != nil {
@@ -240,7 +244,7 @@ func checksOf(path string, file map[string]json.RawMessage, p *Policy) error {
 			return err
 		}
 		for _, name := range sortedKeys(check) {
-			if name != "source" && name != "name" {
+			if name != "source" && name != "name" && name != "app" {
 				return invalid(path, "неизвестный ключ %q", fmt.Sprintf("checks[%d].%s", i, name))
 			}
 		}
@@ -257,6 +261,11 @@ func checksOf(path string, file map[string]json.RawMessage, p *Policy) error {
 				return err
 			}
 		}
+		if raw, ok := check["app"]; ok {
+			if err := value(path, fmt.Sprintf("checks[%d].app", i), raw, &one.App); err != nil {
+				return err
+			}
+		}
 		if one.Source = strings.TrimSpace(one.Source); !slices.Contains(sources, one.Source) {
 			return invalid(path, "ключ checks[%d].source: источник %q не наблюдается, ожидается %s",
 				i, one.Source, strings.Join(sources, " или "))
@@ -264,10 +273,34 @@ func checksOf(path string, file map[string]json.RawMessage, p *Policy) error {
 		if one.Name = strings.TrimSpace(one.Name); one.Name == "" {
 			return invalid(path, "ключ checks[%d].name: укажите имя проверки", i)
 		}
+		if err := applicationOf(path, i, &one); err != nil {
+			return err
+		}
 		if slices.Contains(p.CheckNames(), one.Name) {
 			return invalid(path, "ключ checks: проверка %q повторяется", one.Name)
 		}
 		p.Checks = append(p.Checks, one)
+	}
+	return nil
+}
+
+// applicationOf checks the application a check is bound to. A check of an application has to
+// name one: the adapter tells its reports from the reports of other applications and of
+// Actions by it. A job of Actions takes none, and the application github-actions would turn
+// the check into a job of Actions by another source.
+func applicationOf(path string, i int, check *Check) error {
+	const key = "ключ checks[%d].app: "
+	check.App = strings.TrimSpace(check.App)
+	switch {
+	case check.App != "" && check.Source != github.SourceApp:
+		return invalid(path, key+"приложение называется только для источника %s, а у проверки источник %s",
+			i, github.SourceApp, check.Source)
+	case check.Source == github.SourceApp && check.App == "":
+		return invalid(path, key+"у проверки источника %s не названо приложение; укажите slug приложения GitHub",
+			i, github.SourceApp)
+	case check.App == github.SourceActions:
+		return invalid(path, key+"приложение %q создаёт задания GitHub Actions; для них источник %s",
+			i, check.App, github.SourceActions)
 	}
 	return nil
 }
