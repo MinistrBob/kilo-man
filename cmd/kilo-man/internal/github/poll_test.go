@@ -94,7 +94,7 @@ func TestLabeledIssuesRefusesWhatCannotBeRead(t *testing.T) {
 		wantErr error
 	}{
 		{name: "item without identity", label: "status:ready", status: http.StatusOK,
-			body: `[{"number":7,"html_url":"u","labels":[]}]`, want: "неполный ответ", wantErr: ErrUnavailable},
+			body: `[{"number":7,"html_url":"u","labels":[]}]`, want: "неполный ответ", wantErr: ErrUnverifiable},
 		{name: "item of another shape", label: "status:ready", status: http.StatusOK, body: `[7]`,
 			want: "не удалось разобрать issue списка", wantErr: ErrUnavailable},
 		{name: "answer is an object", label: "status:ready", status: http.StatusOK, body: `{"message":"no"}`,
@@ -186,20 +186,27 @@ func TestIssueEventsReadsEveryPage(t *testing.T) {
 }
 
 // TestIssueEventsRefuseWhatCannotBeOrdered covers the events whose order cannot be read:
-// an event without identity, without a kind or without a time, and a time that does not
-// parse. The poll blocks the issue on such an answer instead of guessing.
+// an event without identity, without a kind or without a time, a time that does not parse,
+// and an event of a dependency that names no predecessor. The answer is ErrUnverifiable —
+// GitHub answered, and asking again would answer the same —, except for an answer of another
+// shape, which is ErrUnavailable. The poll blocks the issue on it instead of guessing.
 func TestIssueEventsRefuseWhatCannotBeOrdered(t *testing.T) {
 	for _, tc := range []struct {
 		name, body, want string
+		wantErr          error
 	}{
 		{name: "event without identity", body: `[{"event":"labeled","created_at":"2026-12-02T10:00:00Z"}]`,
-			want: "неполный ответ"},
+			want: "неполный ответ", wantErr: ErrUnverifiable},
 		{name: "event without kind", body: `[{"node_id":"LE_1","created_at":"2026-12-02T10:00:00Z"}]`,
-			want: "неполный ответ"},
-		{name: "event without time", body: `[{"node_id":"LE_1","event":"labeled"}]`, want: "неполный ответ"},
+			want: "неполный ответ", wantErr: ErrUnverifiable},
+		{name: "event without time", body: `[{"node_id":"LE_1","event":"labeled"}]`, want: "неполный ответ",
+			wantErr: ErrUnverifiable},
 		{name: "time does not parse", body: `[{"node_id":"LE_1","event":"labeled","created_at":"now"}]`,
-			want: "не удалось разобрать время события"},
-		{name: "answer is an object", body: `{"message":"no"}`, want: "не удалось разобрать ответ"},
+			want: "время события не разобралось", wantErr: ErrUnverifiable},
+		{name: "event of a dependency without the predecessor",
+			body: `[{"node_id":"BBAE_1","event":"blocked_by_removed","created_at":"2026-12-02T10:00:00Z"}]`,
+			want: "событие зависимости без предшественника", wantErr: ErrUnverifiable},
+		{name: "answer is an object", body: `{"message":"no"}`, want: "не удалось разобрать ответ", wantErr: ErrUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -208,13 +215,52 @@ func TestIssueEventsRefuseWhatCannotBeOrdered(t *testing.T) {
 			defer server.Close()
 
 			events, err := NewClient(server.URL, server.Client()).IssueEvents(context.Background(), "example/tp", 7)
-			if !errors.Is(err, ErrUnavailable) || events != nil {
-				t.Fatalf("IssueEvents() = %+v, %v; want nil и %v", events, err, ErrUnavailable)
+			if !errors.Is(err, tc.wantErr) || events != nil {
+				t.Fatalf("IssueEvents() = %+v, %v; want nil и %v", events, err, tc.wantErr)
+			}
+			if tc.wantErr == ErrUnverifiable && errors.Is(err, ErrUnavailable) {
+				t.Errorf("IssueEvents() error = %v; want не %v: GitHub ответил, неверен ответ", err, ErrUnavailable)
 			}
 			if !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "issue example/tp#7") {
 				t.Errorf("IssueEvents() error = %v; want причину %q с issue", err, tc.want)
 			}
 		})
+	}
+}
+
+// dependency is an event of the dependencies of an issue, as GitHub answers it: the kind, the
+// number of the predecessor and the time.
+func dependency(id int, kind string, predecessor int, at string) string {
+	return fmt.Sprintf(`{"id":%d,"node_id":"BBAE_%d","event":%q,"actor":{"login":"MinistrBob"},`+
+		`"blocked_by":{"number":%d,"title":"M2-03","state":"closed"},"created_at":%q}`, id, id, kind, predecessor, at)
+}
+
+// TestIssueEventsReadTheDependencies covers the events of the dependencies of an issue, in the
+// shape GitHub answered for #62 of the test project: the kind of the event, the predecessor it
+// is over and its time. An event of the dependencies of another issue on this one is read as
+// an event of its kind and no predecessor.
+func TestIssueEventsReadTheDependencies(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		answer(w, http.StatusOK, "["+eventItem(1, "milestoned", "MinistrBob", "", "2026-12-15T13:41:07Z")+`,`+
+			dependency(2, EventBlockedByAdded, 57, "2026-12-15T13:42:26Z")+`,`+
+			dependency(3, EventBlockedByAdded, 61, "2026-12-15T13:42:27Z")+`,`+
+			`{"id":4,"node_id":"BAE_4","event":"blocking_added","actor":{"login":"MinistrBob"},`+
+			`"blocking":{"number":65},"created_at":"2026-12-15T13:42:31Z"}]`)
+	}))
+	defer server.Close()
+
+	events, err := NewClient(server.URL, server.Client()).IssueEvents(context.Background(), "example/tp", 62)
+	if err != nil || len(events) != 4 {
+		t.Fatalf("IssueEvents() = %+v, %v; want четыре события", events, err)
+	}
+	at, _ := time.Parse(time.RFC3339, "2026-12-15T13:42:26Z")
+	want := Event{ID: "BBAE_2", Kind: EventBlockedByAdded, Actor: "MinistrBob", Subject: 57, At: at}
+	if events[1] != want {
+		t.Errorf("IssueEvents()[1] = %+v; want %+v", events[1], want)
+	}
+	if events[2].Kind != EventBlockedByAdded || events[2].Subject != 61 || events[0].Subject != 0 ||
+		events[3].Kind != "blocking_added" || events[3].Subject != 0 {
+		t.Errorf("IssueEvents() = %+v; want предшественники 57 и 61 в событиях зависимости и 0 в прочих", events)
 	}
 }
 
@@ -237,8 +283,9 @@ func TestIssueEventsRefuseTheNumberThatIsNotPositive(t *testing.T) {
 
 // TestIssueEventsRefuseTheAnswerOutOfOrder covers the order of the events: it is checked by
 // the time, not assumed by the position. An event dated earlier than the one before it — in
-// one page or on the page after the first — makes the answer incomplete, for the order could
-// not be read from it; events of one second stand in the order of GitHub.
+// one page or on the page after the first — makes the answer unverifiable, for the order could
+// not be read from it; events of one second stand in the order of GitHub. The error is
+// ErrUnverifiable and not ErrUnavailable: GitHub answered, and asking again answers the same.
 func TestIssueEventsRefuseTheAnswerOutOfOrder(t *testing.T) {
 	pages := make([]string, 0, pageSize)
 	for i := 1; i <= pageSize; i++ {
@@ -282,8 +329,8 @@ func TestIssueEventsRefuseTheAnswerOutOfOrder(t *testing.T) {
 				}
 				return
 			}
-			if !errors.Is(err, ErrUnavailable) || events != nil || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("IssueEvents() = %d событий, %v; want nil и %v с причиной %q", len(events), err, ErrUnavailable, tc.want)
+			if !errors.Is(err, ErrUnverifiable) || events != nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("IssueEvents() = %d событий, %v; want nil и %v с причиной %q", len(events), err, ErrUnverifiable, tc.want)
 			}
 		})
 	}
@@ -343,10 +390,14 @@ func TestBlockedByReadsThePredecessors(t *testing.T) {
 func TestBlockedByRefuseWhatCannotBeRead(t *testing.T) {
 	for _, tc := range []struct {
 		name, body, want string
+		wantErr          error
 	}{
-		{name: "predecessor without identity", body: `[{"number":59,"state":"open"}]`, want: "неполный ответ"},
-		{name: "predecessor without state", body: `[{"node_id":"I_59","number":59}]`, want: "неполный ответ"},
-		{name: "predecessor of another shape", body: `[59]`, want: "не удалось разобрать предшественник"},
+		{name: "predecessor without identity", body: `[{"number":59,"state":"open"}]`, want: "неполный ответ",
+			wantErr: ErrUnverifiable},
+		{name: "predecessor without state", body: `[{"node_id":"I_59","number":59}]`, want: "неполный ответ",
+			wantErr: ErrUnverifiable},
+		{name: "predecessor of another shape", body: `[59]`, want: "не удалось разобрать предшественник",
+			wantErr: ErrUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -355,8 +406,8 @@ func TestBlockedByRefuseWhatCannotBeRead(t *testing.T) {
 			defer server.Close()
 
 			blockers, err := NewClient(server.URL, server.Client()).BlockedBy(context.Background(), "example/tp", 65)
-			if !errors.Is(err, ErrUnavailable) || blockers != nil {
-				t.Fatalf("BlockedBy() = %+v, %v; want nil и %v", blockers, err, ErrUnavailable)
+			if !errors.Is(err, tc.wantErr) || blockers != nil {
+				t.Fatalf("BlockedBy() = %+v, %v; want nil и %v", blockers, err, tc.wantErr)
 			}
 			if !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "предшественники issue example/tp#65") {
 				t.Errorf("BlockedBy() error = %v; want причину %q с issue", err, tc.want)
@@ -480,7 +531,7 @@ func TestIssueLabelsRefuseWhatCannotBeRead(t *testing.T) {
 		wantErr          error
 	}{
 		{name: "label without a name", status: http.StatusOK, body: `[{"id":1,"color":"ededed"}]`,
-			want: "неполный ответ", wantErr: ErrUnavailable},
+			want: "неполный ответ", wantErr: ErrUnverifiable},
 		{name: "label of another shape", status: http.StatusOK, body: `["status:ready"]`,
 			want: "не удалось разобрать метку", wantErr: ErrUnavailable},
 		{name: "GitHub does not answer", status: http.StatusBadGateway, wantErr: ErrUnavailable},

@@ -16,23 +16,30 @@ const (
 	EventLabeled = "labeled"
 	// EventUnlabeled is the event of a label taken off the issue.
 	EventUnlabeled = "unlabeled"
+	// EventBlockedByAdded is the event of a predecessor put on the issue.
+	EventBlockedByAdded = "blocked_by_added"
+	// EventBlockedByRemoved is the event of a predecessor taken off the issue.
+	EventBlockedByRemoved = "blocked_by_removed"
 )
 
 // Event is one event of the history of an issue as GitHub keeps it. ID identifies it, Kind
 // is the name GitHub gives the event, Actor the login of the account that caused it, Label
-// the name of the label of an event about a label and At the time it happened.
+// the name of the label of an event about a label, Subject the number of the predecessor of
+// an event about the dependencies of the issue — 0 for the other events —, and At the time
+// it happened.
 type Event struct {
-	ID    string
-	Kind  string
-	Actor string
-	Label string
-	At    time.Time
+	ID      string
+	Kind    string
+	Actor   string
+	Label   string
+	Subject int
+	At      time.Time
 }
 
 // incomplete makes the answer of GitHub unusable: something the poll needs to check is
-// missing from it.
+// missing from it. GitHub answered; asking again would answer the same.
 func incomplete(what string) error {
-	return fmt.Errorf("%w: неполный ответ: %s", ErrUnavailable, what)
+	return fmt.Errorf("%w: неполный ответ: %s", ErrUnverifiable, what)
 }
 
 // listIssue reads one item of a list of issues, as GitHub answers it, and leaves a pull
@@ -119,8 +126,8 @@ func (c *Client) IssueLabels(ctx context.Context, repo string, number int) ([]st
 
 // IssueEvents lists the events of the issue number of the repository owner/name in the order
 // GitHub keeps them, oldest first, page by page. The order is checked, not assumed: the time
-// of an event that is earlier than the time of the one before it makes the answer incomplete,
-// as an event without an identity or without a time that parses does.
+// of an event that is earlier than the time of the one before it makes the answer
+// unverifiable, as an event without an identity or without a time that parses does.
 func (c *Client) IssueEvents(ctx context.Context, repo string, number int) ([]Event, error) {
 	if number <= 0 {
 		return nil, fmt.Errorf("%w: номер issue должен быть положительным, получен %d", ErrNotFound, number)
@@ -140,6 +147,9 @@ func (c *Client) IssueEvents(ctx context.Context, repo string, number int) ([]Ev
 			Label struct {
 				Name string `json:"name"`
 			} `json:"label"`
+			BlockedBy struct {
+				Number int `json:"number"`
+			} `json:"blocked_by"`
 			CreatedAt string `json:"created_at"`
 		}
 		if err := json.Unmarshal(item, &raw); err != nil {
@@ -148,11 +158,15 @@ func (c *Client) IssueEvents(ctx context.Context, repo string, number int) ([]Ev
 		if raw.ID == "" || raw.Event == "" || raw.CreatedAt == "" {
 			return incomplete("событие без идентичности, вида или времени")
 		}
+		if (raw.Event == EventBlockedByAdded || raw.Event == EventBlockedByRemoved) && raw.BlockedBy.Number < 1 {
+			return incomplete("событие зависимости без предшественника")
+		}
 		at, err := time.Parse(time.RFC3339, raw.CreatedAt)
 		if err != nil {
-			return fmt.Errorf("%w: не удалось разобрать время события: %v", ErrUnavailable, err)
+			return incomplete("время события не разобралось: " + raw.CreatedAt)
 		}
-		events = append(events, Event{ID: raw.ID, Kind: raw.Event, Actor: raw.Actor.Login, Label: raw.Label.Name, At: at})
+		events = append(events, Event{ID: raw.ID, Kind: raw.Event, Actor: raw.Actor.Login, Label: raw.Label.Name,
+			Subject: raw.BlockedBy.Number, At: at})
 		return nil
 	})
 	if err != nil {
@@ -161,7 +175,7 @@ func (c *Client) IssueEvents(ctx context.Context, repo string, number int) ([]Ev
 	for i := 1; i < len(events); i++ {
 		if events[i].At.Before(events[i-1].At) {
 			return nil, fmt.Errorf("события issue %s#%d: %w: неполный ответ: события идут не по времени — %s в %s раньше "+
-				"предыдущего в %s", repo, number, ErrUnavailable, events[i].Kind, events[i].At.Format(time.RFC3339),
+				"предыдущего в %s", repo, number, ErrUnverifiable, events[i].Kind, events[i].At.Format(time.RFC3339),
 				events[i-1].At.Format(time.RFC3339))
 		}
 	}

@@ -24,6 +24,12 @@ var ErrUnauthorized = errors.New("доступ к GitHub не разрешён")
 // ErrUnavailable means no usable answer came from GitHub.
 var ErrUnavailable = errors.New("GitHub недоступен")
 
+// ErrUnverifiable means that GitHub answered, but the answer does not let what was asked be
+// checked: an item of it lacks what the check needs or contradicts itself. Unlike
+// ErrUnavailable it is not a failure of the request: asking again answers the same, and the
+// caller decides what to do with the one item that cannot be checked.
+var ErrUnverifiable = errors.New("ответ GitHub не позволяет проверить")
+
 // Issue is one prepared issue with the identity SQLite uses. State is open or closed as
 // GitHub answers it, Author the login of the account that created the issue; both are empty
 // when the answer carries neither. UpdatedAt is the time GitHub names for the last change

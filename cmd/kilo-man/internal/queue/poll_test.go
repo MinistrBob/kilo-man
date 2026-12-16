@@ -48,6 +48,7 @@ type pollStandIn struct {
 	blockerReads  int
 	again         func(issue github.Issue) github.Issue
 	againBlockers func(blockers []github.Issue) []github.Issue
+	unreadable    map[int]error
 }
 
 func (s *pollStandIn) Issue(ctx context.Context, repo string, number int) (github.Issue, error) {
@@ -72,6 +73,9 @@ func (s *pollStandIn) LabeledIssues(_ context.Context, _ string, label string) (
 }
 
 func (s *pollStandIn) IssueEvents(_ context.Context, _ string, number int) ([]github.Event, error) {
+	if err := s.unreadable[number]; err != nil {
+		return nil, err
+	}
 	return s.events[number], s.eventsErr
 }
 
@@ -837,5 +841,126 @@ func TestReserveOfTheBackgroundPathHoldsTheVerifiedReading(t *testing.T) {
 	attempt, err := f.st.ActiveAttempt(ctx, reserved.Task)
 	if err != nil || attempt.IssueBody != "## Критерии приёмки" {
 		t.Errorf("ActiveAttempt() = %+v, %v; want попытка с проверенным телом", attempt, err)
+	}
+}
+
+// blockedBy is an event of the dependencies of an issue by its number: the predecessor was put
+// on the issue or taken off it.
+func blockedBy(id int, kind string, predecessor int, at time.Time) github.Event {
+	return github.Event{ID: fmt.Sprintf("BBAE_%d", id), Kind: kind, Actor: "MinistrBob", Subject: predecessor, At: at}
+}
+
+// TestPollRefusesTheDependenciesChangedAfterTheConfirmation covers remark 2 of the second
+// review of #107: a predecessor put on the issue or taken off it after the confirmation is a
+// change of the task without a new confirmation, read from the events and not from the time
+// of the change — the issue stays blocked even when that time did not move. The events of the
+// dependencies before the confirmation belong to the confirmed revision, a label put again
+// after the change confirms it, and an issue made to block another one did not change its own
+// dependencies.
+func TestPollRefusesTheDependenciesChangedAfterTheConfirmation(t *testing.T) {
+	later := putAt.Add(time.Hour)
+	for _, tc := range []struct {
+		name    string
+		events  []github.Event
+		changed time.Time
+		want    string
+		cause   string
+	}{
+		{name: "predecessor taken off after the label, the time of change the same", changed: putAt,
+			events: []github.Event{labeled(1, "MinistrBob", DefaultLabel, putAt),
+				blockedBy(2, github.EventBlockedByRemoved, 59, later)},
+			want: OutcomeBlocked, cause: "зависимости изменены после подтверждения"},
+		{name: "predecessor put on after the label, the time of change the same", changed: putAt,
+			events: []github.Event{labeled(1, "MinistrBob", DefaultLabel, putAt),
+				blockedBy(2, github.EventBlockedByAdded, 63, later)},
+			want: OutcomeBlocked, cause: "зависимости изменены после подтверждения"},
+		{name: "predecessor put on after the label, the time of change later", changed: later,
+			events: []github.Event{labeled(1, "MinistrBob", DefaultLabel, putAt),
+				blockedBy(2, github.EventBlockedByAdded, 63, later)},
+			want: OutcomeBlocked, cause: "добавлен предшественник #63"},
+		{name: "predecessor taken off after the label, the time of change later", changed: later,
+			events: []github.Event{labeled(1, "MinistrBob", DefaultLabel, putAt),
+				blockedBy(2, github.EventBlockedByRemoved, 59, later)},
+			want: OutcomeBlocked, cause: "снят предшественник #59"},
+		{name: "put on and taken off before the label", changed: putAt,
+			events: []github.Event{blockedBy(1, github.EventBlockedByAdded, 59, putAt.Add(-time.Hour)),
+				blockedBy(2, github.EventBlockedByRemoved, 59, putAt.Add(-time.Minute)),
+				labeled(3, "MinistrBob", DefaultLabel, putAt)},
+			want: OutcomeReserved},
+		{name: "taken off, then the label put again", changed: later.Add(time.Hour),
+			events: []github.Event{labeled(1, "MinistrBob", DefaultLabel, putAt),
+				blockedBy(2, github.EventBlockedByRemoved, 59, later),
+				unlabeled(3, "MinistrBob", DefaultLabel, later.Add(time.Minute)),
+				labeled(4, "MinistrBob", DefaultLabel, later.Add(time.Hour))},
+			want: OutcomeReserved},
+		{name: "the issue made to block another one, not its own dependency", changed: putAt,
+			events: []github.Event{labeled(1, "MinistrBob", DefaultLabel, putAt),
+				{ID: "BAE_2", Kind: "blocking_added", Actor: "MinistrBob", Subject: 65, At: later}},
+			want: OutcomeReserved},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, gh, _ := pollFixture(t)
+			gh.events[7], f.gh.updated, gh.listed[0].UpdatedAt = tc.events, tc.changed, tc.changed
+			report, err := pollOf(t, f, gh)
+			if err != nil || len(report.Outcomes) != 1 || report.Outcomes[0].State != tc.want ||
+				!strings.Contains(report.Outcomes[0].Reason, tc.cause) {
+				t.Fatalf("Poll() = %+v, %v; want issue 7 в состоянии %s с причиной %q", report, err, tc.want, tc.cause)
+			}
+			if tc.want == OutcomeReserved {
+				if tasks, _, _, _ := counts(t, f.db); tasks != 1 {
+					t.Errorf("задачи %d; want 1: события зависимостей до подтверждения не блокируют", tasks)
+				}
+				return
+			}
+			if tasks, attempts, _, slots := counts(t, f.db); tasks != 0 || attempts != 0 || slots != 0 {
+				t.Errorf("задачи %d, попытки %d, слоты %d; want 0, 0, 0: изменённые зависимости не выдаются", tasks, attempts, slots)
+			}
+			if input := inputOf(t, f, 7); input.State != store.InputBlocked || input.Revision != "" ||
+				!strings.Contains(input.Reason, tc.cause) {
+				t.Errorf("Input(7) = %+v; want заблокированный вход с причиной %q и без редакции", input, tc.cause)
+			}
+		})
+	}
+}
+
+// TestPollBlocksTheIssueWhoseHistoryCannotBeReadAndIssuesTheOthers covers the recommendation
+// of the second review of #107: an answer about the history that cannot be used — the events
+// out of order or an event without what the check needs — is ErrUnverifiable, and it blocks
+// that issue alone with the cause kept; the next issue of the list is issued. GitHub that
+// cannot be asked at all still stops the poll.
+func TestPollBlocksTheIssueWhoseHistoryCannotBeReadAndIssuesTheOthers(t *testing.T) {
+	for _, tc := range []struct {
+		name, answer, cause string
+	}{
+		{name: "events out of order", cause: "не по времени",
+			answer: "неполный ответ: события идут не по времени — labeled в 2026-12-16T15:00:00Z раньше предыдущего в 2026-12-16T16:00:00Z"},
+		{name: "event without a time", cause: "неполный ответ", answer: "неполный ответ: событие без идентичности, вида или времени"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, gh, _ := pollFixture(t)
+			gh.listedWithTheLabel(8)
+			gh.unreadable = map[int]error{7: fmt.Errorf("события issue example/tp#7: %w: %s", github.ErrUnverifiable, tc.answer)}
+			report, err := pollOf(t, f, gh)
+			if err != nil || len(report.Outcomes) != 2 {
+				t.Fatalf("Poll() = %+v, %v; want отчёт с двумя исходами: опрос не остановлен", report, err)
+			}
+			first, second := report.Outcomes[0], report.Outcomes[1]
+			if first.Number != 7 || first.State != OutcomeBlocked || !strings.Contains(first.Reason, tc.cause) ||
+				first.Task != 0 {
+				t.Errorf("Poll(), issue 7 = %+v; want заблокирована причиной %q", first, tc.cause)
+			}
+			if second.Number != 8 || second.State != OutcomeReserved || second.Slot == nil || *second.Slot != 1 {
+				t.Errorf("Poll(), issue 8 = %+v; want выдана в слоте 1: соседняя issue не пострадала", second)
+			}
+			if tasks, attempts, _, slots := counts(t, f.db); tasks != 1 || attempts != 1 || slots != 1 {
+				t.Errorf("задачи %d, попытки %d, слоты %d; want 1, 1, 1", tasks, attempts, slots)
+			}
+			if input := inputOf(t, f, 7); input.State != store.InputBlocked || !strings.Contains(input.Reason, tc.cause) {
+				t.Errorf("Input(7) = %+v; want заблокированный вход с причиной %q", input, tc.cause)
+			}
+			if issued := inputOf(t, f, 8); issued.State != store.InputReserved || issued.AttemptID != second.Attempt {
+				t.Errorf("Input(8) = %+v; want зарезервированный вход", issued)
+			}
+		})
 	}
 }

@@ -153,7 +153,8 @@ func pollIssue(ctx context.Context, st *store.Store, gh Source, project store.Pr
 		if unasked(err) {
 			return Outcome{}, err
 		}
-		return keep(store.InputBlocked, fmt.Sprintf("события issue %s#%d не прочитаны: %v", project.Name, issue.Number, err))
+		// GitHub answered, but the history cannot be read in order: this issue alone is blocked.
+		return keep(store.InputBlocked, fmt.Sprintf("историю issue %s#%d проверить нельзя: %v", project.Name, issue.Number, err))
 	}
 	trust, decision, reason := confirmation(events, label, settings)
 	if trust.ID != "" {
@@ -174,7 +175,7 @@ func pollIssue(ctx context.Context, st *store.Store, gh Source, project store.Pr
 		if unasked(err) {
 			return Outcome{}, err
 		}
-		return keep(store.InputBlocked, fmt.Sprintf("предшественники issue %s#%d не прочитаны: %v",
+		return keep(store.InputBlocked, fmt.Sprintf("предшественников issue %s#%d проверить нельзя: %v",
 			project.Name, issue.Number, err))
 	}
 	for _, blocker := range blockers {
@@ -217,8 +218,8 @@ func pollIssue(ctx context.Context, st *store.Store, gh Source, project store.Pr
 const (
 	// confirmed means the last event of the label confirms the issue.
 	confirmed = "confirmed"
-	// refused means the label does not confirm the issue: the author is not trusted or the
-	// event cannot be checked.
+	// refused means the label does not confirm the issue: the author is not trusted, the event
+	// cannot be checked, or the dependencies were changed after the confirmation.
 	refused = "refused"
 	// gone means the history shows the label taken off after it was put.
 	gone = "gone"
@@ -226,8 +227,13 @@ const (
 
 // confirmation reads the history of the issue for the label: the last event of the label put
 // on the issue is the confirmation, when it stands in the history, names an author among the
-// trusted initiators of the policy, and no taking off follows it. The reason tells why the
-// issue is not confirmed, or why the label is gone; both are empty when it is confirmed.
+// trusted initiators of the policy, and neither a taking off of the label nor a change of the
+// dependencies follows it. A predecessor put on the issue or taken off it after the
+// confirmation is a change of the task that no new confirmation covers; it is read from the
+// events and not from the time of the change, for GitHub does not name every change of the
+// dependencies in it. The events of the dependencies before the confirmation belong to the
+// confirmed revision. The reason tells why the issue is not confirmed, or why the label is
+// gone; both are empty when it is confirmed.
 func confirmation(events []github.Event, label string, settings policy.Policy) (github.Event, string, string) {
 	var trust github.Event
 	after := -1
@@ -249,12 +255,26 @@ func confirmation(events []github.Event, label string, settings policy.Policy) (
 			label, trust.Actor, settings.Path)
 	}
 	for _, event := range events[after:] {
-		if event.Kind == github.EventUnlabeled && event.Label == label {
+		const layout = "2006-01-02T15:04:05Z"
+		switch {
+		case event.Kind == github.EventUnlabeled && event.Label == label:
 			return github.Event{}, gone, fmt.Sprintf("метка %q снята до резерва: история issue показывает снятие после "+
 				"постановки, запуск отменён", label)
+		case event.Kind == github.EventBlockedByAdded:
+			return trust, refused, dependenciesChanged("добавлен предшественник", event, trust, label, layout)
+		case event.Kind == github.EventBlockedByRemoved:
+			return trust, refused, dependenciesChanged("снят предшественник", event, trust, label, layout)
 		}
 	}
 	return trust, confirmed, ""
+}
+
+// dependenciesChanged names the change of the dependencies after the confirmation: what was
+// done to which predecessor and when, against the time of the confirmation.
+func dependenciesChanged(what string, event, trust github.Event, label, layout string) string {
+	return fmt.Sprintf("зависимости изменены после подтверждения: после постановки метки %q в %s %s #%d в %s: "+
+		"правка зависимостей требует нового подтверждения — снимите и поставьте метку снова", label,
+		trust.At.UTC().Format(layout), what, event.Subject, event.At.UTC().Format(layout))
 }
 
 // unchanged reports why the revision of the task cannot be told from the one at the moment of
