@@ -132,9 +132,24 @@ type Event struct {
 	CreatedAt time.Time
 }
 
+// Question is the open notice of the attempt: what the owner is asked while the task waits for
+// the decision, the decisions the answer may choose, the version of the object the answer has to
+// name and the discussion where the owner answers.
+type Question struct {
+	ID         int64
+	Kind       string
+	Reason     string
+	Question   string
+	Options    []store.Option
+	Version    string
+	Discussion string
+	CreatedAt  time.Time
+}
+
 // Card is one task with its active attempt for the owner. Stage and SHA are last known while
 // Sync.LastKnown is set. MergeSHA is the commit GitHub named as the result of the merge, empty
-// until the merge is confirmed.
+// until the merge is confirmed. Question is the open notice of the wait for the decision, nil
+// while the task waits for none.
 type Card struct {
 	Sync       Sync
 	TaskID     int64
@@ -151,6 +166,7 @@ type Card struct {
 	Checks     []Observation
 	Events     []Event
 	Calls      []Run
+	Question   *Question
 }
 
 // Overview is the state of the project for the owner. Milestone is the active one: the
@@ -314,6 +330,17 @@ func (r *Reader) card(ctx context.Context, st *store.Store, taskID int64) (Card,
 			return Card{}, err
 		}
 		card.Calls = append(card.Calls, run)
+	}
+	// The task that waits for the decision of the owner shows what it is asked and where to
+	// answer: the open notice of the attempt, the latest one when there are several.
+	open, err := st.AttemptNotices(ctx, attempt.ID, store.NoticeOpen)
+	if err != nil {
+		return Card{}, err
+	}
+	if len(open) > 0 {
+		notice := open[len(open)-1]
+		card.Question = &Question{ID: notice.ID, Kind: notice.Kind, Reason: notice.Reason, Question: notice.Question,
+			Options: notice.Options, Version: notice.Version, Discussion: notice.Discussion, CreatedAt: notice.CreatedAt}
 	}
 	return card, nil
 }
