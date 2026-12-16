@@ -19,3 +19,28 @@
 Если грабли можно поймать механически — лучше добавить проверку в `make check`, а здесь оставить ссылку на неё.
 
 Developer указывает новую заметку в описании своего PR. При следующем планировании работ по этому компоненту planner добавляет ссылку в карту. Старые заметки без указания компонента можно привязать тем же способом, когда они понадобятся.
+
+## Заметки
+
+Каталог по файлам; новую заметку добавляют сюда одной строкой.
+
+- [app-checks-vs-actions-check-runs.md](app-checks-vs-actions-check-runs.md) — задание Actions и проверка приложения различаются по источнику.
+- [call-output-verdict.md](call-output-verdict.md) — полный вывод вызова читается как JSON-строки событий.
+- [coordinator-token.md](coordinator-token.md) — токен координатора: у агентов нет учётных данных КМ.
+- [exception-and-limited-retry.md](exception-and-limited-retry.md) — флаг `human.exception`, ограниченный повтор, смысл `approve` и `reject`, комментарии вызовов ролей.
+- [exec-shared-writer.md](exec-shared-writer.md) — один буфер на Stdout и Stderr теряет вывод.
+- [human-decision-answer-format.md](human-decision-answer-format.md) — строка решения и её разбор.
+- [make-only-shell.md](make-only-shell.md) — в сессии под КМ нет gofmt и rm.
+- [panel-entry-and-readonly-store.md](panel-entry-and-readonly-store.md) — панель открывает базу на каждый запрос.
+- [ready-label-poll.md](ready-label-poll.md) — правка тела issue после метки и сверка чтения перед резервом.
+- [recover-after-restart.md](recover-after-restart.md) — сверка остановок и прерванные вызовы.
+- [remark-outcome-by-stored-records.md](remark-outcome-by-stored-records.md) — исход замечаний по сохранённым записям.
+- [reserve-repeat-keeps-identifiers.md](reserve-repeat-keeps-identifiers.md) — повтор резервирования и ключи политики.
+- [review-without-verdict.md](review-without-verdict.md) — вызов reviewer без вердикта.
+- [role-prompt-outside-its-commands.md](role-prompt-outside-its-commands.md) — задание роли вышло за пределы её команд.
+- [runner-tests-parallel.md](runner-tests-parallel.md) — параллельные прогоны тестов runner.
+- [stopped-developer-without-pr.md](stopped-developer-without-pr.md) — таймаут ожидания PR и снимок диффа.
+- [unconfirmed-stop.md](unconfirmed-stop.md) — пустой поиск по /proc не подтверждает остановку.
+- [usage-text-after-merge.md](usage-text-after-merge.md) — слияние веток теряет команду из текста использования.
+- [versioned-migrations.md](versioned-migrations.md) — версионированные миграции.
+- [working-branch-with-slash.md](working-branch-with-slash.md) — рабочая ветка с «/» в имени.
