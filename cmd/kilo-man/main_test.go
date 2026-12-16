@@ -1591,7 +1591,7 @@ func TestConnectRegistersTheProjectWithItsPolicy(t *testing.T) {
 		result.Project.Name != "example/tp" || result.Project.PolicyPath != policyPath || result.Project.CreatedAt.IsZero() {
 		t.Errorf("project = %+v; want регистрация с идентичностью репозитория и путём к политике", result.Project)
 	}
-	if result.Policy == nil || result.Policy.Path != policyPath || result.Policy.Automation ||
+	if result.Policy == nil || result.Policy.Path != policyPath || result.Policy.Automation || result.Policy.AppChecks ||
 		len(result.Policy.Human) != len(policy.HumanFlags) || len(result.Policy.Version) != 64 {
 		t.Errorf("policy = %+v; want политика файла с automation = false, всеми флагами и версией", result.Policy)
 	}
@@ -1640,6 +1640,9 @@ func TestConnectRegistersTheProjectWithItsPolicy(t *testing.T) {
 		{"unknown key", withPolicy(`"repo"`, `"label": "status:ready", "repo"`), `неизвестный ключ "label"`},
 		{"wrong type", withPolicy(`"repo"`, `"automation": "no", "repo"`), "ключ automation: ожидается логическое значение"},
 		{"unimplemented function", withPolicy(`"repo"`, `"automation": true, "repo"`), "фоновая выдача не реализована"},
+		{"check of an application while their observation is off",
+			withPolicy(`"name": "check"}]`, `"name": "check"}, {"source": "github-app", "name": "GitGuardian", "app": "gitguardian"}]`),
+			"ключ app_checks: учёт проверок приложений выключен"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(root, "refused.json")
@@ -1851,9 +1854,11 @@ func TestRegisteredProjectTakesTheTrustedParametersFromThePolicy(t *testing.T) {
 }
 
 // TestRegisteredProjectObservesTheCheckOfAnApplicationFromThePolicy leads the admission of a
-// task of a registered project whose policy requires a check of an application next to a job
-// of Actions: the command asks GitHub for the workflow runs and for the check runs and the
-// commit statuses of the commit, and holds the merge by the name of the check nobody reported
+// task of a registered project through both values of the key app_checks. While the key is
+// off, the policy lists the job of Actions alone: the command asks GitHub for the workflow
+// runs and their jobs only, as in M2-01. With the key on, the policy requires a check of an
+// application next to the job: the command asks GitHub for the check runs and the commit
+// statuses of the commit too, and holds the merge by the name of the check nobody reported
 // while the job of Actions passed. The policy binds the check to the application: a check run
 // of the same name of another application and of Actions and a status of the same context of a
 // person and of Actions leave the hold. A report of the application takes it away.
@@ -1896,9 +1901,7 @@ func TestRegisteredProjectObservesTheCheckOfAnApplicationFromThePolicy(t *testin
 	defer server.Close()
 	t.Setenv(githubAPIEnv, server.URL)
 
-	policy := withPolicy(`"checks": [{"source": "github-actions", "name": "check"}]`,
-		`"checks": [{"source": "github-actions", "name": "check"}, {"source": "github-app", "name": "GitGuardian", "app": "gitguardian"}]`)
-	db, task, _ := registeredProject(t, root, policy)
+	db, task, policyPath := registeredProject(t, root, withPolicy(`"repo"`, `"app_checks": false, "repo"`))
 	id := strconv.FormatInt(task, 10)
 	before := attemptOf(t, db, task)
 	st, err := store.Open(db)
@@ -1936,6 +1939,39 @@ func TestRegisteredProjectObservesTheCheckOfAnApplicationFromThePolicy(t *testin
 		return ""
 	}
 
+	// ciRequests returns the requests of the observation of the CI, without the other requests
+	// of the admission.
+	ciRequests := func() string {
+		t.Helper()
+		var ci []string
+		for _, request := range remote.requests {
+			if strings.Contains(request, "/actions/runs") || strings.Contains(request, "/commits/") {
+				ci = append(ci, request)
+			}
+		}
+		return strings.Join(ci, "|")
+	}
+
+	// Ключ app_checks выключен, в списке только задание Actions: как в M2-01 — запуски и их
+	// задания, без check runs и commit statuses; задание прошло, ожидания обязательного CI нет.
+	remote.checkRuns = `{"total_count":0,"check_runs":[]}`
+	remote.statuses = `[]`
+	if reason := held(admit()); reason != "" {
+		t.Errorf("причина об удержании = %q; want задание Actions засчитано без проверок приложений", reason)
+	}
+	if got := ciRequests(); got != "GET /repos/example/tp/actions/runs?branch=feature%2F11-with-policy&event=pull_request&head_sha="+head+"&page=1&per_page=100|"+
+		"GET /repos/example/tp/actions/runs/1/jobs?page=1&per_page=100" {
+		t.Errorf("GitHub CI = %q; want запуски и задания Actions без check runs и статусов", got)
+	}
+	remote.requests = nil
+
+	// Ключ включён, проверка закреплена за приложением: команда перечитывает политику.
+	turnedOn := withPolicy(`"repo"`, `"app_checks": true, "repo"`)
+	turnedOn = strings.Replace(turnedOn, `"name": "check"}]`, `"name": "check"}, {"source": "github-app", "name": "GitGuardian", "app": "gitguardian"}]`, 1)
+	if err := os.WriteFile(policyPath, []byte(turnedOn), 0644); err != nil {
+		t.Fatal(err)
+	}
+
 	// Задание Actions прошло, проверку приложения никто не отчитал: ожидание по её имени.
 	remote.checkRuns = `{"total_count":0,"check_runs":[]}`
 	remote.statuses = `[]`
@@ -1946,13 +1982,7 @@ func TestRegisteredProjectObservesTheCheckOfAnApplicationFromThePolicy(t *testin
 		"GET /repos/example/tp/actions/runs/1/jobs?page=1&per_page=100|" +
 		"GET /repos/example/tp/commits/" + head + "/check-runs?page=1&per_page=100|" +
 		"GET /repos/example/tp/commits/" + head + "/statuses?page=1&per_page=100"
-	var ci []string
-	for _, request := range remote.requests {
-		if strings.Contains(request, "/actions/runs") || strings.Contains(request, "/commits/") {
-			ci = append(ci, request)
-		}
-	}
-	if got := strings.Join(ci, "|"); got != want {
+	if got := ciRequests(); got != want {
 		t.Errorf("GitHub CI = %q; want %q: запуски Actions, затем check runs и commit statuses коммита", got, want)
 	}
 
@@ -2018,6 +2048,10 @@ func TestPolicyThatCannotBeUsedBlocksTheNewActionsOfTheProject(t *testing.T) {
 		{"unknown key", withPolicy(`"repo"`, `"label": "status:ready", "repo"`), `неизвестный ключ "label"`},
 		{"wrong type", withPolicy(`"repo"`, `"automation": "no", "repo"`), "ключ automation: ожидается логическое значение"},
 		{"unimplemented function", withPolicy(`"repo"`, `"human": {"pr": false}, "repo"`), "ключ human.pr: собственное решение КМ"},
+		{"check of an application while their observation is off",
+			withPolicy(`"name": "check"}]`, `"name": "check"}, {"source": "github-app", "name": "GitGuardian", "app": "gitguardian"}]`),
+			`ключ app_checks: учёт проверок приложений выключен, а в списке есть проверка "GitGuardian"`},
+		{"app_checks of the wrong type", withPolicy(`"repo"`, `"app_checks": "yes", "repo"`), "ключ app_checks: ожидается логическое значение"},
 		{"another project", withPolicy(`"repo": "example/tp"`, `"repo": "example/other"`), "относится к ТП example/other"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
