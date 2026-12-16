@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/policy"
@@ -18,12 +20,48 @@ type IssueReader interface {
 	Issue(ctx context.Context, repo string, number int) (github.Issue, error)
 }
 
+// LabelReader reads the labels one issue carries at the moment of the request, as the adapter
+// of GitHub does.
+type LabelReader interface {
+	IssueLabels(ctx context.Context, repo string, number int) ([]string, error)
+}
+
+// PredecessorReader reads the issues an issue is blocked by, as the adapter of GitHub does.
+type PredecessorReader interface {
+	BlockedBy(ctx context.Context, repo string, number int) ([]github.Issue, error)
+}
+
+// ErrLabelRemoved means that the issue carried the label of the background path when the poll
+// took it and carries it no more at the reserve: the start is cancelled.
+var ErrLabelRemoved = errors.New("метка снята до резерва")
+
+// ErrInputChanged means that the issue of the background path or its predecessors changed
+// between the reading the poll verified and the reading right before the reserve: the change
+// needs a new confirmation, and nothing is reserved.
+var ErrInputChanged = errors.New("вход изменился после проверки")
+
+// Checked is the issue of the background path as the poll verified it: the body it read, the
+// event that confirmed the issue and the predecessors it found, all at one reading. With it
+// the reserve reads the issue and the predecessors again and issues only what stands as
+// verified.
+type Checked struct {
+	Body     string
+	EventID  string
+	EventAt  time.Time
+	Blockers []github.Issue
+}
+
 // Input selects the assignment: the registered project by its name owner/name, the number of
-// its issue and the common limit of the simultaneously running agents.
+// its issue and the common limit of the simultaneously running agents. Label is the label of
+// the background path, empty for the command of the command line: with a label the issue has
+// to carry it right before the reserve, or the start is cancelled. Checked belongs to the
+// background path too: the reserve compares its own reading with it.
 type Input struct {
 	Project string
 	Issue   int
 	Slots   int
+	Label   string
+	Checked *Checked
 }
 
 // Reservation is the result of one reserve: the identifiers the work of the issue goes by.
@@ -40,11 +78,16 @@ type Reservation struct {
 // and reserves the task and a slot in one transaction. The accepted revision of the spec from
 // the policy is checked against the local clone before GitHub is asked, as the connection
 // does; the issue must belong to the registered repository, be open and be written by a
-// trusted initiator of the policy. A refusal names its cause and reserves nothing, and a busy
-// slot leaves no partial reservation. When the task has an active attempt already — a
-// repeated command or a race with the background poll —, the identifiers of that attempt are
-// returned: no second attempt is created, and the slot is reported as absent when the attempt
-// released it for a wait.
+// trusted initiator of the policy. With the label of the background path the issue has to
+// carry the label at the reserve, as change 001 says; when it carries it no more, the start
+// is cancelled with ErrLabelRemoved — unless the task has an active attempt already, which
+// the label no longer concerns. With Checked the reserve reads the issue and its predecessors
+// again and refuses with ErrInputChanged what differs from the verified reading, so that the
+// attempt keeps exactly the body that was confirmed. A refusal names its cause and reserves
+// nothing, and a busy slot leaves no partial reservation. When the task has an active attempt
+// already — a repeated command or a race with the background poll —, the identifiers of that
+// attempt are returned: no second attempt is created, and the slot is reported as absent when
+// the attempt released it for a wait.
 func Reserve(ctx context.Context, st *store.Store, gh IssueReader, in Input) (Reservation, error) {
 	if in.Issue <= 0 {
 		return Reservation{}, fmt.Errorf("%w: номер issue должен быть положительным, получен %d", store.ErrInvalid, in.Issue)
@@ -52,44 +95,35 @@ func Reserve(ctx context.Context, st *store.Store, gh IssueReader, in Input) (Re
 	if in.Slots < 1 {
 		return Reservation{}, fmt.Errorf("%w: предел слотов должен быть положительным, получен %d", store.ErrInvalid, in.Slots)
 	}
-	project, err := st.ProjectByName(ctx, in.Project)
+	project, settings, err := prepare(ctx, st, in.Project)
 	if err != nil {
-		return Reservation{}, err
-	}
-	settings, err := policy.LoadRegistered(project.PolicyPath, project.Name)
-	if err != nil {
-		return Reservation{}, err
-	}
-	if settings.Spec == nil {
-		return Reservation{}, fmt.Errorf("политика %s не называет принятую редакцию ТЗ (ключ spec): issue ТП %s не выдаётся",
-			settings.Path, project.Name)
-	}
-	if len(settings.Initiators) == 0 {
-		return Reservation{}, fmt.Errorf("политика %s не называет доверенных инициаторов (ключ initiators): issue ТП %s не выдаётся",
-			settings.Path, project.Name)
-	}
-	if _, err := projectspec.Check(settings.Spec.Repo, settings.Spec.Path, settings.Spec.Ref, settings.Spec.Accepted); err != nil {
 		return Reservation{}, err
 	}
 	issue, err := gh.Issue(ctx, project.Name, in.Issue)
 	if err != nil {
 		return Reservation{}, err
 	}
-	if issue.RepoID != project.RepoID {
-		return Reservation{}, fmt.Errorf("issue %s#%d относится к репозиторию %s, а за ТП %s в базе зарегистрирован %s",
-			project.Name, in.Issue, issue.RepoID, project.Name, project.RepoID)
+	if err := admitted(project, settings, issue); err != nil {
+		return Reservation{}, err
 	}
-	if issue.State != "open" {
-		return Reservation{}, fmt.Errorf("issue %s#%d не открыта: состояние %q, а выдаётся только открытая issue",
-			project.Name, in.Issue, issue.State)
+	if in.Label != "" {
+		if err := labelStands(ctx, gh, project.Name, issue.Number, in.Label); err != nil {
+			if !errors.Is(err, ErrLabelRemoved) {
+				return Reservation{}, err
+			}
+			// After a reserve the label is no longer needed: the active attempt keeps running.
+			if task, taskErr := st.Task(ctx, issue.RepoID, issue.IssueID); taskErr == nil {
+				if _, attemptErr := st.ActiveAttempt(ctx, task.ID); attemptErr == nil {
+					return active(ctx, st, issue)
+				}
+			}
+			return Reservation{}, err
+		}
 	}
-	if issue.Author == "" {
-		return Reservation{}, fmt.Errorf("issue %s#%d: ответ GitHub не называет автора, полномочия инициатора не проверить",
-			project.Name, in.Issue)
-	}
-	if !settings.Initiates(issue.Author) {
-		return Reservation{}, fmt.Errorf("issue %s#%d: автор %q не входит в доверенные инициаторы политики %s",
-			project.Name, in.Issue, issue.Author, settings.Path)
+	if in.Checked != nil {
+		if err := stands(ctx, st, gh, project.Name, issue, *in.Checked); err != nil {
+			return Reservation{}, err
+		}
 	}
 	reserved, err := st.Reserve(ctx, issue, in.Slots)
 	if errors.Is(err, store.ErrAttemptActive) {
@@ -100,6 +134,173 @@ func Reserve(ctx context.Context, st *store.Store, gh IssueReader, in Input) (Re
 	}
 	slot := reserved.Slot.Number
 	return Reservation{Task: reserved.Task.ID, Attempt: reserved.Attempt.ID, Slot: &slot}, nil
+}
+
+// prepare reads the registered project by its name owner/name and its policy, and refuses a
+// policy that cannot issue: one without the accepted revision of the spec, without trusted
+// initiators or with a revision that is not the one of the local clone.
+func prepare(ctx context.Context, st *store.Store, name string) (store.Project, policy.Policy, error) {
+	project, err := st.ProjectByName(ctx, name)
+	if err != nil {
+		return store.Project{}, policy.Policy{}, err
+	}
+	settings, err := policy.LoadRegistered(project.PolicyPath, project.Name)
+	if err != nil {
+		return store.Project{}, policy.Policy{}, err
+	}
+	if settings.Spec == nil {
+		return store.Project{}, policy.Policy{}, fmt.Errorf("политика %s не называет принятую редакцию ТЗ (ключ spec): issue ТП %s не выдаётся",
+			settings.Path, project.Name)
+	}
+	if len(settings.Initiators) == 0 {
+		return store.Project{}, policy.Policy{}, fmt.Errorf("политика %s не называет доверенных инициаторов (ключ initiators): issue ТП %s не выдаётся",
+			settings.Path, project.Name)
+	}
+	if _, err := projectspec.Check(settings.Spec.Repo, settings.Spec.Path, settings.Spec.Ref, settings.Spec.Accepted); err != nil {
+		return store.Project{}, policy.Policy{}, err
+	}
+	return project, settings, nil
+}
+
+// admitted refuses the issue the registered project does not issue: one of another repository,
+// a closed one, one without an author or one whose author is not a trusted initiator of the
+// policy.
+func admitted(project store.Project, settings policy.Policy, issue github.Issue) error {
+	if issue.RepoID != project.RepoID {
+		return fmt.Errorf("issue %s#%d относится к репозиторию %s, а за ТП %s в базе зарегистрирован %s",
+			project.Name, issue.Number, issue.RepoID, project.Name, project.RepoID)
+	}
+	if issue.State != "open" {
+		return fmt.Errorf("issue %s#%d не открыта: состояние %q, а выдаётся только открытая issue",
+			project.Name, issue.Number, issue.State)
+	}
+	if issue.Author == "" {
+		return fmt.Errorf("issue %s#%d: ответ GitHub не называет автора, полномочия инициатора не проверить",
+			project.Name, issue.Number)
+	}
+	if !settings.Initiates(issue.Author) {
+		return fmt.Errorf("issue %s#%d: автор %q не входит в доверенные инициаторы политики %s",
+			project.Name, issue.Number, issue.Author, settings.Path)
+	}
+	return nil
+}
+
+// labelStands reads the labels of the issue right before the reserve and refuses with
+// ErrLabelRemoved when the label is not among them. A list that could not be read is an
+// error of GitHub, not a removed label: the two are not confused.
+func labelStands(ctx context.Context, gh IssueReader, repo string, number int, label string) error {
+	reader, ok := gh.(LabelReader)
+	if !ok {
+		return fmt.Errorf("issue %s#%d: адаптер не читает метки, наличие метки %q перед резервом не проверить",
+			repo, number, label)
+	}
+	labels, err := reader.IssueLabels(ctx, repo, number)
+	if err != nil {
+		return fmt.Errorf("issue %s#%d: метка %q перед резервом не прочитана: %w", repo, number, label, err)
+	}
+	if !github.HasLabel(labels, label) {
+		return fmt.Errorf("%w: issue %s#%d в списке с меткой %q, а при повторной проверке перед резервом её нет: запуск отменён",
+			ErrLabelRemoved, repo, number, label)
+	}
+	return nil
+}
+
+// stands compares the reading of the issue and of its predecessors right before the reserve
+// with the one the poll verified, and refuses with ErrInputChanged what does not stand as
+// verified: an issue changed after the confirmation — by its time of change or by its body,
+// which tells a change in the very second of the label apart —, a list of predecessors that
+// grew or shrank, or a predecessor that stands in the way now. A list that could not be read
+// is an error of GitHub, not a change.
+func stands(ctx context.Context, st *store.Store, gh IssueReader, repo string, issue github.Issue, checked Checked) error {
+	if reason := unchanged(issue, github.Event{ID: checked.EventID, At: checked.EventAt}); reason != "" {
+		return fmt.Errorf("%w: %s", ErrInputChanged, reason)
+	}
+	if issue.Body != checked.Body {
+		return fmt.Errorf("%w: тело issue %s#%d изменилось после проверки входа: правка задания после доверенного события требует "+
+			"нового подтверждения — снимите и поставьте метку снова", ErrInputChanged, repo, issue.Number)
+	}
+	reader, ok := gh.(PredecessorReader)
+	if !ok {
+		return fmt.Errorf("issue %s#%d: адаптер не читает предшественников, список предшественников перед резервом не проверить",
+			repo, issue.Number)
+	}
+	blockers, err := reader.BlockedBy(ctx, repo, issue.Number)
+	if err != nil {
+		return fmt.Errorf("issue %s#%d: предшественники перед резервом не прочитаны: %w", repo, issue.Number, err)
+	}
+	if reason := sameBlockers(checked.Blockers, blockers); reason != "" {
+		return fmt.Errorf("%w: %s", ErrInputChanged, reason)
+	}
+	for _, blocker := range blockers {
+		if reason := predecessorStands(ctx, st, blocker); reason != "" {
+			return fmt.Errorf("%w: %s", ErrInputChanged, reason)
+		}
+	}
+	return nil
+}
+
+// sameBlockers reports why the lists of predecessors differ, by the identity of the repository
+// and of each predecessor, or empty when they name the same ones. The order of GitHub does not
+// matter; a predecessor that appeared or disappeared does.
+func sameBlockers(verified, read []github.Issue) string {
+	names := make(map[string]bool, len(verified))
+	for _, blocker := range verified {
+		names[blocker.RepoID+"/"+blocker.IssueID] = true
+	}
+	same := len(verified) == len(read)
+	for _, blocker := range read {
+		if !names[blocker.RepoID+"/"+blocker.IssueID] {
+			same = false
+		}
+	}
+	if same {
+		return ""
+	}
+	return fmt.Sprintf("список предшественников изменился после проверки входа: был %s, стал %s: "+
+		"правка зависимостей требует нового подтверждения — снимите и поставьте метку снова",
+		listOf(verified), listOf(read))
+}
+
+// listOf names the predecessors of a list by their numbers, or the empty list.
+func listOf(blockers []github.Issue) string {
+	switch len(blockers) {
+	case 0:
+		return "пуст"
+	case 1:
+		return fmt.Sprintf("#%d", blockers[0].Number)
+	}
+	numbers := make([]string, 0, len(blockers))
+	for _, blocker := range blockers {
+		numbers = append(numbers, fmt.Sprintf("#%d", blocker.Number))
+	}
+	return strings.Join(numbers, ", ")
+}
+
+// predecessorStands reports why a predecessor of the issue still stands in the way, or empty
+// when it does not: an open predecessor, one whose state GitHub does not name, or a closed one
+// whose result the coordinator has not confirmed — its attempt is active and has not reached
+// the stage done with the commit of the merge.
+func predecessorStands(ctx context.Context, st *store.Store, blocker github.Issue) string {
+	switch blocker.State {
+	case "open":
+		return fmt.Sprintf("активный предшественник #%d", blocker.Number)
+	case "closed":
+	default:
+		return fmt.Sprintf("состояние предшественника #%d не названо", blocker.Number)
+	}
+	if blocker.RepoID == "" || blocker.IssueID == "" {
+		return ""
+	}
+	task, err := st.Task(ctx, blocker.RepoID, blocker.IssueID)
+	if err != nil {
+		return ""
+	}
+	attempt, err := st.ActiveAttempt(ctx, task.ID)
+	if err != nil || attempt.Stage == store.StageDone && attempt.MergeSHA != "" {
+		return ""
+	}
+	return fmt.Sprintf("предшественник #%d закрыт, но результат не подтверждён: попытка в стадии %s",
+		blocker.Number, attempt.Stage)
 }
 
 // active returns the identifiers of the active attempt of the issue and of the slot it holds,
