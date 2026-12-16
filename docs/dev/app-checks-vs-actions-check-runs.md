@@ -2,9 +2,9 @@
 
 Компоненты и пути: адаптер GitHub — `cmd/kilo-man/internal/github/checks.go` (`RequiredChecks`,
 `appChecks`, `commitStatuses`, `commitStatus.app`, `commitStatusCheck`); политика —
-`cmd/kilo-man/internal/policy/policy.go` (`sources`, `checksOf`, `applicationOf`, `Check`);
-CLI — `cmd/kilo-man/main.go` (`requiredChecks`, `governed.take`); диспетчер —
-`cmd/kilo-man/internal/dispatch/dispatch.go` (`Config.Checks`, `GitHub`).
+`cmd/kilo-man/internal/policy/policy.go` (`sources`, `parse`, `checksOf`, `applicationOf`,
+`Check`, `Policy.AppChecks`); CLI — `cmd/kilo-man/main.go` (`requiredChecks`, `governed.take`);
+диспетчер — `cmd/kilo-man/internal/dispatch/dispatch.go` (`Config.Checks`, `GitHub`).
 
 ## Что случилось
 
@@ -107,6 +107,46 @@ status — за любым создателем (раунд 1 ревью #94, п
 7. Наблюдение `Check` (результат для диспетчера) приложение не переносит: источник и имя
    обязательной проверки приходят из политики, формат наблюдения не менялся.
 
+## Учёт проверок приложений включается явно (#102)
+
+Владелец ТП решает ключом политики `app_checks`, учитывать ли проверки сторонних приложений.
+Ключ логический, по умолчанию «нет»: опущенный ключ равен `false`. Пока он «нет», наблюдается
+только то, что приходит заданиями GitHub Actions, — как в M2-01: запросов к
+`commits/{sha}/check-runs` и `commits/{sha}/statuses` нет, даже если приложение что-то отчитало.
+
+«Нет» — в списке проверок только задания Actions, ключ опущен или равен `false`:
+
+```json
+"checks": [{"source": "github-actions", "name": "check"}]
+```
+
+«Да» — проверка приложения закреплена за приложением (ключ `app`, M2-13) и ключ включён:
+
+```json
+"app_checks": true,
+"checks": [{"source": "github-actions", "name": "check"},
+           {"source": "github-app", "name": "GitGuardian", "app": "gitguardian"}]
+```
+
+1. Проверка `github-app` в списке при выключенном ключе — политика недействительна (`ErrInvalid`),
+   а не молчаливый пропуск: список настроен, но его никто не читает. Причина называет путь, ключ
+   и проверку: `политика <путь>: недействительна: ключ app_checks: учёт проверок приложений
+   выключен, а в списке есть проверка "GitGuardian" источника github-app (checks[1]); включите
+   "app_checks": true или уберите проверку из checks`. Ошибка видна до первого действия: `connect`
+   и команды диспетчера читают политику до обращения к GitHub.
+2. Ключ иного типа — строка, число, `null` — `ErrInvalid`: `ключ app_checks: ожидается
+   логическое значение, а в файле строка`.
+3. Ключ `true` без проверки `github-app` в списке — действительная политика: наблюдать нечего.
+   Убрать проверку приложения на время можно одним элементом списка, не трогая ключ.
+4. Ключ знает только политика (`parse` читает его, `checksOf` сверяет со списком). Адаптер
+   (`RequiredChecks`) ключа не получает и по-прежнему идёт к check runs и статусам, когда в
+   списке есть `github-app`: до адаптера такая проверка доходит только при включённом ключе.
+   Допуск к мержу (M2-09) читает список проверок политики, а ключ не определяет.
+5. Сам элемент списка проверяется до сверки с ключом: у `{"source": "github-app", "name": "x"}`
+   без `app` при выключенном ключе причина — про `checks[0].app`, а не про `app_checks`.
+6. Прежние тесты с проверкой `github-app` в политике после введения ключа падают с причиной
+   про `app_checks`: им нужен `"app_checks": true`, ослаблять проверку ключа ради них не нужно.
+
 ## Проверка
 
 `TestRequiredChecks` (случаи «a job of Actions listed as a check run is not the check
@@ -125,3 +165,13 @@ without an application», «… bound to Actions», «application next to a job 
 `TestLoadKeepsTheSourceOfEveryCheck`, `TestTheChecksOfAnApplicationReachTheAdapterWithTheirSource`
 (`dispatch_test.go`), `TestRegisteredProjectObservesTheCheckOfAnApplicationFromThePolicy`
 (`main_test.go`).
+
+Ключ `app_checks` (#102): `TestLoadTurnsTheChecksOfApplicationsOnByTheKey`,
+`TestLoadRefusesWhatCannotBeUsed` («app_checks of the wrong type», «app_checks a number»,
+«app_checks missing its value»), `TestLoadReturnsTheManualDefaultsForTheFlagsThatAreAbsent`
+(`policy_test.go`); `TestRegisteredProjectObservesTheCheckOfAnApplicationFromThePolicy` —
+первая фаза с выключенным ключом: только запуски и задания Actions,
+`TestPolicyThatCannotBeUsedBlocksTheNewActionsOfTheProject` («check of an application while
+their observation is off», «app_checks of the wrong type»),
+`TestConnectRegistersTheProjectWithItsPolicy` («check of an application while their observation
+is off») (`main_test.go`).

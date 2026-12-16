@@ -20,9 +20,18 @@ const manual = `{
 	"reviewer": "reviewer-bot"
 }`
 
+// guard replaces the closing bracket of the list of checks of the manual policy with a check
+// of an application bound to its application, next to the job of Actions.
+const guard = `, {"source": "github-app", "name": "GitGuardian", "app": "gitguardian"}]`
+
 // edit replaces old in the manual policy, so that every case differs from it in one place.
 func edit(old, new string) string {
 	return strings.Replace(manual, old, new, 1)
+}
+
+// withKey adds the key app_checks with the value to the policy, next to the key repo.
+func withKey(content, value string) string {
+	return strings.Replace(content, `"repo"`, `"app_checks": `+value+`, "repo"`, 1)
 }
 
 func write(t *testing.T, name, content string) string {
@@ -39,7 +48,7 @@ func TestLoadReturnsTheManualDefaultsForTheFlagsThatAreAbsent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if loaded.Automation || loaded.Repo != "example/tp" || loaded.Working != "origin/develop" ||
+	if loaded.Automation || loaded.AppChecks || loaded.Repo != "example/tp" || loaded.Working != "origin/develop" ||
 		loaded.Release != "main" || loaded.Reviewer != "reviewer-bot" ||
 		len(loaded.Checks) != 1 || loaded.Checks[0] != (Check{Source: github.SourceActions, Name: "check"}) ||
 		len(loaded.Paths) != 1 || loaded.Paths[0] != "cmd/kilo-man" {
@@ -59,9 +68,9 @@ func TestLoadReturnsTheManualDefaultsForTheFlagsThatAreAbsent(t *testing.T) {
 
 	// Названные явно умолчания читаются так же, пути без завершающей косой черты — тот же путь.
 	explicit := edit(`"repo": "example/tp"`,
-		`"automation": false, "human": {"pr": true}, "repo": "example/tp"`)
+		`"automation": false, "app_checks": false, "human": {"pr": true}, "repo": "example/tp"`)
 	loaded, err = Load(write(t, "explicit.json", explicit))
-	if err != nil || loaded.Automation || !sameHuman(loaded.Human) {
+	if err != nil || loaded.Automation || loaded.AppChecks || !sameHuman(loaded.Human) {
 		t.Errorf("Load() явных умолчаний = %+v, %v; want те же флаги", loaded, err)
 	}
 }
@@ -94,6 +103,12 @@ func TestLoadRefusesWhatCannotBeUsed(t *testing.T) {
 			"ключ automation: ожидается логическое значение, а в файле строка"},
 		{"automation missing its value", edit(`"repo"`, `"automation": null, "repo"`),
 			"ключ automation: ожидается логическое значение, а в файле null"},
+		{"app_checks of the wrong type", edit(`"repo"`, `"app_checks": "yes", "repo"`),
+			"ключ app_checks: ожидается логическое значение, а в файле строка"},
+		{"app_checks a number", edit(`"repo"`, `"app_checks": 1, "repo"`),
+			"ключ app_checks: ожидается логическое значение, а в файле число"},
+		{"app_checks missing its value", edit(`"repo"`, `"app_checks": null, "repo"`),
+			"ключ app_checks: ожидается логическое значение, а в файле null"},
 		{"human of the wrong type", edit(`"repo"`, `"human": true, "repo"`),
 			"ключ human: ожидается объект, а в файле логическое значение"},
 		{"human flag of the wrong type", edit(`"repo"`, `"human": {"pr": "true"}, "repo"`),
@@ -165,8 +180,8 @@ func TestLoadKeepsTheSourceOfEveryCheck(t *testing.T) {
 	// A check of an application is loaded with its source and the application it is bound to,
 	// next to a job of Actions; the names stay the same list for the command line, the source
 	// and the application are kept for the adapter.
-	content := edit(`"checks": [{"source": "github-actions", "name": "check"}]`,
-		`"checks": [{"source": "github-actions", "name": "check"}, {"source": "github-app", "name": "GitGuardian", "app": "gitguardian"}]`)
+	// The observation of the checks of the applications is turned on by the key app_checks.
+	content := withKey(edit(`"name": "check"}]`, `"name": "check"}`+guard), "true")
 	loaded, err := Load(write(t, "policy.json", content))
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
@@ -188,6 +203,47 @@ func TestLoadKeepsTheSourceOfEveryCheck(t *testing.T) {
 	other, err := Load(write(t, "other.json", strings.Replace(content, `"app": "gitguardian"`, `"app": "codecov"`, 1)))
 	if err != nil || other.Version == loaded.Version {
 		t.Errorf("Load() с другим приложением: версия %q, %v; want отличная от %q", other.Version, err, loaded.Version)
+	}
+}
+
+// TestLoadTurnsTheChecksOfApplicationsOnByTheKey covers the key app_checks. Without it the
+// checks of the applications are not observed, so a policy that lists one is refused with the
+// key and the cause instead of skipping the check in silence; with it on the check is loaded
+// with its application and the jobs of Actions stay as they were. A policy without a check of
+// an application is read the same way with the key on and without it.
+func TestLoadTurnsTheChecksOfApplicationsOnByTheKey(t *testing.T) {
+	actions := []github.Required{{Source: github.SourceActions, Name: "check"}}
+	withGuard := []github.Required{{Source: github.SourceActions, Name: "check"},
+		{Source: github.SourceApp, App: "gitguardian", Name: "GitGuardian"}}
+	const off = `ключ app_checks: учёт проверок приложений выключен, а в списке есть проверка "GitGuardian"`
+	for _, tc := range []struct {
+		name, content, refused string
+		wantOn                 bool
+		want                   []github.Required
+	}{
+		{"key missing, jobs of Actions alone", manual, "", false, actions},
+		{"key off, jobs of Actions alone", withKey(manual, "false"), "", false, actions},
+		{"key on, jobs of Actions alone", withKey(manual, "true"), "", true, actions},
+		{"key on, check of an application", withKey(edit(`"name": "check"}]`, `"name": "check"}`+guard), "true"),
+			"", true, withGuard},
+		{"key missing, check of an application", edit(`"name": "check"}]`, `"name": "check"}`+guard), off, false, nil},
+		{"key off, check of an application", withKey(edit(`"name": "check"}]`, `"name": "check"}`+guard), "false"),
+			off, false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := write(t, "policy.json", tc.content)
+			loaded, err := Load(path)
+			if tc.refused == "" {
+				if err != nil || loaded.AppChecks != tc.wantOn || !reflect.DeepEqual(loaded.Checks, tc.want) {
+					t.Errorf("Load() = %+v, %v; want app_checks = %t и проверки %+v", loaded, err, tc.wantOn, tc.want)
+				}
+				return
+			}
+			if !errors.Is(err, ErrInvalid) || !reflect.ValueOf(loaded).IsZero() || !strings.Contains(err.Error(), path) ||
+				!strings.Contains(err.Error(), tc.refused) {
+				t.Errorf("Load() = %+v, %v; want пустая политика, %v, путь %s и причину %q", loaded, err, ErrInvalid, path, tc.refused)
+			}
+		})
 	}
 }
 

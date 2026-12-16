@@ -21,14 +21,15 @@ var ErrUnavailable = errors.New("недоступна")
 
 // ErrInvalid means the policy cannot be used as it is written: an unknown key, a value of the
 // wrong type, a required setting that is missing, a check of a source the coordinator does not
-// observe, a check of an application that names no application or names Actions, or a function
-// that is not implemented yet.
+// observe, a check of an application that names no application or names Actions, a check of an
+// application that is listed while their observation is off, or a function that is not
+// implemented yet.
 var ErrInvalid = errors.New("недействительна")
 
 // sources are the sources of the required checks the adapter of GitHub observes: the jobs of
 // GitHub Actions and the checks of third-party applications, their check runs and commit
 // statuses. A check of an application is bound to it by the key app, the slug of the
-// application.
+// application, and is observed only when the key app_checks is on.
 var sources = []string{github.SourceActions, github.SourceApp}
 
 // HumanFlags are the flags of the participation of the human in the order of the table of
@@ -39,7 +40,7 @@ var HumanFlags = []string{
 }
 
 // keys are the keys of the file of the policy.
-var keys = []string{"automation", "human", "repo", "branches", "checks", "paths", "reviewer"}
+var keys = []string{"automation", "app_checks", "human", "repo", "branches", "checks", "paths", "reviewer"}
 
 // Check is one required check of the target project with its source and, for a check of an
 // application, the application it is bound to. It is what the adapter of GitHub matches,
@@ -49,7 +50,9 @@ type Check = github.Required
 
 // Policy is one version of the settings of a target project. Version is the SHA-256 of the
 // bytes of the file: two files with the same settings have the same version, and a decision
-// taken under the policy names it. Human holds every flag of HumanFlags.
+// taken under the policy names it. Human holds every flag of HumanFlags. AppChecks tells
+// whether the checks of the applications of the list are observed: off unless the key
+// app_checks turns them on.
 type Policy struct {
 	Path       string          `json:"path"`
 	Version    string          `json:"version"`
@@ -60,13 +63,15 @@ type Policy struct {
 	Paths      []string        `json:"paths"`
 	Reviewer   string          `json:"reviewer"`
 	Automation bool            `json:"automation"`
+	AppChecks  bool            `json:"app_checks"`
 	Human      map[string]bool `json:"human"`
 }
 
 // Load reads the policy at path, checks it and returns it with its version. A file that
 // cannot be read is ErrUnavailable; an unknown key, a value of the wrong type, a missing
-// required setting, a check of an unknown source and a function that is not implemented yet
-// are ErrInvalid. Every error names the path and the cause.
+// required setting, a check of an unknown source, a check of an application listed while the
+// key app_checks is off and a function that is not implemented yet are ErrInvalid. Every
+// error names the path and the cause.
 func Load(path string) (Policy, error) {
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -134,6 +139,13 @@ func parse(path string, content []byte) (Policy, error) {
 		}
 		if p.Automation {
 			return Policy{}, invalid(path, "ключ automation: фоновая выдача не реализована (M2-06); оставьте false")
+		}
+	}
+	// The key is off unless it is turned on. A check of an application that is listed while it
+	// is off is refused by checksOf, with the list in hand.
+	if raw, ok := file["app_checks"]; ok {
+		if err := value(path, "app_checks", raw, &p.AppChecks); err != nil {
+			return Policy{}, err
 		}
 	}
 	p.Human = map[string]bool{}
@@ -229,7 +241,8 @@ func branchesOf(path string, file map[string]json.RawMessage, p *Policy) error {
 }
 
 // checksOf reads the required checks with their sources: at least one, every name once. A
-// check of an application names the application it is bound to.
+// check of an application names the application it is bound to and is observed only when the
+// key app_checks is on.
 func checksOf(path string, file map[string]json.RawMessage, p *Policy) error {
 	items := []json.RawMessage{}
 	if err := required(path, file, "checks", &items); err != nil {
@@ -280,6 +293,13 @@ func checksOf(path string, file map[string]json.RawMessage, p *Policy) error {
 			return invalid(path, "ключ checks: проверка %q повторяется", one.Name)
 		}
 		p.Checks = append(p.Checks, one)
+	}
+	// A check of an application that is listed while their observation is off would be skipped
+	// in silence: the list is set up, but nobody looks at it. Such a policy is refused, so that
+	// the mistake of the settings is seen before the first action.
+	if i := slices.IndexFunc(p.Checks, func(check Check) bool { return check.Source == github.SourceApp }); i >= 0 && !p.AppChecks {
+		return invalid(path, "ключ app_checks: учёт проверок приложений выключен, а в списке есть проверка %q источника %s (checks[%d]); "+
+			"включите \"app_checks\": true или уберите проверку из checks", p.Checks[i].Name, github.SourceApp, i)
 	}
 	return nil
 }
