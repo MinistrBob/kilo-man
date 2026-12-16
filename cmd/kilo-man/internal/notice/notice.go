@@ -96,7 +96,9 @@ type Deciders interface {
 
 // Standing is the object as it stands when the discussion is read, read again for the answer:
 // Version is the content version or the commit of the object now, and Labels the labels of the
-// issue of the task — nil when the object is no issue that carries the label of the wait.
+// issue of the task — nil when the object is no issue that carries the label of the wait. A
+// label that was taken off is named in the cause when no answer was taken; it keeps a valid
+// answer from being taken no more than the label on does.
 type Standing struct {
 	Version string
 	Labels  []string
@@ -115,8 +117,11 @@ type Result struct {
 // was opened on — which the object still stands on. The decision is stored with its author, the
 // link to the comment and the version of the policy, and the notice is closed. An answer that
 // is not valid is named in the cause and takes nothing: the notice stays open and nothing is
-// issued. A notice that is not open any more — its decision was taken, or another notice took
-// its place — is store.ErrNoticeClosed: the identifier the answer names is outdated.
+// issued. The label of the wait taken off the issue keeps no answer from being read: a valid
+// answer decides as it does with the label on, and without one the cause names the label too,
+// for taking it off resumes nothing by itself. A notice that is not open any more — its decision
+// was taken, or another notice took its place — is store.ErrNoticeClosed: the identifier the
+// answer names is outdated.
 func Answer(ctx context.Context, st *store.Store, discussion Discussion, noticeID int64, repo string,
 	who Deciders, standing Standing) (Result, error) {
 	notice, err := st.Notice(ctx, noticeID)
@@ -129,10 +134,6 @@ func Answer(ctx context.Context, st *store.Store, discussion Discussion, noticeI
 	if standing.Version == "" {
 		return Result{}, fmt.Errorf("%w: состояние объекта должно называть версию или SHA, получено %+v",
 			store.ErrInvalid, standing)
-	}
-	// The label taken off the issue is no answer, and it does not resume the task by itself.
-	if standing.Labels != nil && !github.HasLabel(standing.Labels, store.LabelNeedsHuman) {
-		return Result{Cause: "метка " + store.LabelNeedsHuman + " снята с issue: снятие метки ответом не является"}, nil
 	}
 	// The object got another version: the notice is over the former one, and an answer to it
 	// would allow an action on content nobody saw.
@@ -158,6 +159,11 @@ func Answer(ctx context.Context, st *store.Store, discussion Discussion, noticeI
 			return Result{Decision: decision}, nil
 		}
 		causes = append(causes, refusal)
+	}
+	// No valid answer was taken. The label taken off the issue is no answer, and it does not
+	// resume the task by itself: the notice stays open.
+	if standing.Labels != nil && !github.HasLabel(standing.Labels, store.LabelNeedsHuman) {
+		causes = append(causes, "метка "+store.LabelNeedsHuman+" снята с issue: снятие метки ответом не является")
 	}
 	if len(causes) == 0 {
 		return Result{Cause: fmt.Sprintf("в обсуждении %s#%d нет ответа на обращение %d", repo, notice.Number, notice.ID)}, nil

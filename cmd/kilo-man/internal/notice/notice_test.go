@@ -201,12 +201,86 @@ func TestAnswerTakesTheValidDecisionOfTheOwner(t *testing.T) {
 	}
 }
 
+// TestAnswerReadsTheValidAnswerThoughTheLabelIsTakenOff covers the label of the wait taken off
+// the issue: it keeps the answer of the owner from being taken no more than the label on does —
+// the wait is over and the decision is stored. Taken off without a valid answer it starts
+// nothing: the notice stays open, and the cause names the label.
+func TestAnswerReadsTheValidAnswerThoughTheLabelIsTakenOff(t *testing.T) {
+	ctx := context.Background()
+	takenOff := Standing{Version: headB, Labels: []string{}}
+	for _, login := range []string{owner, admin} {
+		t.Run(login, func(t *testing.T) {
+			notice, st := waiting(t)
+			comment := said(login, line(notice.ID, ActionApprove, headB), 1)
+			discussion := &talk{comments: []github.Comment{comment}}
+			got, err := Answer(ctx, st, discussion, notice.ID, "example/tp", theOwner, takenOff)
+			if err != nil || got.Cause != "" || got.Decision.NoticeID != notice.ID || got.Decision.Action != ActionApprove ||
+				got.Decision.Author != login || got.Decision.Version != headB || got.Decision.PolicyVersion != policyFirst {
+				t.Fatalf("Answer() = %+v, %v; want решение %q, записанное как при стоящей метке", got, err, login)
+			}
+			if closed, _ := st.Notice(ctx, notice.ID); closed.State != store.NoticeResolved {
+				t.Errorf("Notice() после ответа без метки = %+v; want решённое обращение: ожидание снято", closed)
+			}
+		})
+	}
+
+	notice, st := waiting(t)
+	got, err := Answer(ctx, st, &talk{}, notice.ID, "example/tp", theOwner, takenOff)
+	if err != nil || got.Decision != (store.Decision{}) || !strings.Contains(got.Cause,
+		"метка "+store.LabelNeedsHuman+" снята с issue") {
+		t.Errorf("Answer() без метки и без ответа = %+v, %v; want без решения и с причиной о снятой метке", got, err)
+	}
+	assertNoDecision(t, st, notice)
+	strangerAnswer := &talk{comments: []github.Comment{said(stranger, line(notice.ID, ActionApprove, headB), 1)}}
+	got, err = Answer(ctx, st, strangerAnswer, notice.ID, "example/tp", theOwner, takenOff)
+	if err != nil || got.Decision != (store.Decision{}) || !strings.Contains(got.Cause, `автор "stranger"`) ||
+		!strings.Contains(got.Cause, "метка "+store.LabelNeedsHuman+" снята с issue") {
+		t.Errorf("Answer() без метки и с чужим ответом = %+v, %v; want без решения и с обеими причинами", got, err)
+	}
+	assertNoDecision(t, st, notice)
+}
+
+// TestAnswerAfterTheQuestionWasReplacedRefusesTheFormerIdentifier covers the question replaced
+// for the same version: the former notice is superseded, and the answer of the owner by its
+// identifier — written for the question he read — decides nothing for the new notice. The
+// answer by the identifier of the new notice decides.
+func TestAnswerAfterTheQuestionWasReplacedRefusesTheFormerIdentifier(t *testing.T) {
+	notice, st := waiting(t)
+	ctx := context.Background()
+	replaced := notice
+	replaced.ID, replaced.State, replaced.Question = 0, "", "Мерж PR #8 после сверки с новой базой?"
+	second, created, err := st.WaitForDecision(ctx, replaced)
+	if err != nil || !created || second.ID == notice.ID || second.Version != headB {
+		t.Fatalf("WaitForDecision() с иным вопросом = %+v, %t, %v; want новое обращение той же версии", second, created, err)
+	}
+	if former, _ := st.Notice(ctx, notice.ID); former.State != store.NoticeSuperseded {
+		t.Fatalf("Notice() прежнего обращения = %+v; want заменённое обращение", former)
+	}
+	formerAnswer := &talk{comments: []github.Comment{said(owner, line(notice.ID, ActionApprove, headB), 1)}}
+	got, err := Answer(ctx, st, formerAnswer, second.ID, "example/tp", theOwner, standingOn(headB))
+	if err != nil || got.Decision != (store.Decision{}) || !strings.Contains(got.Cause, "идентификатор устарел") {
+		t.Errorf("Answer() по идентификатору заменённого обращения = %+v, %v; want без решения и с причиной", got, err)
+	}
+	assertNoDecision(t, st, second)
+
+	// Ответ по идентификатору нового обращения — вопрос которого владелец читал — решает его.
+	both := &talk{comments: []github.Comment{formerAnswer.comments[0],
+		said(owner, line(second.ID, ActionApprove, headB), 2)}}
+	got, err = Answer(ctx, st, both, second.ID, "example/tp", theOwner, standingOn(headB))
+	if err != nil || got.Cause != "" || got.Decision.NoticeID != second.ID || got.Decision.Action != ActionApprove {
+		t.Errorf("Answer() по идентификатору нового обращения = %+v, %v; want решение по новому обращению", got, err)
+	}
+	if _, err := st.Decision(ctx, notice.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("Decision() заменённого обращения error = %v; want %v: его вопрос никто не решил", err, store.ErrNotFound)
+	}
+}
+
 // TestAnswerRefusesWhatIsNotAValidDecision covers what does not start the task: a common
 // comment, an answer of another account, an answer to another — outdated — identifier, an
 // action the notice does not offer, another version, a line that cannot be read, the label taken
-// off the issue and the object that changed. The notice stays open and no decision is stored;
-// the cause names what was refused. Without the label and on a changed object the discussion is
-// not read at all.
+// off the issue without an answer and the object that changed. The notice stays open and no
+// decision is stored; the cause names what was refused. The label taken off keeps the
+// discussion being read; on a changed object it is not read at all.
 func TestAnswerRefusesWhatIsNotAValidDecision(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -230,8 +304,8 @@ func TestAnswerRefusesWhatIsNotAValidDecision(t *testing.T) {
 			standing: standingOn(headB), want: "названа версия " + headC + ", а обращение открыто на " + headB, reads: 1},
 		{name: "a line that cannot be read", comments: []github.Comment{said(owner, "kilo-man decision: approve "+headB, 1)},
 			standing: standingOn(headB), want: "строка ответа не разбирается", reads: 1},
-		{name: "the label taken off the issue", standing: Standing{Version: headB, Labels: []string{}},
-			want: "метка " + store.LabelNeedsHuman + " снята с issue", reads: 0},
+		{name: "the label taken off the issue without an answer", standing: Standing{Version: headB, Labels: []string{}},
+			want: "метка " + store.LabelNeedsHuman + " снята с issue: снятие метки ответом не является", reads: 1},
 		{name: "the object changed", standing: standingOn(headC),
 			want: "объект изменился с момента обращения 1: было " + headB + ", стало " + headC, reads: 0},
 	} {
