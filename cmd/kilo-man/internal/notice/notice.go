@@ -123,14 +123,16 @@ func Spans(calls []store.Call) []Span {
 	return spans
 }
 
-// callAt returns the span the moment falls in, and whether it does.
+// callAt returns the span the moment falls in, and whether it does. Of the calls whose time
+// covers the moment the latest one is named: it is the one that ran.
 func (s Standing) callAt(at time.Time) (Span, bool) {
+	inside, found := Span{}, false
 	for _, span := range s.Calls {
 		if !at.Before(span.From.Add(-callMargin)) && (span.To.IsZero() || !at.After(span.To.Add(callMargin))) {
-			return span, true
+			inside, found = span, true
 		}
 	}
-	return Span{}, false
+	return inside, found
 }
 
 // Standing is the object as it stands when the discussion is read, read again for the answer:

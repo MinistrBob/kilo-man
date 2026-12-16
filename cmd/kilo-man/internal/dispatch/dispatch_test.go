@@ -62,8 +62,32 @@ type fakeGitHub struct {
 	branch     string
 	branchErr  error
 	branchRead []string
-	// required are the checks every request of the CI asked for, in the order of the requests.
+	// required are the checks every request of the CI asked for, in the order of the requests;
+	// ciReads counts the requests, the refused ones included.
 	required [][]github.Required
+	ciReads  int
+	// discussion is the discussion of the issue of the task for the wait for a human decision;
+	// commentsErr refuses its reading, and issueLabels are the labels of the issue. commentReads
+	// counts the readings.
+	discussion     []github.Comment
+	commentsErr    error
+	commentReads   int
+	issueLabels    []string
+	issueLabelsErr error
+}
+
+// Comments answers the discussion of the issue of the task.
+func (f *fakeGitHub) Comments(context.Context, string, int) ([]github.Comment, error) {
+	f.commentReads++
+	if f.commentsErr != nil {
+		return nil, f.commentsErr
+	}
+	return f.discussion, nil
+}
+
+// IssueLabels answers the labels of the issue of the task.
+func (f *fakeGitHub) IssueLabels(context.Context, string, int) ([]string, error) {
+	return f.issueLabels, f.issueLabelsErr
 }
 
 func (f *fakeGitHub) PullRequest(ctx context.Context, repo string, number int) (github.PullRequest, error) {
@@ -111,6 +135,7 @@ func (f *fakeGitHub) Issue(ctx context.Context, repo string, number int) (github
 func (f *fakeGitHub) RequiredChecks(ctx context.Context, key github.CIKey, required []github.Required) (github.CI, error) {
 	f.keys = append(f.keys, key)
 	f.required = append(f.required, required)
+	f.ciReads++
 	if f.ciErr != nil {
 		return github.CI{}, f.ciErr
 	}

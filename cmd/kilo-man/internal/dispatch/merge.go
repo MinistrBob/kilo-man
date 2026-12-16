@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
@@ -52,10 +53,29 @@ type MergeResult struct {
 // as such, and the next step reads the pull request before anything is asked again: a merged
 // one gives M without a second request, an open one is admitted and asked again. An attempt in
 // target-ci only observes the checks: a success completes the task with the stage done, a
-// failure sends it to the human, a cancelled run keeps the wait. The stages needs-human and
-// done return the saved state; any other stage is ErrNotReviewed. A step that fails leaves
-// the attempt where it stood.
+// failure is an exception of the task, a cancelled run keeps the wait. The stages needs-human,
+// unsuccessful and done return the saved state; any other stage is ErrNotReviewed. A step that
+// fails leaves the attempt where it stood; a failure because GitHub is unavailable is repeated
+// with a limit, and at the limit the attempt goes the way of an exception.
 func (d *Dispatcher) Merge(ctx context.Context, taskID int64) (MergeResult, error) {
+	var merged MergeResult
+	result, err := d.retried(ctx, taskID, func() (Result, error) {
+		var err error
+		merged, err = d.merge(ctx, taskID)
+		return merged.Result, err
+	})
+	switch {
+	case err != nil:
+		return MergeResult{}, err
+	case result != merged.Result:
+		// The repeats of the failure ran out: the attempt ended without success instead.
+		return MergeResult{Result: result}, nil
+	}
+	return merged, nil
+}
+
+// merge is Merge without the repeats of its failure.
+func (d *Dispatcher) merge(ctx context.Context, taskID int64) (MergeResult, error) {
 	attempt, err := d.store.ActiveAttempt(ctx, taskID)
 	if err != nil {
 		return MergeResult{}, err
@@ -65,7 +85,7 @@ func (d *Dispatcher) Merge(ctx context.Context, taskID int64) (MergeResult, erro
 		return d.targetCI(ctx, attempt, nil)
 	case store.StageReviewed:
 		return d.mergePull(ctx, attempt)
-	case store.StageNeedsHuman, store.StageDone:
+	case store.StageNeedsHuman, store.StageUnsuccessful, store.StageDone:
 		return MergeResult{Result: Result{Stage: attempt.Stage, Reason: attempt.Reason, SHA: attempt.SHA},
 			Merge: attempt.MergeSHA}, nil
 	}
@@ -97,8 +117,9 @@ func NewMerger(st *store.Store, gh GitHub, config MergeConfig) (*Dispatcher, err
 		return nil, fmt.Errorf("%w: метод мержа должен быть одним из %s, %s или %s",
 			ErrInvalid, github.MergeCommit, github.MergeSquash, github.MergeRebase)
 	}
-	return &Dispatcher{store: st, github: gh, admit: admit,
-		config: Config{Repo: config.Repo, Base: config.Base, Checks: config.Checks, MergeMethod: method}}, nil
+	return &Dispatcher{store: st, github: gh, admit: admit, now: time.Now,
+		config: Config{Repo: config.Repo, Base: config.Base, Checks: config.Checks, MergeMethod: method,
+			Retries: DefaultRetries}}, nil
 }
 
 // mergePull is the merge step of an attempt in the reviewed stage. GitHub is read before

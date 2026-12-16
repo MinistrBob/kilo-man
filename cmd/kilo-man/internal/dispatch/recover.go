@@ -17,15 +17,22 @@ import (
 // the stop is not confirmed, the stage and the HEAD the attempt stood in stay in the journal
 // with the cause, the attempt goes to the human, and the slot and the worktree stay held. When
 // the executor or GitHub fails, the attempt stays where it stood and the cause comes back. An
-// attempt without such a call gets its saved state and nothing else.
+// attempt without such a call gets its saved state and nothing else. A failure because GitHub
+// is unavailable is repeated with a limit (retried).
 func (d *Dispatcher) Recover(ctx context.Context, taskID int64) (Result, error) {
+	return d.retried(ctx, taskID, func() (Result, error) { return d.recover(ctx, taskID) })
+}
+
+// recover is Recover without the repeats of its failure.
+func (d *Dispatcher) recover(ctx context.Context, taskID int64) (Result, error) {
 	attempt, err := d.store.ActiveAttempt(ctx, taskID)
 	if err != nil {
 		return Result{}, err
 	}
 	saved := Result{Stage: attempt.Stage, Reason: attempt.Reason, SHA: attempt.SHA}
-	if attempt.Stage == store.StageNeedsHuman {
-		// The attempt waits for the human: only Recheck repeats the check on request.
+	if attempt.Stage == store.StageNeedsHuman || attempt.Stage == store.StageUnsuccessful {
+		// The attempt waits for the human, or ended without success: only Recheck repeats the
+		// check on request, and nothing else moves the attempt.
 		return saved, nil
 	}
 	call, check, err := d.unsettled(ctx, attempt)
@@ -48,6 +55,11 @@ func (d *Dispatcher) Recover(ctx context.Context, taskID int64) (Result, error) 
 // confirmed, the attempt stays in needs-human and the cause of the call gets the text of the
 // check. ErrNoInterruptedCall means the attempt has no call to check.
 func (d *Dispatcher) Recheck(ctx context.Context, taskID int64) (Result, error) {
+	return d.retried(ctx, taskID, func() (Result, error) { return d.recheck(ctx, taskID) })
+}
+
+// recheck is Recheck without the repeats of its failure.
+func (d *Dispatcher) recheck(ctx context.Context, taskID int64) (Result, error) {
 	attempt, err := d.store.ActiveAttempt(ctx, taskID)
 	if err != nil {
 		return Result{}, err

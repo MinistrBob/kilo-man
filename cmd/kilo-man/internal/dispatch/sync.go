@@ -126,3 +126,25 @@ func (g *syncedGitHub) AddLabels(ctx context.Context, repo string, issue int, la
 func (g *syncedGitHub) RemoveLabels(ctx context.Context, repo string, issue int, labels []string) error {
 	return g.around(ctx, func() error { return g.GitHub.RemoveLabels(ctx, repo, issue, labels) })
 }
+
+// Comments reads the discussion with the marks of the sync.
+func (g *syncedGitHub) Comments(ctx context.Context, repo string, number int) ([]github.Comment, error) {
+	var comments []github.Comment
+	err := g.around(ctx, func() error {
+		var err error
+		comments, err = g.GitHub.Comments(ctx, repo, number)
+		return err
+	})
+	return comments, err
+}
+
+// IssueLabels reads the labels of the issue with the marks of the sync.
+func (g *syncedGitHub) IssueLabels(ctx context.Context, repo string, number int) ([]string, error) {
+	var labels []string
+	err := g.around(ctx, func() error {
+		var err error
+		labels, err = g.GitHub.IssueLabels(ctx, repo, number)
+		return err
+	})
+	return labels, err
+}

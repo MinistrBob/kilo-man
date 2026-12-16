@@ -1,0 +1,391 @@
+package dispatch
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/notice"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
+)
+
+// DefaultRetries is the limit of the repeats of an action of an attempt that failed because
+// GitHub was unavailable, when the config sets none.
+const DefaultRetries = 3
+
+// ErrRetry means the action of the attempt was not repeated: the term of the next repeat has not
+// come. The error also carries github.ErrUnavailable, the cause the repeat is counted for.
+var ErrRetry = errors.New("повтор не настал")
+
+// ExceptionKind names the notices of an exception of the task: a limit reached, a conflict or no
+// safe action left. It is the name of the flag human.exception of the policy.
+const ExceptionKind = "exception"
+
+// Exception is what the dispatcher takes from the policy of the registered project for an
+// exception of the task. Without one — the installation without a policy — the attempt goes to
+// the human as in M1: with the label and without a notice, and no decision is read.
+type Exception struct {
+	// Human is the flag human.exception: on — the attempt goes to the human with a notice and
+	// waits for the decision; off — the coordinator ends the attempt without success with the
+	// cause, and no label and no notice are made.
+	Human bool
+	// Version is the version of the policy the wait begins under, and Deciders says whose
+	// answer decides for the project. The policy of the project satisfies it.
+	Version  string
+	Deciders notice.Deciders
+}
+
+// coordinatorDecision names the source of the decision that ends an attempt without success:
+// the coordinator by the flag of the policy of the project, not a human.
+func coordinatorDecision(version string) string {
+	return "; решение КМ: human.exception = false (политика " + version + ")"
+}
+
+// versionOf is the version of the object of the notice of the attempt: the commit of the pull
+// request the attempt stands on, or — before there is a pull request — the revision of the body
+// of the issue the attempt was reserved by.
+func versionOf(attempt store.Attempt) string {
+	if attempt.SHA != "" {
+		return attempt.SHA
+	}
+	sum := sha256.Sum256([]byte(attempt.IssueBody))
+	return hex.EncodeToString(sum[:])
+}
+
+// retried performs one action of the attempt — a step, a merge step or a check — with the
+// limited repeat of its failure because GitHub was unavailable. Before the term of the next
+// repeat the action is not repeated at all (ErrRetry), so a poll spends no repeat. An action
+// that succeeds drops the count: the next failure starts it anew. A failure of another kind
+// comes back as it is. A failure because GitHub is unavailable is counted (failed): within the
+// limit the error comes back with the count and the term; at the limit the action is not
+// repeated, and the attempt goes the way of an exception by the flag human.exception.
+func (d *Dispatcher) retried(ctx context.Context, taskID int64, action func() (Result, error)) (Result, error) {
+	attempt, err := d.store.ActiveAttempt(ctx, taskID)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := d.repeatDue(ctx, attempt); err != nil {
+		return Result{}, err
+	}
+	result, err := action()
+	if err == nil {
+		// The count of the repeats stays with an attempt that ended without success: the panel
+		// names how many were left.
+		if attempt.Stage != store.StageUnsuccessful {
+			if err := d.store.ClearRetry(ctx, attempt.ID); err != nil {
+				return Result{}, err
+			}
+		}
+		return result, nil
+	}
+	if !errors.Is(err, github.ErrUnavailable) {
+		return Result{}, err
+	}
+	return d.failed(ctx, attempt, err)
+}
+
+// repeatDue refuses the action while the term of the next repeat has not come. Without a pause
+// every call repeats at once.
+func (d *Dispatcher) repeatDue(ctx context.Context, attempt store.Attempt) error {
+	if d.config.RetryPause <= 0 {
+		return nil
+	}
+	pending, err := d.store.Retry(ctx, attempt.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !d.now().Before(pending.DueAt) {
+		return nil
+	}
+	return fmt.Errorf("%w: %s; повтор %d из %d, следующий не раньше %s: %w", ErrRetry, pending.Cause, pending.Spent,
+		pending.Repeats, pending.DueAt.UTC().Format(time.RFC3339), github.ErrUnavailable)
+}
+
+// failed counts the failure because GitHub was unavailable. A wait that is set by design — the
+// wait for a decision of the human — is no exception, however long GitHub fails: the reading
+// of its discussion is postponed and spends no repeat. Anywhere else the count grows up to the
+// limit Retries; at the limit the attempt goes the way of an exception with the cause.
+func (d *Dispatcher) failed(ctx context.Context, attempt store.Attempt, cause error) (Result, error) {
+	pending, err := d.store.Retry(ctx, attempt.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return Result{}, err
+	}
+	spent := pending.Spent + 1
+	if spent > d.config.Retries {
+		// The limit was reached before and the transition did not get recorded: the count
+		// does not grow past the limit.
+		spent = d.config.Retries
+	}
+	waiting := attempt.Stage == store.StageNeedsHuman
+	if waiting {
+		spent = pending.Spent
+	}
+	due := d.now().Add(d.config.RetryPause)
+	if err := d.store.SaveRetry(ctx, store.Retry{AttemptID: attempt.ID, Spent: spent, Repeats: d.config.Retries,
+		DueAt: due, Cause: cause.Error()}); err != nil {
+		return Result{}, err
+	}
+	if waiting || spent < d.config.Retries {
+		return Result{}, fmt.Errorf("%w; повтор %d из %d, следующий не раньше %s", cause, spent, d.config.Retries,
+			due.UTC().Format(time.RFC3339))
+	}
+	return d.needsHuman(ctx, attempt, store.Call{}, fmt.Sprintf("исчерпан предел повторов: %d из %d; %v", spent,
+		d.config.Retries, cause))
+}
+
+// needsHuman moves the attempt to the human with the cause of its exception. By the flag
+// human.exception of the policy of the project the attempt either goes to the human — the issue
+// gets its label, the notice with its delivery event is stored and the journal gets the stage —,
+// or ends without success (unsuccessful). Without a policy the attempt goes to the human as in
+// M1, without a notice. The notice comes before the stage: a process cut off between them finds
+// the same open notice on the next step, since the cause is the same.
+func (d *Dispatcher) needsHuman(ctx context.Context, attempt store.Attempt, call store.Call, cause string) (Result, error) {
+	task, err := d.store.TaskByID(ctx, attempt.TaskID)
+	if err != nil {
+		return Result{}, err
+	}
+	if d.config.Exception != nil && !d.config.Exception.Human {
+		return d.unsuccessful(ctx, attempt, call, cause+coordinatorDecision(d.config.Exception.Version), false)
+	}
+	if err := d.github.AddLabels(ctx, d.config.Repo, task.Number, []string{store.LabelNeedsHuman}); err != nil {
+		return Result{}, fmt.Errorf("переход к ожиданию человека не сохранён, задача %d: %w", task.ID, err)
+	}
+	if d.config.Exception != nil {
+		if _, _, err := d.store.WaitForDecision(ctx, d.exceptionNotice(task, attempt, cause)); err != nil {
+			return Result{}, err
+		}
+	}
+	if _, err := d.setStage(ctx, attempt, store.StageNeedsHuman, cause, call); err != nil {
+		return Result{}, err
+	}
+	return Result{Stage: store.StageNeedsHuman, Reason: cause, SHA: attempt.SHA}, nil
+}
+
+// exceptionNotice is the notice of the exception of the attempt: the cause, one question and
+// the two decisions for every exception. The texts depend on the cause alone, so every step
+// that comes to the same exception finds the same open notice instead of replacing it; the
+// answer is read in the discussion of the issue of the task and names the version of the attempt.
+func (d *Dispatcher) exceptionNotice(task store.Task, attempt store.Attempt, cause string) store.Notice {
+	return store.Notice{
+		RepoID:    task.RepoID,
+		AttemptID: attempt.ID,
+		Kind:      ExceptionKind,
+		Object:    fmt.Sprintf("issue #%d", task.Number),
+		Version:   versionOf(attempt),
+		Reason:    cause,
+		Question:  "Работа над задачей остановлена. Продолжить работу над задачей или прекратить её?",
+		Options: []store.Option{
+			{Action: notice.ActionApprove, Title: "Продолжить работу над задачей: КМ вернёт попытку в прерванную " +
+				"стадию и сделает один шаг сверх предела, который её остановил"},
+			{Action: notice.ActionReject, Title: "Прекратить работу над задачей: попытка завершится без успеха, " +
+				"потомки задачи останутся заблокированы"},
+		},
+		Number:        task.Number,
+		Discussion:    task.URL,
+		PolicyVersion: d.config.Exception.Version,
+	}
+}
+
+// unsuccessful ends the attempt without success with the reason: the materials — the journal,
+// the checks, the verdicts, the snapshot of the worktree and the calls — stay as they are,
+// nothing is issued, the result is not confirmed, and the slot is free for another task. An
+// open notice is withdrawn: nobody is asked any more. unlabel takes the label of the wait off
+// the issue of an attempt that waited for the human. A call whose stop nobody confirmed keeps
+// the slot, as any unknown stop does, until a check confirms it.
+func (d *Dispatcher) unsuccessful(ctx context.Context, attempt store.Attempt, call store.Call, reason string,
+	unlabel bool) (Result, error) {
+	if unlabel {
+		if err := d.unlabel(ctx, attempt); err != nil {
+			return Result{}, err
+		}
+	}
+	opened, err := d.store.AttemptNotices(ctx, attempt.ID, store.NoticeOpen)
+	if err != nil {
+		return Result{}, err
+	}
+	for _, notice := range opened {
+		if err := d.store.WithdrawNotice(ctx, notice.ID); err != nil {
+			return Result{}, err
+		}
+	}
+	switch err := d.store.ReleaseSlot(ctx, attempt.ID); {
+	case err == nil, errors.Is(err, store.ErrNotFound), errors.Is(err, store.ErrCallActive):
+	default:
+		return Result{}, err
+	}
+	if _, err := d.setStage(ctx, attempt, store.StageUnsuccessful, reason, call); err != nil {
+		return Result{}, err
+	}
+	return Result{Stage: store.StageUnsuccessful, Reason: reason, SHA: attempt.SHA}, nil
+}
+
+// waited is the step of an attempt that waits for a human decision. Without a policy, and for
+// a wait that has no notice of an exception — the unconfirmed stop of a call waits for Recheck —,
+// the saved state comes back and nothing is read. With an open notice the discussion of the issue
+// is read for the answer (notice.Answer): a comment of a call of a role of the coordinator is
+// no answer, whatever it says. Without a valid answer the wait stands and Cause says why none
+// was taken; with one the decision is applied (decided). A notice whose decision was taken back
+// before it could act asks anew. While the flag human.exception was turned off, the pending
+// transition is evaluated anew under the policy that stands now: the coordinator decides by its
+// rule.
+func (d *Dispatcher) waited(ctx context.Context, attempt store.Attempt) (Result, error) {
+	saved := Result{Stage: attempt.Stage, Reason: attempt.Reason, SHA: attempt.SHA}
+	if d.config.Exception == nil {
+		return saved, nil
+	}
+	notices, err := d.store.AttemptNotices(ctx, attempt.ID, "")
+	if err != nil {
+		return Result{}, err
+	}
+	var latest store.Notice
+	for _, notice := range notices {
+		if notice.Kind == ExceptionKind {
+			latest = notice
+		}
+	}
+	if latest.ID == 0 {
+		return saved, nil
+	}
+	switch latest.State {
+	case store.NoticeResolved:
+		decision, err := d.store.Decision(ctx, latest.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			return saved, nil
+		}
+		if err != nil {
+			return Result{}, err
+		}
+		if !decision.RevokedAt.IsZero() {
+			// The object or the policy changed before the decision could act: the wait asks
+			// anew under what stands now.
+			call, _, err := d.cameFrom(ctx, attempt)
+			if err != nil {
+				return Result{}, err
+			}
+			return d.needsHuman(ctx, attempt, call, attempt.Reason+"; решение отозвано: "+decision.RevokedBecause)
+		}
+		return d.decided(ctx, attempt, decision)
+	case store.NoticeOpen:
+	default:
+		return saved, nil
+	}
+	if !d.config.Exception.Human {
+		call, _, err := d.cameFrom(ctx, attempt)
+		if err != nil {
+			return Result{}, err
+		}
+		return d.unsuccessful(ctx, attempt, call, attempt.Reason+coordinatorDecision(d.config.Exception.Version), true)
+	}
+	task, err := d.store.TaskByID(ctx, attempt.TaskID)
+	if err != nil {
+		return Result{}, err
+	}
+	calls, err := d.store.AllCalls(ctx)
+	if err != nil {
+		return Result{}, err
+	}
+	labels, err := d.github.IssueLabels(ctx, d.config.Repo, task.Number)
+	if err != nil {
+		return Result{}, err
+	}
+	got, err := notice.Answer(ctx, d.store, d.github, latest.ID, d.config.Repo, d.config.Exception.Deciders,
+		notice.Standing{Version: versionOf(attempt), Labels: labels, Calls: notice.Spans(calls)})
+	if err != nil {
+		return Result{}, err
+	}
+	if got.Decision.ID == 0 {
+		return Result{Stage: saved.Stage, Reason: saved.Reason, SHA: saved.SHA, Cause: got.Cause}, nil
+	}
+	return d.decided(ctx, attempt, got.Decision)
+}
+
+// decided applies the decision of the owner to the attempt whose exception it answers. Before
+// anything follows, the decision is checked again against the policy and the object: a decision
+// taken back decides nothing, and the next step asks anew. The label of the wait leaves the
+// issue first — while it stands, the attempt waits —, then the refusal ends the attempt without
+// success, and the approval returns the attempt to the stage the wait began in with one step
+// past the limit that stopped it (store.Decided): a new budget is granted by an explicit
+// decision alone. A wait for a pull request returns to the developer instead: a wait that ran
+// out is not waited for again.
+func (d *Dispatcher) decided(ctx context.Context, attempt store.Attempt, decision store.Decision) (Result, error) {
+	stands, err := notice.Recheck(ctx, d.store, decision, d.config.Exception.Version, versionOf(attempt))
+	if err != nil {
+		return Result{}, err
+	}
+	if !stands {
+		stored, err := d.store.Decision(ctx, decision.NoticeID)
+		if err != nil {
+			return Result{}, err
+		}
+		return Result{Stage: attempt.Stage, Reason: attempt.Reason, SHA: attempt.SHA,
+			Cause: "решение отозвано: " + stored.RevokedBecause}, nil
+	}
+	if err := d.unlabel(ctx, attempt); err != nil {
+		return Result{}, err
+	}
+	if decision.Action == notice.ActionReject {
+		return d.unsuccessful(ctx, attempt, store.Call{}, fmt.Sprintf("%s; прекращено по решению %s (%s)", attempt.Reason,
+			decision.Author, decision.CommentURL), false)
+	}
+	_, former, err := d.cameFrom(ctx, attempt)
+	if err != nil {
+		return Result{}, err
+	}
+	if former == store.StageWaitingPR {
+		former = store.StageDeveloping
+	}
+	reason := fmt.Sprintf("решение %s: продолжить работу над задачей (%s); один шаг сверх предела, который "+
+		"остановил попытку, разрешён", decision.Author, decision.CommentURL)
+	if _, err := d.store.Decided(ctx, attempt.ID, former, reason, attempt.SHA); err != nil {
+		return Result{}, err
+	}
+	return Result{Stage: former, Reason: reason, SHA: attempt.SHA}, nil
+}
+
+// cameFrom returns the call the attempt waits for the human for — the one the last entry of the
+// wait names, a call of ID 0 when no entry does — and the stage the attempt stood in before it
+// went to wait for the human. Without a journal the attempt stood in developing, where every
+// attempt begins.
+func (d *Dispatcher) cameFrom(ctx context.Context, attempt store.Attempt) (store.Call, string, error) {
+	call, former := store.Call{}, store.StageDeveloping
+	events, err := d.store.Events(ctx, attempt.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return call, former, nil
+	}
+	if err != nil {
+		return store.Call{}, "", err
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Stage != store.StageNeedsHuman {
+			former = events[i].Stage
+			break
+		}
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		switch {
+		case events[i].Stage != store.StageNeedsHuman:
+			return store.Call{}, former, nil
+		case events[i].CallID > 0:
+			call, err = d.store.Call(ctx, events[i].CallID)
+			return call, former, err
+		}
+	}
+	return call, former, nil
+}
+
+// granted says whether the decision of the owner lets the step of the stage of the attempt run
+// once past the limit that stopped it.
+func (d *Dispatcher) granted(ctx context.Context, attempt store.Attempt) (bool, error) {
+	granted, err := d.store.Granted(ctx, attempt.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	return granted, err
+}

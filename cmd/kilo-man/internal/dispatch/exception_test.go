@@ -1,0 +1,741 @@
+package dispatch
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/policy"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/runner"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
+)
+
+// policyVersion is the version of the policy of the project in the tests of the exception, and
+// theOwner is the policy itself: the owner of the project decides.
+const policyVersion = "policy-1"
+
+var theOwner = policy.Policy{Owner: "MinistrBob"}
+
+// rebuild returns the dispatcher of the fixture with the config as the test changed it.
+func (f *fixture) rebuild() {
+	f.t.Helper()
+	d, err := New(f.st, f.gh, f.roles, f.config)
+	if err != nil {
+		f.t.Fatalf("New() error = %v", err)
+	}
+	f.d = d
+}
+
+// withPolicy gives the fixture the policy of a registered project with the flag human.exception
+// as the test names it.
+func (f *fixture) withPolicy(human bool) {
+	f.t.Helper()
+	f.config.Exception = &Exception{Human: human, Version: policyVersion, Deciders: theOwner}
+	f.rebuild()
+}
+
+// exhaustTheReview leads the attempt to the exhaustion of the review with one rework allowed:
+// the pull request is open, its checks pass, and the reviewer ends without a verdict twice. The
+// result is the step that brought the attempt to the exception.
+func (f *fixture) exhaustTheReview() Result {
+	f.t.Helper()
+	f.openPull(headA)
+	f.step()
+	f.step()
+	return f.step()
+}
+
+// waitsForTheOwner leads the attempt to the exception of the exhausted review with the flag
+// human.exception on, and shows the label of the wait on the issue as GitHub does; the result is
+// the open notice of the exception.
+func (f *fixture) waitsForTheOwner() store.Notice {
+	f.t.Helper()
+	f.withPolicy(true)
+	if ended := f.exhaustTheReview(); ended.Stage != store.StageNeedsHuman {
+		f.t.Fatalf("Step() = %+v; want needs-human", ended)
+	}
+	f.gh.issueLabels = []string{store.LabelNeedsHuman}
+	return noticesOf(f.t, f)[0]
+}
+
+// noticesOf returns every notice of the attempt of the fixture, oldest first.
+func noticesOf(t *testing.T, f *fixture) []store.Notice {
+	t.Helper()
+	list, err := f.st.AttemptNotices(context.Background(), f.attempt.ID, "")
+	if err != nil {
+		t.Fatalf("AttemptNotices() error = %v", err)
+	}
+	return list
+}
+
+// answer is the comment of the account in the discussion of the issue of the task: the line of
+// the answer to the notice, written at the moment.
+func answer(notice int64, action, version, login string, at time.Time) github.Comment {
+	return github.Comment{ID: fmt.Sprintf("IC_%d_%s", notice, action), Author: login,
+		Body:      fmt.Sprintf("kilo-man decision: %d %s %s", notice, action, version),
+		URL:       fmt.Sprintf("https://github.com/example/tp/issues/11#issuecomment-%d-%s", notice, action),
+		CreatedAt: at}
+}
+
+// laterThanEveryCall is a moment no call of the fixture runs at: the comments of the owner stand
+// clear of every call by more than the margin of the clocks.
+func laterThanEveryCall(f *fixture) time.Time {
+	latest := time.Now()
+	for _, call := range f.roles.calls {
+		if call.FinishedAt.After(latest) {
+			latest = call.FinishedAt
+		}
+	}
+	return latest.Add(time.Hour)
+}
+
+// reviewerCall returns the call of the reviewer of the fixture, the last one when there are many.
+func reviewerCall(f *fixture) store.Call {
+	var call store.Call
+	for _, made := range f.roles.calls {
+		if made.Role == runner.RoleReviewer {
+			call = made
+		}
+	}
+	return call
+}
+
+// TestTransientFailureIsRepeatedWithinTheLimitAndTheTermSurvivesTheRestart covers the first
+// example of the contract: an action that failed because GitHub was unavailable is repeated
+// within the limit. Every failure is counted with the term of the next repeat; before the term
+// the step asks GitHub nothing and spends no repeat; the count and the term survive the restart
+// of the coordinator; a success drops the count, and the next failure starts it anew.
+func TestTransientFailureIsRepeatedWithinTheLimitAndTheTermSurvivesTheRestart(t *testing.T) {
+	f := newFixture(t, 0)
+	f.config.RetryPause = time.Minute
+	f.rebuild()
+	ctx := context.Background()
+	clock := f.clock()
+	f.openPull(headA)
+	f.step()
+	f.gh.ciErr = fmt.Errorf("CI %s: %w", headA, github.ErrUnavailable)
+
+	// Первый сбой: попытка там же, счёт 1 из 3, срок — через паузу, причина сохранена.
+	if _, err := f.d.Step(ctx, f.task.ID); !errors.Is(err, github.ErrUnavailable) || !strings.Contains(err.Error(), "повтор 1 из 3") {
+		t.Fatalf("Step() при сбое error = %v; want %v со счётом 1 из 3", err, github.ErrUnavailable)
+	}
+	f.expectStage(store.StageWaitingPRCI, headA, "открыт PR")
+	pending, err := f.st.Retry(ctx, f.attempt.ID)
+	if err != nil || pending.AttemptID != f.attempt.ID || pending.Spent != 1 || pending.Repeats != DefaultRetries ||
+		!pending.DueAt.Equal(clock.Add(time.Minute)) || !strings.Contains(pending.Cause, "CI "+headA) {
+		t.Fatalf("Retry() = %+v, %v; want счёт 1 из %d со сроком через паузу и с причиной", pending, err, DefaultRetries)
+	}
+
+	// До срока шаг не повторяет действие: GitHub не спрашивается, счёт не растёт.
+	*clock = clock.Add(30 * time.Second)
+	asks := f.gh.ciReads
+	due := clock.Add(30 * time.Second).UTC().Format(time.RFC3339)
+	if _, err := f.d.Step(ctx, f.task.ID); !errors.Is(err, ErrRetry) || !errors.Is(err, github.ErrUnavailable) ||
+		!strings.Contains(err.Error(), "следующий не раньше "+due) {
+		t.Fatalf("Step() до срока error = %v; want %v и %v со сроком повтора %s", err, ErrRetry, github.ErrUnavailable, due)
+	}
+	if f.gh.ciReads != asks {
+		t.Errorf("CI спрошен %d раз (было %d); want без запроса до срока", f.gh.ciReads, asks)
+	}
+	if pending, _ = f.st.Retry(ctx, f.attempt.ID); pending.Spent != 1 {
+		t.Errorf("Retry() до срока = %+v; want счёт прежний: опрос не расходует повтор", pending)
+	}
+
+	// Срок настал: действие повторено, новый сбой считает второй повтор с новым сроком.
+	*clock = clock.Add(time.Minute)
+	if _, err := f.d.Step(ctx, f.task.ID); !errors.Is(err, github.ErrUnavailable) || !strings.Contains(err.Error(), "повтор 2 из 3") {
+		t.Fatalf("Step() после срока error = %v; want %v со счётом 2 из 3", err, github.ErrUnavailable)
+	}
+	if f.gh.ciReads != asks+1 {
+		t.Errorf("CI спрошен %d раз (было %d); want +1 после срока", f.gh.ciReads, asks)
+	}
+	second, err := f.st.Retry(ctx, f.attempt.ID)
+	if err != nil || second.Spent != 2 || !second.DueAt.Equal(clock.Add(time.Minute)) {
+		t.Fatalf("Retry() после второго сбоя = %+v, %v; want счёт 2 из 3 со сроком ещё через паузу", second, err)
+	}
+
+	// Перезапуск КМ: срок и счёт переживают его. До срока не повторяет ни шаг, ни сверка.
+	now := f.d.now
+	f.restart()
+	f.d.now = now
+	if pending, err = f.st.Retry(ctx, f.attempt.ID); err != nil || pending != second {
+		t.Fatalf("Retry() после перезапуска = %+v, %v; want %+v: счёт и срок пережили рестарт", pending, err, second)
+	}
+	if _, err := f.d.Step(ctx, f.task.ID); !errors.Is(err, ErrRetry) {
+		t.Errorf("Step() до срока после перезапуска error = %v; want %v", err, ErrRetry)
+	}
+	if _, err := f.d.Recover(ctx, f.task.ID); !errors.Is(err, ErrRetry) {
+		t.Errorf("Recover() до срока error = %v; want %v: сверка тоже не расходует повтор", err, ErrRetry)
+	}
+	// После срока действие повторено; оно удалось — счёт сброшен, и следующий сбой считает заново.
+	*clock = clock.Add(2 * time.Minute)
+	f.gh.ciErr = nil
+	if got := f.step(); got.Stage != store.StageReviewing {
+		t.Fatalf("Step() после срока = %+v; want %s: CI прочтён и reviewer вызван", got, store.StageReviewing)
+	}
+	if _, err := f.st.Retry(ctx, f.attempt.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("Retry() после успеха error = %v; want %v: счёт сброшен", err, store.ErrNotFound)
+	}
+	f.gh.pullErr = fmt.Errorf("PR %s#7: %w", repo, github.ErrUnavailable)
+	if _, err := f.d.Step(ctx, f.task.ID); !strings.Contains(err.Error(), "повтор 1 из 3") {
+		t.Errorf("Step() при новом сбое error = %v; want счёт заново: повтор 1 из 3", err)
+	}
+}
+
+// TestRepeatsRunOutToAnException covers the limit of the repeats: within it the failure comes
+// back with the count; at the limit the action is not repeated, and the attempt goes the way of
+// an exception — without a policy to the human as in M1, without a notice; by the flag
+// human.exception with one. The count stays at the limit for the panel, and a repeated step
+// changes nothing.
+func TestRepeatsRunOutToAnException(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		policy  bool
+		human   bool
+		stage   string
+		labels  int
+		notices int
+	}{
+		{name: "without a policy", stage: store.StageNeedsHuman, labels: 1},
+		{name: "the flag on", policy: true, human: true, stage: store.StageNeedsHuman, labels: 1, notices: 1},
+		{name: "the flag off", policy: true, stage: store.StageUnsuccessful},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, 0)
+			if tc.policy {
+				f.config.Exception = &Exception{Human: tc.human, Version: policyVersion, Deciders: theOwner}
+			}
+			f.config.Retries = 2
+			f.rebuild()
+			ctx := context.Background()
+			f.openPull(headA)
+			f.step()
+			f.gh.ciErr = fmt.Errorf("CI %s: %w", headA, github.ErrUnavailable)
+			if _, err := f.d.Step(ctx, f.task.ID); !strings.Contains(err.Error(), "повтор 1 из 2") {
+				t.Fatalf("Step() при первом сбое error = %v; want повтор 1 из 2", err)
+			}
+			result, err := f.d.Step(ctx, f.task.ID)
+			if err != nil || result.Stage != tc.stage || !strings.Contains(result.Reason, "исчерпан предел повторов: 2 из 2; CI "+headA) {
+				t.Fatalf("Step() при втором сбое = %+v, %v; want %s с причиной об исчерпанном пределе", result, err, tc.stage)
+			}
+			f.expectStage(tc.stage, headA, "исчерпан предел повторов: 2 из 2")
+			if pending, err := f.st.Retry(ctx, f.attempt.ID); err != nil || pending.Spent != 2 || pending.Repeats != 2 {
+				t.Errorf("Retry() = %+v, %v; want счёт 2 из 2: повторов не осталось", pending, err)
+			}
+			if len(f.gh.labeled) != tc.labels || len(noticesOf(t, f)) != tc.notices {
+				t.Errorf("меток %d, обращений %d; want %d и %d", len(f.gh.labeled), len(noticesOf(t, f)), tc.labels, tc.notices)
+			}
+			if again := f.step(); again.Stage != result.Stage || again.Reason != result.Reason || again.SHA != result.SHA ||
+				len(f.gh.labeled) != tc.labels {
+				t.Errorf("повторный Step() = %+v, меток %d; want то же состояние без новой метки", again, len(f.gh.labeled))
+			}
+		})
+	}
+}
+
+// TestRepeatsOfAMergeStepRunOutToAnException covers the merge step: a failure of the reading of
+// the checks of the push to the working branch because GitHub is unavailable is counted like
+// the failure of a step, and at the limit the attempt goes the way of an exception with the
+// cause. The merge result carries the stage of the exception and nothing of a merge.
+func TestRepeatsOfAMergeStepRunOutToAnException(t *testing.T) {
+	f := newFixture(t, 0)
+	f.withPolicy(false)
+	f.config.Retries = 1
+	f.rebuild()
+	f.merged()
+	f.gh.ciErr = fmt.Errorf("CI %s: %w", mergeM, github.ErrUnavailable)
+	got, err := f.d.Merge(context.Background(), f.task.ID)
+	if err != nil || got.Stage != store.StageUnsuccessful || got.Merge != "" || got.Admission != nil ||
+		!strings.Contains(got.Reason, "исчерпан предел повторов: 1 из 1") {
+		t.Fatalf("Merge() = %+v, %v; want попытка, завершённая без успеха по исчерпании повторов", got, err)
+	}
+	f.expectStage(store.StageUnsuccessful, headB, "исчерпан предел повторов: 1 из 1")
+}
+
+// TestTheExceptionWithTheFlagOffEndsTheAttemptWithoutSuccess covers the third example of the
+// contract: with human.exception = false the attempt ends without success with the cause. The
+// label and the notice are not made, the materials stay — the journal, the observation of the
+// checks, the pull request and the calls —, the slot is free, an independent task goes on, the
+// result is not done and not confirmed, and a repeated step, a check and a merge step return
+// the saved state.
+func TestTheExceptionWithTheFlagOffEndsTheAttemptWithoutSuccess(t *testing.T) {
+	f := newFixture(t, 1)
+	f.withPolicy(false)
+	ctx := context.Background()
+	ended := f.exhaustTheReview()
+	if ended.Stage != store.StageUnsuccessful || ended.SHA != headA ||
+		!strings.Contains(ended.Reason, "исчерпан предел повторов ревью: 1 из 1") ||
+		!strings.Contains(ended.Reason, "решение КМ: human.exception = false (политика "+policyVersion+")") {
+		t.Fatalf("Step() = %+v; want попытка, завершённая без успеха, с причиной и источником решения", ended)
+	}
+	if len(f.gh.labeled) != 0 || len(f.gh.labels) != 0 || len(f.gh.unlabeled) != 0 {
+		t.Errorf("метки = %v %v, снятий %v; want ни одной: метка не создаётся", f.gh.labeled, f.gh.labels, f.gh.unlabeled)
+	}
+	if notices := noticesOf(t, f); len(notices) != 0 {
+		t.Errorf("обращения = %+v; want ни одного", notices)
+	}
+	// Материалы сохраняются: журнал с записями ревью, наблюдение CI, PR и вызовы на месте.
+	entries := events(t, f)
+	if len(entries) != 4 || entries[3].Stage != store.StageUnsuccessful {
+		t.Errorf("журнал = %+v; want записи до исключения и запись о завершении без успеха", entries)
+	}
+	if checks, err := f.st.Checks(ctx, f.attempt.ID); err != nil || len(checks) != 1 || checks[0].SHA != headA {
+		t.Errorf("Checks() = %+v, %v; want сохранённое наблюдение CI на %s", checks, err, headA)
+	}
+	if pull, err := f.st.PullRequest(ctx, f.attempt.ID); err != nil || pull.Number != 7 || pull.HeadSHA != headA {
+		t.Errorf("PullRequest() = %+v, %v; want сохранённый PR", pull, err)
+	}
+	if calls, err := f.st.AttemptCalls(ctx, f.attempt.ID); err != nil || len(calls) != 2 || calls[1].Role != runner.RoleReviewer {
+		t.Errorf("AttemptCalls() = %+v, %v; want сохранённые вызовы developer и reviewer", calls, err)
+	}
+	if _, err := f.st.Slot(ctx, f.attempt.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("Slot() error = %v; want %v: слот свободен", err, store.ErrNotFound)
+	}
+	// Результат не done и не подтверждён: потомки задачи ждут.
+	if confirmed, err := f.st.Confirmed(ctx, f.task.ID); err != nil || confirmed {
+		t.Errorf("Confirmed() = %t, %v; want false", confirmed, err)
+	}
+	if attempt := f.attemptNow(); attempt.MergeSHA != "" || attempt.Stage == store.StageDone {
+		t.Errorf("попытка = %+v; want без коммита мержа и не done", attempt)
+	}
+	// Повторный шаг, сверка и шаг мержа возвращают сохранённое состояние.
+	if again := f.step(); again != ended || len(f.roles.commands) != 2 {
+		t.Errorf("повторный Step() = %+v, команд %d; want то же состояние без выдачи", again, len(f.roles.commands))
+	}
+	if saved, err := f.d.Recover(ctx, f.task.ID); err != nil || saved != ended {
+		t.Errorf("Recover() = %+v, %v; want сохранённое состояние", saved, err)
+	}
+	if merged, err := f.d.Merge(ctx, f.task.ID); err != nil || merged.Result != ended {
+		t.Errorf("Merge() = %+v, %v; want сохранённое состояние", merged, err)
+	}
+	// Независимая задача продолжает работу: слот один, и он достаётся ей.
+	other, err := f.st.Reserve(ctx, github.Issue{RepoID: "R_kgDOB", IssueID: "I_8", Number: 8, Title: "Независимая",
+		Body: "Тело", URL: "https://github.com/example/tp/issues/8"}, 1)
+	if err != nil {
+		t.Fatalf("Reserve() независимой задачи error = %v; want слот свободен", err)
+	}
+	f.gh.pull = github.PullRequest{}
+	if got, err := f.d.Step(ctx, other.Task.ID); err != nil || got.Stage != store.StageWaitingPR || len(f.roles.commands) != 3 {
+		t.Errorf("Step() независимой задачи = %+v, %v, команд %d; want её первый вызов developer", got, err, len(f.roles.commands))
+	}
+}
+
+// TestTheExceptionWithTheFlagOnWaitsForTheOwnerWithANotice covers the second example of the
+// contract: with human.exception = true the attempt goes to the human with a notice and waits.
+// The notice carries the cause, the question, the two decisions, the link to the discussion of
+// the issue, the version of the attempt and the version of the policy, with its delivery event;
+// the issue has the label. A repeated step reads the discussion, creates no second notice and
+// no second label; an independent task goes on; the wait survives the restart.
+func TestTheExceptionWithTheFlagOnWaitsForTheOwnerWithANotice(t *testing.T) {
+	f := newFixture(t, 1)
+	notice := f.waitsForTheOwner()
+	ended := Result{Stage: store.StageNeedsHuman, Reason: f.attemptNow().Reason, SHA: headA}
+	ctx := context.Background()
+	if len(noticesOf(t, f)) != 1 || notice.State != store.NoticeOpen || notice.Kind != ExceptionKind ||
+		notice.RepoID != "R_kgDOB" || notice.AttemptID != f.attempt.ID || notice.Object != "issue #11" ||
+		notice.Version != headA || notice.Reason != ended.Reason || notice.Number != 11 ||
+		notice.Discussion != f.task.URL || notice.PolicyVersion != policyVersion {
+		t.Fatalf("обращения = %+v; want одно открытое обращение об исключении с причиной, версией попытки и ссылкой", noticesOf(t, f))
+	}
+	if !strings.Contains(notice.Question, "Продолжить работу над задачей или прекратить её") || len(notice.Options) != 2 ||
+		notice.Options[0].Action != "approve" || notice.Options[1].Action != "reject" ||
+		!strings.Contains(notice.Options[0].Title, "один шаг сверх предела") {
+		t.Errorf("вопрос = %q, решения = %+v; want вопрос и два решения", notice.Question, notice.Options)
+	}
+	if delivery, err := f.st.Delivery(ctx, notice.ID); err != nil || delivery.NoticeID != notice.ID ||
+		delivery.State != store.DeliveryPending {
+		t.Errorf("Delivery() = %+v, %v; want одно ожидаемое событие доставки", delivery, err)
+	}
+	if len(f.gh.labeled) != 1 || !labelled(f) {
+		t.Errorf("меток %d, метка на месте %v; want %s один раз", len(f.gh.labeled), labelled(f), store.LabelNeedsHuman)
+	}
+
+	// Повторный шаг читает обсуждение, не пишет второй метки и второго обращения; без ответа
+	// ожидание стоит, и причина говорит об этом.
+	reads := f.gh.commentReads
+	again := f.step()
+	if again.Stage != store.StageNeedsHuman || again.Reason != ended.Reason ||
+		!strings.Contains(again.Cause, "нет ответа на обращение "+fmt.Sprint(notice.ID)) {
+		t.Errorf("повторный Step() = %+v; want то же ожидание с причиной об отсутствии ответа", again)
+	}
+	if f.gh.commentReads != reads+1 || len(f.gh.labeled) != 1 || len(noticesOf(t, f)) != 1 {
+		t.Errorf("прочитано %d (было %d), меток %d, обращений %d; want +1 чтение, без новой метки и обращения",
+			f.gh.commentReads, reads, len(f.gh.labeled), len(noticesOf(t, f)))
+	}
+	// Независимая задача движется, пока эта ждёт.
+	other, err := f.st.Reserve(ctx, github.Issue{RepoID: "R_kgDOB", IssueID: "I_8", Number: 8, Title: "Независимая",
+		Body: "Тело", URL: "https://github.com/example/tp/issues/8"}, 1)
+	if err != nil {
+		t.Fatalf("Reserve() независимой задачи error = %v; want слот свободен", err)
+	}
+	f.gh.pull = github.PullRequest{}
+	if got, err := f.d.Step(ctx, other.Task.ID); err != nil || got.Stage != store.StageWaitingPR || len(f.roles.commands) != 3 {
+		t.Errorf("Step() независимой задачи = %+v, %v, команд %d; want её работа идёт, пока первая ждёт", got, err, len(f.roles.commands))
+	}
+	// Перезапуск КМ не теряет ожидание.
+	f.restart()
+	f.gh.pull = github.PullRequest{Number: 7, State: "open", HeadBranch: branch, BaseBranch: base, HeadSHA: headA}
+	if got, err := f.d.Step(ctx, f.task.ID); err != nil || got.Stage != store.StageNeedsHuman || len(noticesOf(t, f)) != 1 {
+		t.Errorf("Step() после перезапуска = %+v, %v, обращений %d; want то же ожидание", got, err, len(noticesOf(t, f)))
+	}
+}
+
+// TestTheRefusalOfTheOwnerEndsTheAttemptWithoutSuccess covers the decision of the owner: a
+// valid refusal in the discussion of the issue takes the label off, closes the notice, stores
+// the decision, and ends the attempt without success with the cause and the source of the
+// decision — the author and the link to the comment.
+func TestTheRefusalOfTheOwnerEndsTheAttemptWithoutSuccess(t *testing.T) {
+	f := newFixture(t, 1)
+	notice := f.waitsForTheOwner()
+	ctx := context.Background()
+	f.gh.discussion = []github.Comment{answer(notice.ID, "reject", headA, "MinistrBob", laterThanEveryCall(f))}
+	result := f.step()
+	if result.Stage != store.StageUnsuccessful || !strings.Contains(result.Reason, "исчерпан предел повторов ревью: 1 из 1") ||
+		!strings.Contains(result.Reason, "прекращено по решению MinistrBob") ||
+		!strings.Contains(result.Reason, f.gh.discussion[0].URL) || result.Cause != "" {
+		t.Fatalf("Step() = %+v; want попытка, завершённая без успеха по решению владельца, со ссылкой", result)
+	}
+	if len(f.gh.unlabeled) != 1 || labelled(f) {
+		t.Errorf("снятий %d, метка на месте %v; want метка снята", len(f.gh.unlabeled), labelled(f))
+	}
+	if closed, err := f.st.Notice(ctx, notice.ID); err != nil || closed.State != store.NoticeResolved {
+		t.Errorf("Notice() = %+v, %v; want решённое обращение", closed, err)
+	}
+	if decision, err := f.st.Decision(ctx, notice.ID); err != nil || decision.Action != "reject" ||
+		decision.Author != "MinistrBob" || decision.CommentURL != f.gh.discussion[0].URL || decision.PolicyVersion != policyVersion {
+		t.Errorf("Decision() = %+v, %v; want записанный отказ владельца", decision, err)
+	}
+	if _, err := f.st.Slot(ctx, f.attempt.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("Slot() error = %v; want %v: слот свободен", err, store.ErrNotFound)
+	}
+	if confirmed, err := f.st.Confirmed(ctx, f.task.ID); err != nil || confirmed {
+		t.Errorf("Confirmed() = %t, %v; want false", confirmed, err)
+	}
+	if last := lastEvent(t, f); last.Stage != store.StageUnsuccessful || last.Kind != "" ||
+		!strings.Contains(last.Reason, "прекращено по решению") {
+		t.Errorf("последняя запись = %+v; want запись о завершении без успеха по решению", last)
+	}
+	if again := f.step(); again != result {
+		t.Errorf("повторный Step() = %+v; want то же состояние", again)
+	}
+}
+
+// TestTheApprovalOfTheOwnerGrantsOneStepPastTheLimit covers the approval: the attempt returns to
+// the stage the exception began in, the label leaves the issue, and the next step runs once past
+// the limit that stopped it — one more call of the reviewer. That one step is all the approval
+// grants: when the call ends without a verdict again, the limit is reached again, and the attempt
+// asks the owner anew with a new notice. No budget is extended automatically.
+func TestTheApprovalOfTheOwnerGrantsOneStepPastTheLimit(t *testing.T) {
+	f := newFixture(t, 1)
+	notice := f.waitsForTheOwner()
+	ended := Result{Stage: store.StageNeedsHuman, Reason: notice.Reason, SHA: headA}
+	ctx := context.Background()
+	calls := len(f.roles.commands)
+	f.gh.discussion = []github.Comment{answer(notice.ID, "approve", headA, "MinistrBob", laterThanEveryCall(f))}
+	returned := f.step()
+	if returned.Stage != store.StageReviewing || returned.SHA != headA ||
+		!strings.Contains(returned.Reason, "решение MinistrBob: продолжить работу над задачей") ||
+		!strings.Contains(returned.Reason, f.gh.discussion[0].URL) || returned.Cause != "" {
+		t.Fatalf("Step() = %+v; want возврат в reviewing с записью о решении владельца", returned)
+	}
+	if len(f.gh.unlabeled) != 1 || labelled(f) {
+		t.Errorf("снятий %d, метка на месте %v; want метка снята", len(f.gh.unlabeled), labelled(f))
+	}
+	if granted, err := f.st.Granted(ctx, f.attempt.ID); err != nil || !granted {
+		t.Errorf("Granted() = %t, %v; want true: один шаг сверх предела", granted, err)
+	}
+	if spent, err := f.st.IssuedCalls(ctx, f.attempt.ID, store.StageReviewing, runner.RoleReviewer); err != nil || spent != 1 {
+		t.Errorf("IssuedCalls() = %d, %v; want 1: решение — не выдача, счёт прежний", spent, err)
+	}
+	// Один шаг сверх предела: второй вызов reviewer на том же HEAD.
+	next := f.step()
+	if next.Stage != store.StageReviewing || len(f.roles.commands) != calls+1 {
+		t.Fatalf("Step() после решения = %+v, команд %d (было %d); want ещё один вызов reviewer", next, len(f.roles.commands), calls)
+	}
+	if granted, _ := f.st.Granted(ctx, f.attempt.ID); granted {
+		t.Errorf("Granted() после шага = true; want false: разрешение потрачено")
+	}
+	if spent, err := f.st.IssuedCalls(ctx, f.attempt.ID, store.StageReviewing, runner.RoleReviewer); err != nil || spent != 2 {
+		t.Errorf("IssuedCalls() после шага = %d, %v; want 2: один вызов сверх предела", spent, err)
+	}
+	// Новый вызов тоже без вердикта: предел достигнут снова, и владелец спрошен заново.
+	again := f.step()
+	if again.Stage != store.StageNeedsHuman || !strings.Contains(again.Reason, "исчерпан предел повторов ревью: 2 из 1") ||
+		again.Reason == ended.Reason {
+		t.Fatalf("Step() после исчерпания = %+v; want needs-human с новой причиной: 2 из 1", again)
+	}
+	notices := noticesOf(t, f)
+	if len(notices) != 2 || notices[0].State != store.NoticeResolved || notices[1].State != store.NoticeOpen ||
+		notices[1].Reason != again.Reason || len(f.gh.labeled) != 2 {
+		t.Errorf("обращения = %+v, меток %d; want решённое и новое открытое, метка поставлена снова", notices, len(f.gh.labeled))
+	}
+	if len(f.roles.commands) != calls+1 {
+		t.Errorf("команд %d; want без третьего вызова: бюджет не продлевается сам", len(f.roles.commands))
+	}
+}
+
+// TestTheApprovalReturnsTheWaitForAPullRequestToTheDeveloper covers the exception of the wait for
+// a pull request that ran out: the notice names the revision of the issue as its version —
+// there is no commit yet —, and the approval returns the attempt to the developer, who is called
+// again in the same session; the wait starts anew.
+func TestTheApprovalReturnsTheWaitForAPullRequestToTheDeveloper(t *testing.T) {
+	f := newFixture(t, 0)
+	f.withPolicy(true)
+	ctx := context.Background()
+	clock := f.clock()
+	f.roles.failed = refusal
+	f.roles.changes = runner.Changes{Branch: branch, Head: headA, Diff: "+правка\n"}
+	if first := f.step(); first.Stage != store.StageWaitingPR {
+		t.Fatalf("Step() = %+v; want ожидание PR", first)
+	}
+	call := f.roles.calls[0]
+	f.afterTheWait(clock, call)
+	if ended := f.step(); ended.Stage != store.StageNeedsHuman || len(f.gh.labeled) != 1 {
+		t.Fatalf("Step() по таймауту = %+v, меток %d; want needs-human с меткой", ended, len(f.gh.labeled))
+	}
+	notice := noticesOf(t, f)[0]
+	if notice.Version != versionOf(f.attemptNow()) || len(notice.Version) != 64 || notice.Object != "issue #11" ||
+		notice.Reason != f.attemptNow().Reason {
+		t.Fatalf("обращение = %+v; want версия — редакция тела issue", notice)
+	}
+	f.gh.issueLabels = []string{store.LabelNeedsHuman}
+	f.gh.discussion = []github.Comment{answer(notice.ID, "approve", notice.Version, "MinistrBob", laterThanEveryCall(f))}
+	if returned := f.step(); returned.Stage != store.StageDeveloping || len(f.gh.unlabeled) != 1 {
+		t.Fatalf("Step() после решения = %+v, снятий %d; want возврат в developing и метка снята", returned, len(f.gh.unlabeled))
+	}
+	if kept, err := f.st.Snapshot(ctx, f.attempt.ID); err != nil || kept.CallID != call.ID || kept.Diff != "+правка\n" {
+		t.Errorf("Snapshot() = %+v, %v; want снимок ожидания сохранён", kept, err)
+	}
+	if next := f.step(); next.Stage != store.StageWaitingPR || len(f.roles.commands) != 2 {
+		t.Errorf("Step() после возврата = %+v, команд %d; want новый вызов developer и ожидание PR заново", next, len(f.roles.commands))
+	}
+}
+
+// TestTheCommentOfACallOfARoleIsNoAnswer covers the last criterion: the roles work under the
+// account of the owner of the project, so a comment of that account with a valid line of an
+// answer means nothing when it was written while a call of a role ran — or after a call whose
+// stop nobody confirmed. The cause names the comment and the call; the notice stays open, the
+// label stands and nothing is issued. The same line written once no role runs decides.
+func TestTheCommentOfACallOfARoleIsNoAnswer(t *testing.T) {
+	// Комментарий учётной записи владельца, написанный во время вызова reviewer, — комментарий
+	// роли: причина называет его и вызов, обращение открыто, метка стоит, ничего не выдано.
+	f := newFixture(t, 1)
+	notice := f.waitsForTheOwner()
+	call := reviewerCall(f)
+	f.gh.discussion = []github.Comment{answer(notice.ID, "approve", headA, "MinistrBob", call.StartedAt.Add(time.Second))}
+	held := f.step()
+	if held.Stage != store.StageNeedsHuman || !strings.Contains(held.Cause,
+		"написан во время вызова "+fmt.Sprint(call.ID)+" роли reviewer") ||
+		!strings.Contains(held.Cause, f.gh.discussion[0].URL) {
+		t.Fatalf("Step() с комментарием вызова = %+v; want ожидание с причиной о комментарии вызова роли", held)
+	}
+	if len(f.gh.unlabeled) != 0 || !labelled(f) || len(f.roles.commands) != 2 {
+		t.Errorf("снятий %d, метка на месте %v, команд %d; want метка стоит и ничего не выдано",
+			len(f.gh.unlabeled), labelled(f), len(f.roles.commands))
+	}
+	if open, err := f.st.AttemptNotices(context.Background(), f.attempt.ID, store.NoticeOpen); err != nil || len(open) != 1 {
+		t.Errorf("открытых обращений = %+v, %v; want обращение открыто", open, err)
+	}
+	if _, err := f.st.Decision(context.Background(), notice.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("Decision() error = %v; want %v: решения нет", err, store.ErrNotFound)
+	}
+
+	// Тот же комментарий после вызова — ответ владельца: ожидание кончается возвратом в ревью.
+	f.gh.discussion = append(f.gh.discussion, answer(notice.ID, "approve", headA, "MinistrBob", laterThanEveryCall(f)))
+	if returned := f.step(); returned.Stage != store.StageReviewing || len(f.gh.unlabeled) != 1 {
+		t.Errorf("Step() с ответом после вызова = %+v, снятий %d; want возврат из ожидания по ответу владельца",
+			returned, len(f.gh.unlabeled))
+	}
+}
+
+// TestTheFlagTurnedOffWhileTheAttemptWaitedEndsItByTheRule covers the change of the policy while
+// the attempt waited for the owner: under the flag turned off the pending transition is evaluated
+// anew, the coordinator decides by its rule — the attempt ends without success —, the label
+// leaves the issue and the notice is withdrawn: nobody is asked any more.
+func TestTheFlagTurnedOffWhileTheAttemptWaitedEndsItByTheRule(t *testing.T) {
+	f := newFixture(t, 1)
+	notice := f.waitsForTheOwner()
+	ctx := context.Background()
+	f.withPolicy(false)
+	result := f.step()
+	if result.Stage != store.StageUnsuccessful ||
+		!strings.Contains(result.Reason, "решение КМ: human.exception = false (политика "+policyVersion+")") {
+		t.Fatalf("Step() после смены флага = %+v; want попытка, завершённая без успеха по правилу политики", result)
+	}
+	if closed, err := f.st.Notice(ctx, notice.ID); err != nil || closed.State != store.NoticeWithdrawn {
+		t.Errorf("Notice() = %+v, %v; want отозванное обращение", closed, err)
+	}
+	if len(f.gh.unlabeled) != 1 || labelled(f) {
+		t.Errorf("снятий %d, метка на месте %v; want метка снята", len(f.gh.unlabeled), labelled(f))
+	}
+	if _, err := f.st.Decision(ctx, notice.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("Decision() error = %v; want %v", err, store.ErrNotFound)
+	}
+}
+
+// TestAWaitThatIsSetByDesignIsNoExceptionHoweverLongGitHubFails covers the sixth criterion: the
+// wait for a decision of the human is set by design, and a failure of the reading of its
+// discussion because GitHub is unavailable is no exception — the reading is postponed, spends
+// no repeat and never ends the attempt, beyond the limit of the repeats.
+func TestAWaitThatIsSetByDesignIsNoExceptionHoweverLongGitHubFails(t *testing.T) {
+	f := newFixture(t, 1)
+	f.withPolicy(true)
+	f.config.Retries, f.config.RetryPause = 1, time.Minute
+	f.rebuild()
+	notice := f.waitsForTheOwner()
+	clock := f.clock()
+	ctx := context.Background()
+	f.gh.commentsErr = fmt.Errorf("обсуждение example/tp#11: %w", github.ErrUnavailable)
+	for i := 1; i <= 4; i++ {
+		*clock = clock.Add(time.Minute)
+		if _, err := f.d.Step(ctx, f.task.ID); !errors.Is(err, github.ErrUnavailable) {
+			t.Fatalf("Step() №%d при отказе GitHub error = %v; want %v", i, err, github.ErrUnavailable)
+		}
+		f.expectStage(store.StageNeedsHuman, headA, "исчерпан предел повторов ревью: 1 из 1")
+	}
+	if pending, err := f.st.Retry(ctx, f.attempt.ID); err != nil || pending.Spent != 0 || pending.Repeats != 1 {
+		t.Errorf("Retry() = %+v, %v; want счёт 0 из 1: ожидание не расходует повторы", pending, err)
+	}
+	if open, err := f.st.AttemptNotices(ctx, f.attempt.ID, store.NoticeOpen); err != nil || len(open) != 1 || open[0].ID != notice.ID {
+		t.Errorf("открытых обращений = %+v, %v; want то же открытое обращение", open, err)
+	}
+	if len(f.gh.unlabeled) != 0 || len(f.gh.labeled) != 1 {
+		t.Errorf("меток %d, снятий %d; want метка стоит", len(f.gh.labeled), len(f.gh.unlabeled))
+	}
+}
+
+// TestAWaitForADecisionOfAnotherKindIsNoExceptionWithTheFlagOff covers the second half of the
+// sixth criterion: a wait that the dispatcher sets by design for a decision of another kind —
+// the wait for the decision about the merge — is not an exception of the task. With the flag
+// human.exception off the attempt keeps waiting: no label is taken off, no discussion is read for
+// an exception, and the attempt does not end without success.
+func TestAWaitForADecisionOfAnotherKindIsNoExceptionWithTheFlagOff(t *testing.T) {
+	f := newFixture(t, 0)
+	f.withPolicy(false)
+	ctx := context.Background()
+	if _, err := f.st.SetStage(ctx, f.attempt.ID, store.StageNeedsHuman, "допуск к мержу ждёт решения владельца", headA, 0, ""); err != nil {
+		t.Fatalf("SetStage() error = %v", err)
+	}
+	if _, _, err := f.st.WaitForDecision(ctx, store.Notice{RepoID: "R_kgDOB", AttemptID: f.attempt.ID,
+		Kind: "pr", Object: "PR #7", Version: headA, Reason: "допуск к мержу ждёт решения владельца",
+		Question: "Выполнить мерж PR #7?", Options: []store.Option{{Action: "approve", Title: "Выполнить мерж"}},
+		Number: 7, Discussion: prURL, PolicyVersion: policyVersion}); err != nil {
+		t.Fatalf("WaitForDecision() error = %v", err)
+	}
+	saved := Result{Stage: store.StageNeedsHuman, Reason: "допуск к мержу ждёт решения владельца", SHA: headA}
+	before := len(events(t, f))
+	if got := f.step(); got != saved || len(f.gh.unlabeled) != 0 || f.gh.commentReads != 0 {
+		t.Errorf("Step() в ожидании решения о мерже = %+v, снятий %d, чтений %d; want сохранённое состояние без разбора",
+			got, len(f.gh.unlabeled), f.gh.commentReads)
+	}
+	if open, err := f.st.AttemptNotices(ctx, f.attempt.ID, store.NoticeOpen); err != nil || len(open) != 1 || open[0].Kind != "pr" {
+		t.Errorf("открытых обращений = %+v, %v; want то же открытое обращение о мерже", open, err)
+	}
+	if after := events(t, f); len(after) != before || after[len(after)-1].Stage != store.StageNeedsHuman {
+		t.Errorf("записей %d (было %d); want без новых записей", len(after), before)
+	}
+}
+
+// TestTheFirstCallThatFailedBeforeTheStartFollowsTheFlagOnceItsStopIsConfirmed covers the first
+// call that failed before the role started and whose stop nobody confirmed at first: the attempt
+// goes to the human because of the stop — with the label and without a notice, whatever the flag
+// says —, and once a check confirms the stop, the failure is an exception: by the flag off the
+// attempt ends without success and the label leaves the issue; by the flag on the notice is
+// stored for the cause and the label stands.
+func TestTheFirstCallThatFailedBeforeTheStartFollowsTheFlagOnceItsStopIsConfirmed(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		human   bool
+		stage   string
+		notices int
+	}{{name: "the flag off", stage: store.StageUnsuccessful}, {name: "the flag on", human: true, stage: store.StageNeedsHuman, notices: 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, 0)
+			f.withPolicy(tc.human)
+			ctx := context.Background()
+			f.roles.unknown, f.roles.failed, f.roles.bare = true, refusal, true
+			if held := f.step(); held.Stage != store.StageNeedsHuman || len(f.gh.labeled) != 1 || len(noticesOf(t, f)) != 0 {
+				t.Fatalf("Step() = %+v, меток %d, обращений %d; want needs-human с меткой и без обращения, пока остановка не подтверждена",
+					held, len(f.gh.labeled), len(noticesOf(t, f)))
+			}
+			f.roles.recheckErr = fmt.Errorf("попытка %d: %w: контейнер вызова продолжает работать", f.attempt.ID, store.ErrCallActive)
+			if _, err := f.d.Recheck(ctx, f.task.ID); err != nil {
+				t.Fatalf("Recheck() без подтверждения error = %v", err)
+			}
+			f.roles.recheckErr = nil
+			returned, err := f.d.Recheck(ctx, f.task.ID)
+			if err != nil || returned.Stage != tc.stage || !strings.Contains(returned.Reason, refusal) {
+				t.Fatalf("Recheck() с подтверждением = %+v, %v; want %s с причиной вызова", returned, err, tc.stage)
+			}
+			if notices := noticesOf(t, f); len(notices) != tc.notices {
+				t.Errorf("обращений = %+v; want %d", notices, tc.notices)
+			}
+			if tc.human {
+				if len(f.gh.unlabeled) != 0 || !labelled(f) {
+					t.Errorf("снятий %d, метка на месте %v; want метка стоит, пока владелец не решил", len(f.gh.unlabeled), labelled(f))
+				}
+			} else if len(f.gh.unlabeled) != 1 || labelled(f) {
+				t.Errorf("снятий %d, метка на месте %v; want метка снята", len(f.gh.unlabeled), labelled(f))
+			}
+			if len(f.roles.commands) != 1 {
+				t.Errorf("команд %d; want 1: повторной выдачи нет", len(f.roles.commands))
+			}
+		})
+	}
+}
+
+// TestTheTransitionToTheHumanWithAPolicyPutsTheLabelFirst covers the order of the transition:
+// the label comes first, so while GitHub refuses it no notice is stored and the journal gets
+// no entry; the step that follows makes the transition.
+func TestTheTransitionToTheHumanWithAPolicyPutsTheLabelFirst(t *testing.T) {
+	f := newFixture(t, 1)
+	f.withPolicy(true)
+	ctx := context.Background()
+	f.openPull(headA)
+	f.step()
+	f.step()
+	f.gh.labelErr = github.ErrUnavailable
+	if _, err := f.d.Step(ctx, f.task.ID); !errors.Is(err, github.ErrUnavailable) {
+		t.Fatalf("Step() при отказе на метке error = %v; want %v", err, github.ErrUnavailable)
+	}
+	f.expectStage(store.StageReviewing, headA, "не подтверждён")
+	if entries, err := f.st.Events(ctx, f.attempt.ID); err != nil || len(entries) != 3 {
+		t.Errorf("записей = %+v, %v; want три записи до исключения и ни одной об ожидании", entries, err)
+	}
+	if notices := noticesOf(t, f); len(notices) != 0 {
+		t.Errorf("обращения = %+v; want ни одного: метка ставится до обращения", notices)
+	}
+	f.gh.labelErr = nil
+	if done := f.step(); done.Stage != store.StageNeedsHuman || len(noticesOf(t, f)) != 1 {
+		t.Errorf("Step() после восстановления GitHub = %+v; want needs-human с обращением", done)
+	}
+}
+
+// TestNewValidatesTheRepeatsAndTheException covers the config of the repeats and of the
+// exception: the limit and the pause cannot be negative, the limit is DefaultRetries when zero,
+// and an exception needs the version of the policy and who decides.
+func TestNewValidatesTheRepeatsAndTheException(t *testing.T) {
+	f := newFixture(t, 0)
+	if f.d.config.Retries != DefaultRetries || f.d.config.RetryPause != 0 {
+		t.Errorf("по умолчанию повторов %d, пауза %s; want %d и без паузы", f.d.config.Retries, f.d.config.RetryPause, DefaultRetries)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*Config)
+	}{
+		{"negative limit", func(c *Config) { c.Retries = -1 }},
+		{"negative pause", func(c *Config) { c.RetryPause = -time.Second }},
+		{"exception without version", func(c *Config) { c.Exception = &Exception{Human: true, Deciders: theOwner} }},
+		{"exception without deciders", func(c *Config) { c.Exception = &Exception{Human: true, Version: policyVersion} }},
+	} {
+		config := f.config
+		tc.change(&config)
+		if _, err := New(f.st, f.gh, f.roles, config); !errors.Is(err, ErrInvalid) {
+			t.Errorf("New(%s) error = %v; want %v", tc.name, err, ErrInvalid)
+		}
+	}
+}
