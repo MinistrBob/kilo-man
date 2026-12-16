@@ -113,9 +113,8 @@ func TestWaitForDecisionKeepsTheNoticeAndItsDeliveryInOneTransaction(t *testing.
 }
 
 // TestWaitForDecisionRepeatedInTheSameStateKeepsTheNoticeAndItsEvent covers the repeated poll
-// of the wait that did not change: the same notice comes back, with its identifier, and no
-// second notice and no second delivery event are stored. A call that says the same version
-// with another cause changes the open notice and leaves its event alone.
+// of the wait that did not change: the same notice comes back, with its identifier and its
+// time, and no second notice and no second delivery event are stored.
 func TestWaitForDecisionRepeatedInTheSameStateKeepsTheNoticeAndItsEvent(t *testing.T) {
 	wait, st := noticeOf(t, commitB)
 	ctx := context.Background()
@@ -125,24 +124,81 @@ func TestWaitForDecisionRepeatedInTheSameStateKeepsTheNoticeAndItsEvent(t *testi
 	}
 	again, created, err := st.WaitForDecision(ctx, wait)
 	if err != nil || created || again.ID != first.ID || !again.CreatedAt.Equal(first.CreatedAt) ||
-		!again.UpdatedAt.Equal(first.UpdatedAt) {
+		!again.UpdatedAt.Equal(first.UpdatedAt) || !reflect.DeepEqual(again.Options, first.Options) {
 		t.Errorf("повторный WaitForDecision() = %+v, %t, %v; want обращение %+v без новой записи", again, created, err, first)
 	}
 	if open, _, _, deliveries, _ := notices(t, st); open != 1 || deliveries != 1 {
 		t.Errorf("после повтора открыто %d обращений и %d событий; want 1 и 1", open, deliveries)
 	}
-
-	changed := wait
-	changed.Reason, changed.Question = "HEAD PR сменился на тот же коммит после сверки", "Тот же вопрос иначе"
-	refreshed, created, err := st.WaitForDecision(ctx, changed)
-	if err != nil || created || refreshed.ID != first.ID || refreshed.Reason != changed.Reason ||
-		refreshed.Question != changed.Question || refreshed.State != NoticeOpen ||
-		!refreshed.CreatedAt.Equal(first.CreatedAt) {
-		t.Errorf("WaitForDecision() с иной причиной = %+v, %t, %v; want обращение %d с новым вопросом", refreshed, created,
-			err, first.ID)
+	if byKey, err := st.OpenNotice(ctx, "R_kgDOB", "pr", "PR #8"); err != nil || byKey.ID != first.ID {
+		t.Errorf("OpenNotice() после повтора = %+v, %v; want то же открытое обращение %d", byKey, err, first.ID)
 	}
-	if open, _, _, deliveries, _ := notices(t, st); open != 1 || deliveries != 1 {
-		t.Errorf("после иной причины открыто %d обращений и %d событий; want 1 и 1: событие доставки одно", open, deliveries)
+}
+
+// TestWaitForDecisionWithAnotherQuestionReplacesTheOpenNotice covers another question for the
+// same version: the open notice is closed as superseded and a new one is stored with its own
+// identifier and exactly one new delivery event — the notice is never changed in place, so an
+// answer by the former identifier decides nothing.
+func TestWaitForDecisionWithAnotherQuestionReplacesTheOpenNotice(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(n *Notice)
+	}{
+		{name: "another question", change: func(n *Notice) { n.Question = "Мерж после сверки с новой базой?" }},
+		{name: "another cause", change: func(n *Notice) { n.Reason = "база develop продвинулась" }},
+		{name: "other possible decisions", change: func(n *Notice) {
+			n.Options = []Option{{Action: "approve", Title: "Да"}}
+		}},
+		{name: "another link", change: func(n *Notice) {
+			n.Discussion = "https://github.com/example/tp/issues/12"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wait, st := noticeOf(t, commitB)
+			ctx := context.Background()
+			first, _, err := st.WaitForDecision(ctx, wait)
+			if err != nil {
+				t.Fatalf("WaitForDecision() error = %v", err)
+			}
+			changed := wait
+			tc.change(&changed)
+			second, created, err := st.WaitForDecision(ctx, changed)
+			if err != nil || !created || second.ID == first.ID || second.State != NoticeOpen ||
+				second.Version != commitB || second.Question != changed.Question || second.Reason != changed.Reason ||
+				!reflect.DeepEqual(second.Options, changed.Options) || second.Discussion != changed.Discussion ||
+				!second.CreatedAt.After(first.CreatedAt) {
+				t.Fatalf("WaitForDecision() с иным вопросом = %+v, %t, %v; want новое открытое обращение той же версии",
+					second, created, err)
+			}
+			if open, superseded, resolved, deliveries, decisions := notices(t, st); open != 1 || superseded != 1 ||
+				resolved != 0 || deliveries != 2 || decisions != 0 {
+				t.Errorf("в базе открыто %d, заменено %d, решено %d, событий доставки %d, решений %d; want 1, 1, 0, 2, 0",
+					open, superseded, resolved, deliveries, decisions)
+			}
+			if former, err := st.Notice(ctx, first.ID); err != nil || former.State != NoticeSuperseded ||
+				former.Question != wait.Question || !former.UpdatedAt.After(first.CreatedAt) {
+				t.Errorf("Notice(%d) = %+v, %v; want заменённое обращение с прежним вопросом", first.ID, former, err)
+			}
+			// Ответ по идентификатору заменённого обращения ничего не записывает.
+			if decision, err := st.ResolveNotice(ctx, first.ID, Answer{Action: "approve", Author: "MinistrBob",
+				CommentID: "IC_1", CommentURL: "u", At: answerAt}); !errors.Is(err, ErrNoticeClosed) ||
+				decision != (Decision{}) {
+				t.Errorf("ResolveNotice(заменённого) = %+v, %v; want пустая запись и %v", decision, err, ErrNoticeClosed)
+			}
+			if _, _, _, deliveries, decisions := notices(t, st); deliveries != 2 || decisions != 0 {
+				t.Errorf("после ответа по прежнему идентификатору событий %d, решений %d; want 2 и 0",
+					deliveries, decisions)
+			}
+			// Новое обращение получает своё событие доставки и решается по своему идентификатору.
+			if delivery, err := st.Delivery(ctx, second.ID); err != nil || delivery.State != DeliveryPending ||
+				delivery.NoticeID != second.ID {
+				t.Errorf("Delivery(%d) = %+v, %v; want своё ожидаемое событие нового обращения", second.ID, delivery, err)
+			}
+			if decision, err := st.ResolveNotice(ctx, second.ID, Answer{Action: "approve", Author: "MinistrBob",
+				CommentID: "IC_2", CommentURL: "u2", At: answerAt}); err != nil || decision.NoticeID != second.ID {
+				t.Errorf("ResolveNotice(нового) = %+v, %v; want решение по новому обращению", decision, err)
+			}
+		})
 	}
 }
 

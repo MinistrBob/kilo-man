@@ -165,13 +165,13 @@ const noticeColumns = `id, repo_id, attempt_id, kind, object, version, reason, q
 
 // WaitForDecision stores the wait for a human decision in one transaction: the notice with its
 // cause, question, possible decisions and link to the discussion, and its one delivery event,
-// pending. The notice is identified by the project, the kind of the decision, the object and
-// its version: for a project and a kind one object has one open notice. A repeated call with
-// the same version returns that notice — its identifier and its event stand — and changes
-// nothing unless the cause, the question, the decisions or the link changed, which the open
-// notice then takes over without another event. A call with another version closes the open
-// notice as superseded and stores a new one with its own event. The second value reports
-// whether a notice was stored.
+// pending. The notice is identified by the project, the kind of the decision and the object:
+// for a project and a kind one object has one open notice. A repeated call that says the same
+// — the version, the cause, the question, the decisions and the link — returns that notice:
+// its identifier and its event stand, and nothing is stored. A call that says anything else
+// closes the open notice as superseded and stores a new one with its own identifier and its
+// own event: the owner who read the former question is asked anew, and an answer by the
+// former identifier decides nothing. The second value reports whether a notice was stored.
 func (s *Store) WaitForDecision(ctx context.Context, n Notice) (Notice, bool, error) {
 	options, err := optionsOf(n.Options)
 	if err != nil {
@@ -200,18 +200,11 @@ func (s *Store) WaitForDecision(ctx context.Context, n Notice) (Notice, bool, er
 	open, err := scanNotice(tx.QueryRowContext(ctx, `SELECT `+noticeColumns+` FROM notices
 		WHERE repo_id = ? AND kind = ? AND object = ? AND state = ?`, n.RepoID, n.Kind, n.Object, NoticeOpen))
 	switch {
-	case err == nil && open.Version == n.Version:
-		if same(open, n, options) {
-			return open, false, nil
-		}
-		if err := open.refresh(ctx, tx, n, options); err != nil {
-			return Notice{}, false, err
-		}
-		if err := tx.Commit(); err != nil {
-			return Notice{}, false, fmt.Errorf("ожидание решения: %w", err)
-		}
+	case err == nil && open.Version == n.Version && same(open, n, options):
 		return open, false, nil
 	case err == nil:
+		// The open notice says something else: it is closed, never changed in place. A question
+		// replaced under the same identifier would take an answer to what the owner never read.
 		if _, err := tx.ExecContext(ctx, `UPDATE notices SET state = ?, updated_at = ? WHERE id = ?`,
 			NoticeSuperseded, formatTime(now()), open.ID); err != nil {
 			return Notice{}, false, fmt.Errorf("ожидание решения: %w", err)
@@ -250,28 +243,14 @@ func (s *Store) WaitForDecision(ctx context.Context, n Notice) (Notice, bool, er
 	return n, true, nil
 }
 
-// same reports whether the open notice already says what the call says, so that nothing is
-// written for it. What identifies the notice — the project, the kind, the object and the
-// version — is equal by the way the notice was found.
+// same reports whether the open notice says what the call says, so that nothing is written for
+// it. The project, the kind and the object are equal by the way the notice was found; the
+// version is compared by the caller.
 func same(open, n Notice, options string) bool {
 	stored, _ := json.Marshal(open.Options)
 	return open.AttemptID == n.AttemptID && open.Reason == n.Reason && open.Question == n.Question &&
 		open.Number == n.Number && open.Discussion == n.Discussion && open.PolicyVersion == n.PolicyVersion &&
 		string(stored) == options
-}
-
-// refresh makes the open notice say what the call says, apart from what identifies it; the
-// event of the delivery stands as it is.
-func (n *Notice) refresh(ctx context.Context, tx *sql.Tx, fresh Notice, options string) error {
-	at := now()
-	if _, err := tx.ExecContext(ctx, `UPDATE notices SET attempt_id = ?, reason = ?, question = ?, options = ?, number = ?,
-		discussion = ?, policy_version = ?, updated_at = ? WHERE id = ?`, fresh.AttemptID, fresh.Reason, fresh.Question,
-		options, fresh.Number, fresh.Discussion, fresh.PolicyVersion, formatTime(at), n.ID); err != nil {
-		return fmt.Errorf("ожидание решения: %w", err)
-	}
-	n.AttemptID, n.Reason, n.Question, n.Options = fresh.AttemptID, fresh.Reason, fresh.Question, fresh.Options
-	n.Number, n.Discussion, n.PolicyVersion, n.UpdatedAt = fresh.Number, fresh.Discussion, fresh.PolicyVersion, at
-	return nil
 }
 
 // optionsOf checks the possible decisions of a notice and returns them as they are stored.
