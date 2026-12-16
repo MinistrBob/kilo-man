@@ -66,6 +66,9 @@ const (
 	// NoticeSuperseded means the object got another version and another notice took the place
 	// of this one: an answer to it decides nothing.
 	NoticeSuperseded = "superseded"
+	// NoticeWithdrawn means the wait ended without a decision — the coordinator decided by the
+	// rule of the policy of the project —: an answer to the notice decides nothing.
+	NoticeWithdrawn = "withdrawn"
 )
 
 // States of the delivery event of a notice.
@@ -95,7 +98,7 @@ type Option struct {
 // the decisions the answer may choose and Discussion the link to the discussion of GitHub
 // where the owner answers; Number is the issue or the pull request of that discussion.
 // PolicyVersion is the version of the policy the wait began under. State is NoticeOpen,
-// NoticeResolved or NoticeSuperseded.
+// NoticeResolved, NoticeSuperseded or NoticeWithdrawn.
 type Notice struct {
 	ID            int64
 	RepoID        string
@@ -399,6 +402,29 @@ func unresolved(ctx context.Context, tx *sql.Tx, noticeID int64) error {
 		return fmt.Errorf("решение по обращению: %w", err)
 	}
 	return fmt.Errorf("обращение %d в состоянии %s: %w", noticeID, state, ErrNoticeClosed)
+}
+
+// WithdrawNotice closes the open notice without a decision: its wait ended another way, and an
+// answer to the notice decides nothing any more. A notice that is not open stands as it is.
+func (s *Store) WithdrawNotice(ctx context.Context, noticeID int64) error {
+	if noticeID < 1 {
+		return fmt.Errorf("%w: идентификатор обращения должен быть положительным, получен %d", ErrInvalid, noticeID)
+	}
+	updated, err := s.db.ExecContext(ctx, `UPDATE notices SET state = ?, updated_at = ? WHERE id = ? AND state = ?`,
+		NoticeWithdrawn, formatTime(now()), noticeID, NoticeOpen)
+	if err != nil {
+		return fmt.Errorf("отзыв обращения %d: %w", noticeID, err)
+	}
+	if count, err := updated.RowsAffected(); err != nil {
+		return fmt.Errorf("отзыв обращения %d: %w", noticeID, err)
+	} else if count == 1 {
+		return nil
+	}
+	// Nothing was written: the notice is gone, or it is closed already.
+	if _, err := s.Notice(ctx, noticeID); err != nil {
+		return fmt.Errorf("отзыв обращения %d: %w", noticeID, err)
+	}
+	return nil
 }
 
 // ConfirmDelivery stores that the sender delivered the message of the notice and named it.

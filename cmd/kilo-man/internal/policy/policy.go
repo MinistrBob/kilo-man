@@ -34,11 +34,17 @@ var ErrInvalid = errors.New("недействительна")
 var sources = []string{github.SourceActions, github.SourceApp}
 
 // HumanFlags are the flags of the participation of the human in the order of the table of
-// change 001. A flag that is on waits for the human; every one is on by default.
+// change 001. A flag that is on waits for the human; every one is on by default. Only exception
+// may be off — the coordinator then ends the attempt without success instead of waiting —: the
+// decision of the coordinator by any other flag is not implemented yet, and the file refuses it.
 var HumanFlags = []string{
 	"spec", "change", "plan", "pr", "close_issue", "exception", "milestone", "release", "protected",
 	"production", "cleanup",
 }
+
+// FlagException names the flag of the exception of a task: a limit reached, a conflict or no
+// safe action left.
+const FlagException = "exception"
 
 // keys are the keys of the file of the policy. initiators, spec, owner and admins are
 // optional: without them the commands of M1 work as before, the assignment of an issue refuses
@@ -152,6 +158,17 @@ func (p Policy) Decides(login string) bool {
 		slices.ContainsFunc(p.Admins, func(admin string) bool { return strings.EqualFold(admin, login) })
 }
 
+// WaitsForTheHuman reports whether the flag of the human is on: an attempt the flag is about
+// goes to the human and waits. A flag the policy does not name — the key human without it, or a
+// value built without the flags — is on, as it is in a file that omits it: omitted means the
+// human decides.
+func (p Policy) WaitsForTheHuman(flag string) bool {
+	if on, named := p.Human[flag]; named {
+		return on
+	}
+	return true
+}
+
 // SameSet reports whether both lists name the same values: the spaces and the trailing slash
 // of every value are dropped, empty values and repetitions are ignored, the order does not
 // matter. Two empty lists are the same set.
@@ -260,8 +277,9 @@ func parse(path string, content []byte) (Policy, error) {
 }
 
 // flagsOf reads the object of the flags of the human into human, which already holds the
-// defaults. A flag that is off turns the decision of the coordinator on, which no task has
-// implemented yet: it is refused with the cause.
+// defaults. A flag that is off turns the decision of the coordinator on; by exception that
+// decision is implemented — the attempt ends without success —, and by every other flag it is
+// refused with the cause.
 func flagsOf(path string, raw json.RawMessage, human map[string]bool) error {
 	flags := map[string]json.RawMessage{}
 	if err := value(path, "human", raw, &flags); err != nil {
@@ -275,7 +293,7 @@ func flagsOf(path string, raw json.RawMessage, human map[string]bool) error {
 		if err := value(path, "human."+name, flags[name], &on); err != nil {
 			return err
 		}
-		if !on {
+		if !on && name != FlagException {
 			return invalid(path, "ключ human.%s: собственное решение КМ по флагу %s не реализовано; оставьте true",
 				name, name)
 		}

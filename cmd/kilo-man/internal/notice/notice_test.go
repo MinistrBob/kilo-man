@@ -398,6 +398,94 @@ func TestAnswerRefusesWhatIsNotIdentified(t *testing.T) {
 	assertNoDecision(t, st, notice)
 }
 
+// TestAnswerRefusesTheCommentOfACallOfARole covers the exclusion of the comments of the calls of
+// the roles: the roles work under the account of the owner of the project, so a line of an
+// answer written while a call ran — or after a call whose stop nobody confirmed — decides
+// nothing, whatever the body says and whoever is named its author. The notice stays open and the
+// cause names the comment and the call. Outside every call, with a minute for the clocks, the
+// same line of the same account decides; without the spans every comment is read as before.
+func TestAnswerRefusesTheCommentOfACallOfARole(t *testing.T) {
+	const minute = time.Minute
+	from := time.Date(2026, 12, 16, 17, 0, 0, 0, time.UTC)
+	to := from.Add(20 * minute)
+	stopped := Span{ID: 5, Role: "developer", From: from, To: to}
+	unknown := Span{ID: 6, Role: "reviewer", From: to, To: time.Time{}}
+	for _, tc := range []struct {
+		name  string
+		spans []Span
+		at    time.Time
+		want  string
+	}{
+		{name: "during the stopped call", spans: []Span{stopped}, at: from.Add(5 * minute), want: "вызова 5 роли developer"},
+		{name: "in the second of the start", spans: []Span{stopped}, at: from, want: "вызова 5 роли developer"},
+		{name: "in the second of the end", spans: []Span{stopped}, at: to, want: "вызова 5 роли developer"},
+		{name: "a minute before the start", spans: []Span{stopped}, at: from.Add(-minute), want: "вызова 5 роли developer"},
+		{name: "a minute after the end", spans: []Span{stopped}, at: to.Add(minute), want: "вызова 5 роли developer"},
+		{name: "after the call of the unknown stop", spans: []Span{unknown}, at: to.Add(3 * time.Hour),
+			want: "вызова 6 роли reviewer"},
+		{name: "two minutes before the start", spans: []Span{stopped}, at: from.Add(-2 * minute)},
+		{name: "two minutes after the end", spans: []Span{stopped}, at: to.Add(2 * minute)},
+		{name: "no spans", spans: nil, at: from.Add(5 * minute)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			notice, st := waiting(t)
+			comment := said(owner, line(notice.ID, ActionApprove, headB), 1)
+			comment.CreatedAt = tc.at
+			discussion := &talk{comments: []github.Comment{comment}}
+			got, err := Answer(context.Background(), st, discussion, notice.ID, "example/tp", theOwner,
+				Standing{Version: headB, Labels: []string{store.LabelNeedsHuman}, Calls: tc.spans})
+			if err != nil {
+				t.Fatalf("Answer() error = %v", err)
+			}
+			if tc.want == "" {
+				if got.Cause != "" || got.Decision.Action != ActionApprove || got.Decision.Author != owner ||
+					!got.Decision.CreatedAt.Equal(tc.at) {
+					t.Fatalf("Answer() вне вызовов = %+v; want решение владельца", got)
+				}
+				return
+			}
+			if got.Decision != (store.Decision{}) || !strings.Contains(got.Cause, tc.want) ||
+				!strings.Contains(got.Cause, comment.URL) || !strings.Contains(got.Cause, "ответом владельца не является") {
+				t.Fatalf("Answer() во время вызова = %+v; want без решения и с причиной о %s", got, tc.want)
+			}
+			assertNoDecision(t, st, notice)
+		})
+	}
+
+	// Комментарий роли с той же строкой, что пишет владелец, не отличается телом: отличие — во
+	// времени вызова. Ответ владельца после вызова решает, хотя строка та же.
+	notice, st := waiting(t)
+	during := said(owner, line(notice.ID, ActionApprove, headB), 1)
+	during.CreatedAt = from.Add(5 * minute)
+	after := said(owner, line(notice.ID, ActionApprove, headB), 2)
+	after.CreatedAt = to.Add(3 * time.Hour)
+	got, err := Answer(context.Background(), st, &talk{comments: []github.Comment{during, after}}, notice.ID,
+		"example/tp", theOwner, Standing{Version: headB, Calls: []Span{stopped}})
+	if err != nil || got.Decision.Action != ActionApprove || !got.Decision.CreatedAt.Equal(after.CreatedAt) ||
+		strings.Contains(got.Cause, "вызова") {
+		t.Errorf("Answer() после вызова = %+v, %v; want решение по комментарию после вызова", got, err)
+	}
+}
+
+// TestSpansLeaveTheCallThatIsNotStoppedOpen covers the spans of the calls of the store: a
+// stopped call ends when it stopped, and a call that runs or whose stop is unknown goes on
+// without an end.
+func TestSpansLeaveTheCallThatIsNotStoppedOpen(t *testing.T) {
+	from := time.Date(2026, 12, 16, 17, 0, 0, 0, time.UTC)
+	spans := Spans([]store.Call{
+		{ID: 1, Role: "developer", State: store.CallStopped, StartedAt: from, FinishedAt: from.Add(time.Minute)},
+		{ID: 2, Role: "reviewer", State: store.CallActive, StartedAt: from, FinishedAt: from.Add(time.Minute)},
+		{ID: 3, Role: "reviewer", State: store.CallUnknown, StartedAt: from, FinishedAt: from.Add(time.Minute)},
+	})
+	if len(spans) != 3 || spans[0].To != from.Add(time.Minute) || !spans[1].To.IsZero() || !spans[2].To.IsZero() ||
+		spans[2].ID != 3 || spans[2].Role != "reviewer" || !spans[2].From.Equal(from) {
+		t.Errorf("Spans() = %+v; want остановленный вызов со концом и два открытых", spans)
+	}
+	if len(Spans(nil)) != 0 {
+		t.Errorf("Spans(nil) = %+v; want пустой список", Spans(nil))
+	}
+}
+
 // TestRecheckTakesBackTheDecisionOfAnotherVersion covers the check before the action: the
 // decision stands while the object and the policy are as they were; the object that got another
 // version — the candidate changed — or the policy that got another one takes the decision back

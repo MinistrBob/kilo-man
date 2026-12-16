@@ -409,6 +409,36 @@ func TestLoadReadsTheOwnerAndTheAdministrators(t *testing.T) {
 	}
 }
 
+// TestLoadReadsTheExceptionFlagOff covers the one flag that may be off: human.exception = false
+// loads, the other flags stay on, and the policy that names the flag on — or omits it, as the
+// manual policy and a value built without the flags do — waits for the human.
+func TestLoadReadsTheExceptionFlagOff(t *testing.T) {
+	off, err := Load(write(t, "exception-off.json", edit(`"repo"`, `"human": {"exception": false}, "repo"`)))
+	if err != nil {
+		t.Fatalf("Load() с human.exception = false error = %v; want политика читается", err)
+	}
+	if off.WaitsForTheHuman(FlagException) || len(off.Human) != len(HumanFlags) {
+		t.Errorf("Load() с human.exception = false: флаги %v; want все флаги, кроме %s, включены", off.Human, FlagException)
+	}
+	for _, flag := range HumanFlags {
+		if want := flag != FlagException; off.WaitsForTheHuman(flag) != want {
+			t.Errorf("WaitsForTheHuman(%q) = %t; want %t", flag, off.WaitsForTheHuman(flag), want)
+		}
+	}
+	on, err := Load(write(t, "exception-on.json", edit(`"repo"`, `"human": {"exception": true}, "repo"`)))
+	if err != nil || !on.WaitsForTheHuman(FlagException) {
+		t.Errorf("Load() с human.exception = true = %+v, %v; want ожидание человека", on.Human, err)
+	}
+	// Опущенное значение — то же, что true: без ключа решение остаётся за человеком, и значение
+	// без флагов говорит о том же.
+	omitted, err := Load(write(t, "omitted.json", manual))
+	bare := Policy{}
+	if err != nil || !omitted.WaitsForTheHuman(FlagException) || !bare.WaitsForTheHuman(FlagException) {
+		t.Errorf("human.exception опущен: у файла %t, у значения без флагов %t, %v; want true и true: опущенное значение оставляет решение человеку",
+			omitted.WaitsForTheHuman(FlagException), bare.WaitsForTheHuman(FlagException), err)
+	}
+}
+
 // TestLoadRegisteredChecksTheRegisteredRepository covers the policy of a registered project:
 // the name of the registration may differ from the policy in the case only, and a policy of
 // another project or without a file is the error of its cause.
