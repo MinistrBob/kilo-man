@@ -168,6 +168,19 @@ func TestLoadRefusesWhatCannotBeUsed(t *testing.T) {
 			"ключ initiators[0]: укажите учётную запись GitHub"},
 		{"initiator twice", edit(`"repo"`, `"initiators": ["MinistrBob", "ministrbob"], "repo"`),
 			`ключ initiators: учётная запись "ministrbob" повторяется`},
+		{"owner of the wrong type", edit(`"repo"`, `"owner": ["MinistrBob"], "repo"`),
+			"ключ owner: ожидается строка, а в файле массив"},
+		{"blank owner", edit(`"repo"`, `"owner": " ", "repo"`),
+			"ключ owner: укажите учётную запись GitHub владельца ТП"},
+		{"admins of the wrong type", edit(`"repo"`, `"admins": "ops-admin", "repo"`),
+			"ключ admins: ожидается массив, а в файле строка"},
+		{"administrator of the wrong type", edit(`"repo"`, `"admins": [7], "repo"`),
+			"ключ admins[0]: ожидается строка, а в файле число"},
+		{"no administrator", edit(`"repo"`, `"admins": [], "repo"`), "ключ admins: нужен хотя бы один администратор ТП"},
+		{"blank administrator", edit(`"repo"`, `"admins": [" "], "repo"`),
+			"ключ admins[0]: укажите учётную запись GitHub"},
+		{"administrator twice", edit(`"repo"`, `"admins": ["ops-admin", "OPS-Admin"], "repo"`),
+			`ключ admins: учётная запись "OPS-Admin" повторяется`},
 		{"spec of the wrong type", edit(`"repo"`, `"spec": "docs/spec.md", "repo"`),
 			"ключ spec: ожидается объект, а в файле строка"},
 		{"unknown key of the spec", edit(`"repo"`, `"spec": {"tool": "x"}, "repo"`),
@@ -350,6 +363,49 @@ func TestLoadReadsTheInitiatorsAndTheAcceptedSpec(t *testing.T) {
 	plain, err := Load(write(t, "manual.json", manual))
 	if err != nil || plain.Spec != nil || plain.Initiators != nil || plain.Initiates("MinistrBob") {
 		t.Errorf("Load() без ключей = %+v, %v; want без инициаторов и принятой редакции", plain, err)
+	}
+}
+
+// TestLoadReadsTheOwnerAndTheAdministrators covers the two optional keys of the decision: the
+// owner of the project and its administrators, with the case of GitHub ignored — the accounts
+// whose answer in the discussion decides a wait for the human. Each key stands alone. A policy
+// without them loads as before — nobody decides —, so the commands of M1 keep working.
+func TestLoadReadsTheOwnerAndTheAdministrators(t *testing.T) {
+	both := edit(`"repo"`, `"owner": "MinistrBob", "admins": ["ops-admin"], "repo"`)
+	loaded, err := Load(write(t, "decided.json", both))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if loaded.Owner != "MinistrBob" || len(loaded.Admins) != 1 || loaded.Admins[0] != "ops-admin" {
+		t.Errorf("Load() = владелец %q, администраторы %q; want MinistrBob и [ops-admin]", loaded.Owner, loaded.Admins)
+	}
+	for login, want := range map[string]bool{"MinistrBob": true, "ministrbob": true, "OPS-admin": true,
+		"stranger": false, "": false} {
+		if got := loaded.Decides(login); got != want {
+			t.Errorf("Decides(%q) = %t; want %t", login, got, want)
+		}
+	}
+	// The values come without their spaces.
+	padded, err := Load(write(t, "padded.json", edit(`"repo"`, `"owner": " MinistrBob ", "admins": [" ops-admin "], "repo"`)))
+	if err != nil || padded.Owner != "MinistrBob" || len(padded.Admins) != 1 || padded.Admins[0] != "ops-admin" ||
+		!padded.Decides("ministrbob") || !padded.Decides("ops-admin") {
+		t.Errorf("Load() значений с пробелами = владелец %q, администраторы %q, %v; want без пробелов",
+			padded.Owner, padded.Admins, err)
+	}
+	owner, err := Load(write(t, "owner.json", edit(`"repo"`, `"owner": "MinistrBob", "repo"`)))
+	if err != nil || owner.Owner != "MinistrBob" || owner.Admins != nil || !owner.Decides("MinistrBob") ||
+		owner.Decides("ops-admin") {
+		t.Errorf("Load() только владельца = %+v, %v; want решает один владелец", owner, err)
+	}
+	admins, err := Load(write(t, "admins.json", edit(`"repo"`, `"admins": ["ops-admin"], "repo"`)))
+	if err != nil || admins.Owner != "" || len(admins.Admins) != 1 || admins.Decides("MinistrBob") ||
+		!admins.Decides("ops-admin") {
+		t.Errorf("Load() только администраторов = %+v, %v; want решает один администратор", admins, err)
+	}
+	plain, err := Load(write(t, "manual.json", manual))
+	if err != nil || plain.Owner != "" || plain.Admins != nil || plain.Decides("MinistrBob") {
+		t.Errorf("Load() без ключей = владелец %q, администраторы %q, %v; want никто не решает",
+			plain.Owner, plain.Admins, err)
 	}
 }
 

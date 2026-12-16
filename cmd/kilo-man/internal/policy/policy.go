@@ -40,9 +40,11 @@ var HumanFlags = []string{
 	"production", "cleanup",
 }
 
-// keys are the keys of the file of the policy. initiators and spec are optional: without them
-// the commands of M1 work as before, and the assignment of an issue refuses with the cause.
-var keys = []string{"automation", "app_checks", "human", "initiators", "repo", "branches", "checks", "paths", "reviewer", "spec"}
+// keys are the keys of the file of the policy. initiators, spec, owner and admins are
+// optional: without them the commands of M1 work as before, the assignment of an issue refuses
+// with the cause, and no answer of the discussion decides a wait for the human.
+var keys = []string{"admins", "automation", "app_checks", "human", "initiators", "owner", "repo", "branches", "checks",
+	"paths", "reviewer", "spec"}
 
 // Check is one required check of the target project with its source and, for a check of an
 // application, the application it is bound to. It is what the adapter of GitHub matches,
@@ -56,6 +58,9 @@ type Check = github.Required
 // whether the checks of the applications of the list are observed: off unless the key
 // app_checks turns them on. Initiators are the accounts of GitHub whose issue the assignment
 // takes, and Spec the accepted revision of the spec; both are nil unless their key is set.
+// Owner is the account of GitHub of the owner of the project and Admins the accounts of its
+// administrators: they are the ones whose answer decides a wait for the human; both are empty
+// unless their key is set, and then nobody decides.
 type Policy struct {
 	Path       string          `json:"path"`
 	Version    string          `json:"version"`
@@ -70,6 +75,8 @@ type Policy struct {
 	Human      map[string]bool `json:"human"`
 	Initiators []string        `json:"initiators,omitempty"`
 	Spec       *Spec           `json:"spec,omitempty"`
+	Owner      string          `json:"owner,omitempty"`
+	Admins     []string        `json:"admins,omitempty"`
 }
 
 // Spec is the accepted revision of the spec of the target project: the four parameters of
@@ -133,6 +140,18 @@ func (p Policy) Initiates(login string) bool {
 	return slices.ContainsFunc(p.Initiators, func(trusted string) bool { return strings.EqualFold(trusted, login) })
 }
 
+// Decides reports whether the account is the owner of the project or one of its
+// administrators: the ones whose answer in the discussion of GitHub decides a wait for the
+// human. The names of GitHub ignore the case; a policy that names neither, and an empty
+// account, decide nothing.
+func (p Policy) Decides(login string) bool {
+	if login == "" {
+		return false
+	}
+	return strings.EqualFold(p.Owner, login) ||
+		slices.ContainsFunc(p.Admins, func(admin string) bool { return strings.EqualFold(admin, login) })
+}
+
 // SameSet reports whether both lists name the same values: the spaces and the trailing slash
 // of every value are dropped, empty values and repetitions are ignored, the order does not
 // matter. Two empty lists are the same set.
@@ -188,6 +207,16 @@ func parse(path string, content []byte) (Policy, error) {
 	}
 	if raw, ok := file["initiators"]; ok {
 		if err := initiatorsOf(path, raw, &p); err != nil {
+			return Policy{}, err
+		}
+	}
+	if raw, ok := file["owner"]; ok {
+		if err := ownerOf(path, raw, &p); err != nil {
+			return Policy{}, err
+		}
+	}
+	if raw, ok := file["admins"]; ok {
+		if err := adminsOf(path, raw, &p); err != nil {
 			return Policy{}, err
 		}
 	}
@@ -403,28 +432,56 @@ func pathsOf(path string, file map[string]json.RawMessage, p *Policy) error {
 // initiatorsOf reads the trusted initiators of the project: the accounts of GitHub whose issue
 // the assignment takes. At least one, every account once; the names of GitHub ignore the case.
 func initiatorsOf(path string, raw json.RawMessage, p *Policy) error {
-	items := []json.RawMessage{}
-	if err := value(path, "initiators", raw, &items); err != nil {
+	accounts, err := accountsOf(path, "initiators", raw, "нужен хотя бы один доверенный инициатор")
+	p.Initiators = accounts
+	return err
+}
+
+// ownerOf reads the account of GitHub of the owner of the project: one filled name.
+func ownerOf(path string, raw json.RawMessage, p *Policy) error {
+	if err := value(path, "owner", raw, &p.Owner); err != nil {
 		return err
 	}
-	if len(items) == 0 {
-		return invalid(path, "ключ initiators: нужен хотя бы один доверенный инициатор")
+	if p.Owner = strings.TrimSpace(p.Owner); p.Owner == "" {
+		return invalid(path, "ключ owner: укажите учётную запись GitHub владельца ТП")
 	}
+	return nil
+}
+
+// adminsOf reads the administrators of the project beside its owner. At least one, every
+// account once; the names of GitHub ignore the case.
+func adminsOf(path string, raw json.RawMessage, p *Policy) error {
+	accounts, err := accountsOf(path, "admins", raw, "нужен хотя бы один администратор ТП")
+	p.Admins = accounts
+	return err
+}
+
+// accountsOf reads the list of accounts of GitHub under the key: at least one, none names the
+// cause of an empty list, every account a filled name once.
+func accountsOf(path, key string, raw json.RawMessage, none string) ([]string, error) {
+	items := []json.RawMessage{}
+	if err := value(path, key, raw, &items); err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		return nil, invalid(path, "ключ %s: %s", key, none)
+	}
+	var accounts []string
 	for i, item := range items {
 		var login string
-		if err := value(path, fmt.Sprintf("initiators[%d]", i), item, &login); err != nil {
-			return err
+		if err := value(path, fmt.Sprintf("%s[%d]", key, i), item, &login); err != nil {
+			return nil, err
 		}
 		login = strings.TrimSpace(login)
 		if login == "" {
-			return invalid(path, "ключ initiators[%d]: укажите учётную запись GitHub", i)
+			return nil, invalid(path, "ключ %s[%d]: укажите учётную запись GitHub", key, i)
 		}
-		if p.Initiates(login) {
-			return invalid(path, "ключ initiators: учётная запись %q повторяется", login)
+		if slices.ContainsFunc(accounts, func(named string) bool { return strings.EqualFold(named, login) }) {
+			return nil, invalid(path, "ключ %s: учётная запись %q повторяется", key, login)
 		}
-		p.Initiators = append(p.Initiators, login)
+		accounts = append(accounts, login)
 	}
-	return nil
+	return accounts, nil
 }
 
 // specKeys are the keys of the accepted revision of the spec in the policy.
