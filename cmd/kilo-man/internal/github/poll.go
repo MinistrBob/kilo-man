@@ -1,0 +1,199 @@
+package github
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"slices"
+	"strconv"
+	"time"
+)
+
+// Kinds of the events of an issue the poll of the ready label reads.
+const (
+	// EventLabeled is the event of a label put on the issue.
+	EventLabeled = "labeled"
+	// EventUnlabeled is the event of a label taken off the issue.
+	EventUnlabeled = "unlabeled"
+)
+
+// Event is one event of the history of an issue as GitHub keeps it. ID identifies it, Kind
+// is the name GitHub gives the event, Actor the login of the account that caused it, Label
+// the name of the label of an event about a label and At the time it happened.
+type Event struct {
+	ID    string
+	Kind  string
+	Actor string
+	Label string
+	At    time.Time
+}
+
+// incomplete makes the answer of GitHub unusable: something the poll needs to check is
+// missing from it.
+func incomplete(what string) error {
+	return fmt.Errorf("%w: неполный ответ: %s", ErrUnavailable, what)
+}
+
+// listIssue reads one item of a list of issues, as GitHub answers it, and leaves a pull
+// request out: pull requests carry labels too and are not issues of the work.
+func listIssue(item json.RawMessage, what string) (Issue, bool, error) {
+	var raw issueShape
+	if err := json.Unmarshal(item, &raw); err != nil {
+		return Issue{}, false, fmt.Errorf("%w: не удалось разобрать %s: %v", ErrUnavailable, what, err)
+	}
+	if raw.PullRequest != nil {
+		return Issue{}, true, nil
+	}
+	if raw.ID == "" || raw.Number < 1 || raw.URL == "" {
+		return Issue{}, false, incomplete(what + " без идентичности, номера или ссылки")
+	}
+	issue, err := issueOf(&raw)
+	if err != nil {
+		return Issue{}, false, err
+	}
+	issue.RepoID = raw.Repository.ID
+	return issue, false, nil
+}
+
+// LabeledIssues lists the open issues of the repository owner/name that carry the label,
+// oldest first, page by page: the whole list, whatever milestone the issues belong to and
+// however old they are. The items of the list name no repository: Issue does.
+func (c *Client) LabeledIssues(ctx context.Context, repo, label string) ([]Issue, error) {
+	if label == "" {
+		return nil, fmt.Errorf("%w: имя метки пусто", ErrNotFound)
+	}
+	prefix, err := repoPath(repo)
+	if err != nil {
+		return nil, err
+	}
+	query := url.Values{"state": {"open"}, "labels": {label}, "sort": {"created"}, "direction": {"asc"}}
+	var issues []Issue
+	err = c.forEachPage(ctx, prefix+"/issues", query, "", func(item json.RawMessage) error {
+		issue, pull, err := listIssue(item, "issue списка")
+		if err != nil || pull {
+			return err
+		}
+		issues = append(issues, issue)
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("открытые issues с меткой %q репозитория %s: %w", label, repo, err)
+	}
+	return issues, nil
+}
+
+// IssueLabels lists the names of the labels of the issue number of the repository
+// owner/name, page by page: the labels the issue carries at the moment of the request.
+func (c *Client) IssueLabels(ctx context.Context, repo string, number int) ([]string, error) {
+	if number <= 0 {
+		return nil, fmt.Errorf("%w: номер issue должен быть положительным, получен %d", ErrNotFound, number)
+	}
+	prefix, err := repoPath(repo)
+	if err != nil {
+		return nil, err
+	}
+	var labels []string
+	err = c.forEachPage(ctx, prefix+"/issues/"+strconv.Itoa(number)+"/labels", nil, "", func(item json.RawMessage) error {
+		var raw struct {
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(item, &raw); err != nil {
+			return fmt.Errorf("%w: не удалось разобрать метку: %v", ErrUnavailable, err)
+		}
+		if raw.Name == "" {
+			return incomplete("метка без имени")
+		}
+		labels = append(labels, raw.Name)
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("метки issue %s#%d: %w", repo, number, err)
+	}
+	if labels == nil {
+		// GitHub answered an empty list: the issue has no label, and that is an answer.
+		labels = []string{}
+	}
+	return labels, nil
+}
+
+// IssueEvents lists the events of the issue number of the repository owner/name in the order
+// GitHub keeps them, oldest first, page by page. An event without an identity or without a
+// time that parses makes the answer incomplete: the order of the events could not be read
+// from it.
+func (c *Client) IssueEvents(ctx context.Context, repo string, number int) ([]Event, error) {
+	if number <= 0 {
+		return nil, fmt.Errorf("%w: номер issue должен быть положительным, получен %d", ErrNotFound, number)
+	}
+	prefix, err := repoPath(repo)
+	if err != nil {
+		return nil, err
+	}
+	var events []Event
+	err = c.forEachPage(ctx, prefix+"/issues/"+strconv.Itoa(number)+"/events", nil, "", func(item json.RawMessage) error {
+		var raw struct {
+			ID    string `json:"node_id"`
+			Event string `json:"event"`
+			Actor struct {
+				Login string `json:"login"`
+			} `json:"actor"`
+			Label struct {
+				Name string `json:"name"`
+			} `json:"label"`
+			CreatedAt string `json:"created_at"`
+		}
+		if err := json.Unmarshal(item, &raw); err != nil {
+			return fmt.Errorf("%w: не удалось разобрать событие: %v", ErrUnavailable, err)
+		}
+		if raw.ID == "" || raw.Event == "" || raw.CreatedAt == "" {
+			return incomplete("событие без идентичности, вида или времени")
+		}
+		at, err := time.Parse(time.RFC3339, raw.CreatedAt)
+		if err != nil {
+			return fmt.Errorf("%w: не удалось разобрать время события: %v", ErrUnavailable, err)
+		}
+		events = append(events, Event{ID: raw.ID, Kind: raw.Event, Actor: raw.Actor.Login, Label: raw.Label.Name, At: at})
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("события issue %s#%d: %w", repo, number, err)
+	}
+	return events, nil
+}
+
+// BlockedBy lists the issues the issue number of the repository owner/name is blocked by,
+// page by page, with the identity of their repository and of the issue, the number and the
+// state as GitHub answers them.
+func (c *Client) BlockedBy(ctx context.Context, repo string, number int) ([]Issue, error) {
+	if number <= 0 {
+		return nil, fmt.Errorf("%w: номер issue должен быть положительным, получен %d", ErrNotFound, number)
+	}
+	prefix, err := repoPath(repo)
+	if err != nil {
+		return nil, err
+	}
+	var blockers []Issue
+	err = c.forEachPage(ctx, prefix+"/issues/"+strconv.Itoa(number)+"/dependencies/blocked_by", nil, "",
+		func(item json.RawMessage) error {
+			issue, _, err := listIssue(item, "предшественник")
+			if err != nil {
+				return err
+			}
+			if issue.State == "" {
+				return incomplete("предшественник без состояния")
+			}
+			blockers = append(blockers, issue)
+			return nil
+		})
+	if err != nil {
+		return nil, fmt.Errorf("предшественники issue %s#%d: %w", repo, number, err)
+	}
+	return blockers, nil
+}
+
+// HasLabel reports whether the names are the list of labels GitHub answered and it carries
+// the label, by the exact name. A list that is nil is no answer: the labels of the issue
+// could not be read, and that does not mean the issue has none.
+func HasLabel(names []string, label string) bool {
+	return names != nil && slices.Contains(names, label)
+}

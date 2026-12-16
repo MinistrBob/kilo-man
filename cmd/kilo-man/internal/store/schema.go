@@ -19,13 +19,18 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 `
 
 // migrations are the versioned changes of the schema after the base tables, applied in order
-// and recorded in schema_migrations. Version 1 registers the target projects.
+// and recorded in schema_migrations. Version 1 registers the target projects; version 2 keeps
+// the inputs of the poll of the ready label with the decision of the last poll.
 var migrations = []struct {
 	version int
 	apply   func(tx *sql.Tx) error
 }{
 	{version: 1, apply: func(tx *sql.Tx) error {
 		_, err := tx.Exec(projectSchema)
+		return err
+	}},
+	{version: 2, apply: func(tx *sql.Tx) error {
+		_, err := tx.Exec(inputSchema)
 		return err
 	}},
 }

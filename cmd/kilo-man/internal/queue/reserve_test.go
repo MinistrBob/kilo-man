@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
@@ -39,13 +40,15 @@ var (
 )
 
 // standIn answers every issue of the repository as open and written by the initiator, until
-// the test changes the answer or the error.
+// the test changes the answer or the error. updated is the time of the last change of every
+// issue it answers, zero — GitHub named none — unless the test sets it.
 type standIn struct {
-	repoID string
-	state  string
-	author string
-	err    error
-	calls  atomic.Int32
+	repoID  string
+	state   string
+	author  string
+	updated time.Time
+	err     error
+	calls   atomic.Int32
 }
 
 func (s *standIn) Issue(_ context.Context, repo string, number int) (github.Issue, error) {
@@ -55,7 +58,7 @@ func (s *standIn) Issue(_ context.Context, repo string, number int) (github.Issu
 	}
 	return github.Issue{RepoID: s.repoID, IssueID: fmt.Sprintf("I_%d", number), Number: number, Title: "M2-05",
 		Body: "## Критерии приёмки", URL: fmt.Sprintf("https://github.com/%s/issues/%d", repo, number),
-		State: s.state, Author: s.author}, nil
+		State: s.state, Author: s.author, UpdatedAt: s.updated}, nil
 }
 
 // fixture is the registered project with its local clone, the database of the coordinator and
@@ -469,5 +472,42 @@ func TestReserveRepeatedAfterTheSlotWasReleasedShowsNoSlot(t *testing.T) {
 	if tasks, attempts, active, slots := counts(t, f.db); tasks != 2 || attempts != 2 || active != 2 || slots != 1 {
 		t.Errorf("после второй выдачи задачи %d, попытки %d, активные %d, слоты %d; want 2, 2, 2, 1",
 			tasks, attempts, active, slots)
+	}
+}
+
+// TestReserveRepeatedAfterTheAcceptedResultCreatesNoWork covers the repeat after the result of
+// the issue was accepted — the attempt reached the stage done with the commit of the merge and
+// the issue is still open —, as change 001 asks: a repeat for an accepted result creates no
+// work. The identifiers of the task and of that attempt come back, no slot is taken and no
+// second attempt appears, while the label of the issue still stands.
+func TestReserveRepeatedAfterTheAcceptedResultCreatesNoWork(t *testing.T) {
+	f := reserveFixture(t, nil)
+	ctx := context.Background()
+	first, err := Reserve(ctx, f.st, f.gh, f.in)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	if _, err := f.st.Merged(ctx, first.Attempt, "dddd0000", store.StageDone, "CI в develop прошёл", "bbbb0000"); err != nil {
+		t.Fatalf("Merged() error = %v", err)
+	}
+	if err := f.st.ReleaseSlot(ctx, first.Attempt); err != nil {
+		t.Fatalf("ReleaseSlot() error = %v", err)
+	}
+	if confirmed, err := f.st.Confirmed(ctx, first.Task); err != nil || !confirmed {
+		t.Fatalf("Confirmed() = %t, %v; want true: результат принят", confirmed, err)
+	}
+	before := stored(t, f.db)
+
+	again, err := Reserve(ctx, f.st, f.gh, f.in)
+	if err != nil || !again.Repeated || again.Task != first.Task || again.Attempt != first.Attempt || again.Slot != nil {
+		t.Errorf("Reserve() после принятого результата = %+v, %v; want задача %d, попытка %d, без слота, повтор", again, err,
+			first.Task, first.Attempt)
+	}
+	if got := stored(t, f.db); got != before {
+		t.Errorf("после повтора %s; want %s: повтор принятого результата не создаёт работу", got, before)
+	}
+	if attempt, err := f.st.ActiveAttempt(ctx, first.Task); err != nil || attempt.ID != first.Attempt ||
+		attempt.Stage != store.StageDone || attempt.MergeSHA != "dddd0000" {
+		t.Errorf("ActiveAttempt() = %+v, %v; want прежняя завершённая попытка", attempt, err)
 	}
 }

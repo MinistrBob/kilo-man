@@ -199,18 +199,19 @@ func TestUpdateOfTheM1DatabaseKeepsEveryRecord(t *testing.T) {
 
 	// Соединение чтения базу M1 не обновляет: панели нужен координатор этой версии.
 	refused, err := OpenReadonly(path)
-	if !errors.Is(err, ErrSchema) || refused != nil || !strings.Contains(err.Error(), "projects") {
+	if !errors.Is(err, ErrSchema) || refused != nil || !strings.Contains(err.Error(), "нет таблицы inputs") {
 		t.Errorf("OpenReadonly() базы M1 = %v, %v; want nil и %v с именем таблицы", refused, err, ErrSchema)
 	}
 
-	// Новая сборка открывает копию: миграция записана, ни одна запись прежних таблиц не изменилась.
+	// Новая сборка открывает копию: миграции записаны, ни одна запись прежних таблиц не изменилась.
 	updated, err := Open(path)
 	if err != nil {
 		t.Fatalf("Open() базы M1 error = %v", err)
 	}
 	applied, err := updated.Migrations(ctx)
-	if err != nil || len(applied) != 1 || applied[0].Version != 1 || applied[0].AppliedAt.IsZero() {
-		t.Errorf("Migrations() после обновления = %+v, %v; want версия 1 со временем применения", applied, err)
+	if err != nil || len(applied) != 2 || applied[0].Version != 1 || applied[1].Version != 2 ||
+		applied[0].AppliedAt.IsZero() || applied[1].AppliedAt.IsZero() {
+		t.Errorf("Migrations() после обновления = %+v, %v; want версии 1 и 2 со временем применения", applied, err)
 	}
 	if !reflect.DeepEqual(dump(t, path, m1Tables), before) {
 		t.Errorf("после обновления записи M1 изменились")

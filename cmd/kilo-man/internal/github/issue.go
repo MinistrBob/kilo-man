@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ErrNotFound means GitHub answered that the repository or the issue does not exist.
@@ -25,16 +26,19 @@ var ErrUnavailable = errors.New("GitHub недоступен")
 
 // Issue is one prepared issue with the identity SQLite uses. State is open or closed as
 // GitHub answers it, Author the login of the account that created the issue; both are empty
-// when the answer carries neither.
+// when the answer carries neither. UpdatedAt is the time GitHub names for the last change
+// of the issue, zero when the answer names none; it is not printed by the commands. The
+// items of the lists of issues name no repository.
 type Issue struct {
-	RepoID  string `json:"repo_id"`
-	IssueID string `json:"issue_id"`
-	Number  int    `json:"number"`
-	Title   string `json:"title"`
-	Body    string `json:"body"`
-	URL     string `json:"url"`
-	State   string `json:"state"`
-	Author  string `json:"author"`
+	RepoID    string    `json:"repo_id"`
+	IssueID   string    `json:"issue_id"`
+	Number    int       `json:"number"`
+	Title     string    `json:"title"`
+	Body      string    `json:"body"`
+	URL       string    `json:"url"`
+	State     string    `json:"state"`
+	Author    string    `json:"author"`
+	UpdatedAt time.Time `json:"-"`
 }
 
 // Client calls the GitHub REST API.
@@ -76,33 +80,71 @@ func (c *Client) Issue(ctx context.Context, repo string, number int) (Issue, err
 	if repository.ID == "" {
 		return Issue{}, fmt.Errorf("репозиторий %s: %w: неполный ответ", repo, ErrUnavailable)
 	}
-	var raw struct {
-		ID       string          `json:"node_id"`
-		Number   int             `json:"number"`
-		Title    string          `json:"title"`
-		Body     string          `json:"body"`
-		HTMLURL  string          `json:"html_url"`
-		State    string          `json:"state"`
-		PullJSON json.RawMessage `json:"pull_request"`
-		User     struct {
-			Login string `json:"login"`
-		} `json:"user"`
-	}
-	if err := c.get(ctx, prefix+"/issues/"+strconv.Itoa(number), &raw); err != nil {
+	raw, err := readIssue(c, ctx, prefix+"/issues/"+strconv.Itoa(number))
+	if err != nil {
 		return Issue{}, fmt.Errorf("issue %s#%d: %w", repo, number, err)
 	}
-	if raw.PullJSON != nil {
+	if raw.PullRequest != nil {
 		return Issue{}, fmt.Errorf("issue %s#%d: %w: по этому номеру находится pull request", repo, number, ErrNotFound)
 	}
-	if raw.ID == "" || raw.Number != number || raw.HTMLURL == "" {
+	issue, err := issueOf(raw)
+	if err != nil {
+		return Issue{}, fmt.Errorf("issue %s#%d: %w", repo, number, err)
+	}
+	if issue.IssueID == "" || issue.Number != number || issue.URL == "" {
 		return Issue{}, fmt.Errorf("issue %s#%d: %w: неполный ответ", repo, number, ErrUnavailable)
 	}
-	return Issue{RepoID: repository.ID, IssueID: raw.ID, Number: raw.Number, Title: raw.Title, Body: raw.Body, URL: raw.HTMLURL,
-		State: raw.State, Author: raw.User.Login}, nil
+	issue.RepoID = repository.ID
+	return issue, nil
 }
 
 func (c *Client) get(ctx context.Context, path string, target any) error {
 	return c.do(ctx, http.MethodGet, path, nil, target)
+}
+
+// issueShape is the shape of an issue in the answers of GitHub: the one issue and the items
+// of its lists. Repository is named by the items of the list of the blockers of an issue
+// alone.
+type issueShape struct {
+	ID          string          `json:"node_id"`
+	Number      int             `json:"number"`
+	Title       string          `json:"title"`
+	Body        string          `json:"body"`
+	URL         string          `json:"html_url"`
+	State       string          `json:"state"`
+	UpdatedAt   string          `json:"updated_at"`
+	PullRequest json.RawMessage `json:"pull_request"`
+	Repository  struct {
+		ID string `json:"node_id"`
+	} `json:"repository"`
+	User struct {
+		Login string `json:"login"`
+	} `json:"user"`
+}
+
+// readIssue reads the issue at path, as GitHub answers it.
+func readIssue(c *Client, ctx context.Context, path string) (*issueShape, error) {
+	var raw issueShape
+	if err := c.get(ctx, path, &raw); err != nil {
+		return nil, err
+	}
+	return &raw, nil
+}
+
+// issueOf turns the shape of the answer into the issue. UpdatedAt stays zero when the answer
+// names no time, and a time that does not parse makes the answer incomplete.
+func issueOf(raw *issueShape) (Issue, error) {
+	issue := Issue{IssueID: raw.ID, Number: raw.Number, Title: raw.Title, Body: raw.Body, URL: raw.URL,
+		State: raw.State, Author: raw.User.Login}
+	if raw.UpdatedAt == "" {
+		return issue, nil
+	}
+	at, err := time.Parse(time.RFC3339, raw.UpdatedAt)
+	if err != nil {
+		return Issue{}, fmt.Errorf("%w: не удалось разобрать время изменения issue: %v", ErrUnavailable, err)
+	}
+	issue.UpdatedAt = at
+	return issue, nil
 }
 
 // post sends the JSON body to path and reads the answer into target.
