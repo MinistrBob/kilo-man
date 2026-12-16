@@ -27,29 +27,42 @@ func unlabeled(id int, actor, label string, at time.Time) github.Event {
 
 // pollStandIn is GitHub for the poll: the stand-in of the issue and the answers about the
 // label, until the test changes them. An issue the maps do not name carries the default label
-// and no predecessor, and its history is empty.
+// and no predecessor, and its history is empty. The poll reads the issue and its predecessors
+// twice — to verify them and right before the reserve —; from the second reading on the answers
+// are what again and againBlockers make of them.
 type pollStandIn struct {
 	*standIn
-	body        string
-	listed      []github.Issue
-	listErr     error
-	asked       string
-	listCalls   int
-	events      map[int][]github.Event
-	eventsErr   error
-	blockers    map[int][]github.Issue
-	blockersErr error
-	labels      map[int][]string
-	labelsErr   error
-	labelCalls  int
+	body          string
+	listed        []github.Issue
+	listErr       error
+	asked         string
+	listCalls     int
+	events        map[int][]github.Event
+	eventsErr     error
+	blockers      map[int][]github.Issue
+	blockersErr   error
+	labels        map[int][]string
+	labelsErr     error
+	labelCalls    int
+	issueReads    int
+	blockerReads  int
+	again         func(issue github.Issue) github.Issue
+	againBlockers func(blockers []github.Issue) []github.Issue
 }
 
 func (s *pollStandIn) Issue(ctx context.Context, repo string, number int) (github.Issue, error) {
 	issue, err := s.standIn.Issue(ctx, repo, number)
+	s.issueReads++
+	if err != nil {
+		return issue, err
+	}
 	if s.body != "" {
 		issue.Body = s.body
 	}
-	return issue, err
+	if s.issueReads >= 2 && s.again != nil {
+		issue = s.again(issue)
+	}
+	return issue, nil
 }
 
 func (s *pollStandIn) LabeledIssues(_ context.Context, _ string, label string) ([]github.Issue, error) {
@@ -62,8 +75,15 @@ func (s *pollStandIn) IssueEvents(_ context.Context, _ string, number int) ([]gi
 	return s.events[number], s.eventsErr
 }
 
+// BlockedBy answers the predecessors the test named, and from the second reading on — the one
+// the reserve makes right before it — what againBlockers makes of them.
 func (s *pollStandIn) BlockedBy(_ context.Context, _ string, number int) ([]github.Issue, error) {
-	return s.blockers[number], s.blockersErr
+	s.blockerReads++
+	blockers := s.blockers[number]
+	if s.blockerReads >= 2 && s.againBlockers != nil {
+		blockers = s.againBlockers(blockers)
+	}
+	return blockers, s.blockersErr
 }
 
 func (s *pollStandIn) IssueLabels(_ context.Context, _ string, number int) ([]string, error) {
@@ -652,5 +672,170 @@ func TestPollRefusesTheInputThatIsNotAssigned(t *testing.T) {
 	}
 	if gh.listCalls != 0 {
 		t.Errorf("список прочитан %d раз; want 0", gh.listCalls)
+	}
+}
+
+// TestPollRefusesTheIssueChangedBetweenTheReadings covers remark 1 of the review of #107: the
+// issue is changed after the reading the poll verified and before the reserve — the body with
+// a later time of change, the body alone, as a change in the very second of the label, or the
+// time alone, as a comment leaves it. The reading of the reserve does not stand as verified:
+// the issue is blocked, the cause is kept, and no task keeps the unconfirmed body.
+func TestPollRefusesTheIssueChangedBetweenTheReadings(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		again func(issue github.Issue) github.Issue
+		cause string
+	}{
+		{name: "other body, changed after the label", cause: "изменена", again: func(issue github.Issue) github.Issue {
+			issue.Body, issue.UpdatedAt = "## Критерии приёмки\n\n- чужой критерий", putAt.Add(time.Hour)
+			return issue
+		}},
+		{name: "other body in the second of the label", cause: "тело issue", again: func(issue github.Issue) github.Issue {
+			issue.Body = "## Критерии приёмки\n\n- чужой критерий"
+			return issue
+		}},
+		{name: "time of change later, as a comment", cause: "изменена", again: func(issue github.Issue) github.Issue {
+			issue.UpdatedAt = putAt.Add(time.Hour)
+			return issue
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, gh, _ := pollFixture(t)
+			gh.again = tc.again
+			report, err := pollOf(t, f, gh)
+			if err != nil || len(report.Outcomes) != 1 || report.Outcomes[0].State != OutcomeBlocked ||
+				!strings.Contains(report.Outcomes[0].Reason, tc.cause) || report.Outcomes[0].Task != 0 {
+				t.Fatalf("Poll() = %+v, %v; want issue 7 заблокирована причиной %q", report, err, tc.cause)
+			}
+			if tasks, attempts, _, slots := counts(t, f.db); tasks != 0 || attempts != 0 || slots != 0 {
+				t.Errorf("задачи %d, попытки %d, слоты %d; want 0, 0, 0: неподтверждённое тело не выдаётся", tasks, attempts, slots)
+			}
+			if input := inputOf(t, f, 7); input.State != store.InputBlocked || input.Revision != "" ||
+				!strings.Contains(input.Reason, "нового подтверждения") {
+				t.Errorf("Input(7) = %+v; want заблокированный вход с причиной и без редакции", input)
+			}
+			if gh.issueReads != 2 {
+				t.Errorf("issue прочитана %d раз; want 2: проверка и чтение перед резервом", gh.issueReads)
+			}
+		})
+	}
+}
+
+// TestPollRefusesThePredecessorsChangedBetweenTheReadings covers remark 2 of the review of
+// #107: the dependencies of the issue are changed after the reading the poll verified and
+// before the reserve — a predecessor appears or disappears, whatever the time of change of the
+// issue names. The list read right before the reserve has to name the same predecessors as the
+// verified one; otherwise the issue is blocked with the cause kept and no task is created. The
+// same list in another order is issued, and a predecessor opened again stands in the way.
+func TestPollRefusesThePredecessorsChangedBetweenTheReadings(t *testing.T) {
+	closed := github.Issue{RepoID: "R_kgDOB", IssueID: "I_59", Number: 59, State: "closed"}
+	other := github.Issue{RepoID: "R_kgDOB", IssueID: "I_63", Number: 63, State: "closed"}
+	for _, tc := range []struct {
+		name          string
+		verified      []github.Issue
+		againBlockers func(blockers []github.Issue) []github.Issue
+		want          string
+		cause         string
+	}{
+		{name: "predecessor appeared", againBlockers: func(blockers []github.Issue) []github.Issue {
+			return append(blockers, closed)
+		}, want: OutcomeBlocked, cause: "список предшественников изменился"},
+		{name: "predecessor disappeared", verified: []github.Issue{closed}, againBlockers: func(blockers []github.Issue) []github.Issue {
+			return nil
+		}, want: OutcomeBlocked, cause: "список предшественников изменился"},
+		{name: "same predecessors in another order", verified: []github.Issue{closed, other},
+			againBlockers: func(blockers []github.Issue) []github.Issue {
+				return []github.Issue{other, closed}
+			}, want: OutcomeReserved},
+		{name: "predecessor opened again", verified: []github.Issue{closed},
+			againBlockers: func(blockers []github.Issue) []github.Issue {
+				reopened := closed
+				reopened.State = "open"
+				return []github.Issue{reopened}
+			}, want: OutcomeBlocked, cause: "активный предшественник #59"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, gh, _ := pollFixture(t)
+			gh.blockers = map[int][]github.Issue{7: tc.verified}
+			gh.againBlockers = tc.againBlockers
+			report, err := pollOf(t, f, gh)
+			if err != nil || len(report.Outcomes) != 1 || report.Outcomes[0].State != tc.want ||
+				!strings.Contains(report.Outcomes[0].Reason, tc.cause) {
+				t.Fatalf("Poll() = %+v, %v; want issue 7 в состоянии %s с причиной %q", report, err, tc.want, tc.cause)
+			}
+			if gh.blockerReads != 2 {
+				t.Errorf("предшественники прочитаны %d раз; want 2: проверка и чтение перед резервом", gh.blockerReads)
+			}
+			if tc.want == OutcomeReserved {
+				if tasks, _, _, _ := counts(t, f.db); tasks != 1 {
+					t.Errorf("задачи %d; want 1: тот же список предшественников выдаётся", tasks)
+				}
+				return
+			}
+			if tasks, attempts, _, slots := counts(t, f.db); tasks != 0 || attempts != 0 || slots != 0 {
+				t.Errorf("задачи %d, попытки %d, слоты %d; want 0, 0, 0: изменённые зависимости не выдаются", tasks, attempts, slots)
+			}
+			if input := inputOf(t, f, 7); input.State != store.InputBlocked || !strings.Contains(input.Reason, tc.cause) {
+				t.Errorf("Input(7) = %+v; want заблокированный вход с причиной %q", input, tc.cause)
+			}
+		})
+	}
+}
+
+// labelsOnly is GitHub that reads the issue and its labels and no predecessors.
+type labelsOnly struct {
+	*standIn
+}
+
+func (labelsOnly) IssueLabels(context.Context, string, int) ([]string, error) {
+	return []string{DefaultLabel}, nil
+}
+
+// TestReserveOfTheBackgroundPathHoldsTheVerifiedReading covers the reserve with a verified
+// reading at the level of the operation: it reads the issue and the predecessors again and
+// refuses with ErrInputChanged what differs from the reading — nothing is reserved; the
+// reading that stands is reserved with its body; an adapter that reads no predecessors cannot
+// take the background path, and predecessors that cannot be read are an error of GitHub.
+func TestReserveOfTheBackgroundPathHoldsTheVerifiedReading(t *testing.T) {
+	f, gh, _ := pollFixture(t)
+	ctx := context.Background()
+	verified := Checked{Body: "## Критерии приёмки", EventID: "LE_1", EventAt: putAt}
+	in := Input{Project: "example/tp", Issue: 7, Slots: 1, Label: DefaultLabel, Checked: &verified}
+
+	other := verified
+	other.Body = "## Критерии приёмки\n\n- прежний критерий"
+	in.Checked = &other
+	if reserved, err := Reserve(ctx, f.st, gh, in); !errors.Is(err, ErrInputChanged) ||
+		!strings.Contains(err.Error(), "тело issue") || reserved != (Reservation{}) {
+		t.Errorf("Reserve() с иным проверенным телом = %+v, %v; want пустая резервация и %v о теле", reserved, err, ErrInputChanged)
+	}
+	withPredecessor := verified
+	withPredecessor.Blockers = []github.Issue{{RepoID: "R_kgDOB", IssueID: "I_59", Number: 59, State: "closed"}}
+	in.Checked = &withPredecessor
+	if _, err := Reserve(ctx, f.st, gh, in); !errors.Is(err, ErrInputChanged) ||
+		!strings.Contains(err.Error(), "список предшественников изменился") {
+		t.Errorf("Reserve() с иным списком предшественников error = %v; want %v о списке", err, ErrInputChanged)
+	}
+	if tasks, attempts, _, slots := counts(t, f.db); tasks != 0 || attempts != 0 || slots != 0 {
+		t.Errorf("после отказов задачи %d, попытки %d, слоты %d; want 0, 0, 0", tasks, attempts, slots)
+	}
+	if _, err := Reserve(ctx, f.st, labelsOnly{f.gh}, in); err == nil || !strings.Contains(err.Error(), "не читает предшественников") {
+		t.Errorf("Reserve() с адаптером без предшественников error = %v; want причину о адаптере", err)
+	}
+	gh.blockersErr = github.ErrUnavailable
+	if _, err := Reserve(ctx, f.st, gh, in); !errors.Is(err, github.ErrUnavailable) || errors.Is(err, ErrInputChanged) {
+		t.Errorf("Reserve() с нечитаемыми предшественниками error = %v; want %v и не %v", err, github.ErrUnavailable,
+			ErrInputChanged)
+	}
+
+	gh.blockersErr = nil
+	in.Checked = &verified
+	reserved, err := Reserve(ctx, f.st, gh, in)
+	if err != nil || reserved.Repeated || reserved.Slot == nil {
+		t.Fatalf("Reserve() с чтением, равным проверенному = %+v, %v; want резервация", reserved, err)
+	}
+	attempt, err := f.st.ActiveAttempt(ctx, reserved.Task)
+	if err != nil || attempt.IssueBody != "## Критерии приёмки" {
+		t.Errorf("ActiveAttempt() = %+v, %v; want попытка с проверенным телом", attempt, err)
 	}
 }

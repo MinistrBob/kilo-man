@@ -118,9 +118,9 @@ func (c *Client) IssueLabels(ctx context.Context, repo string, number int) ([]st
 }
 
 // IssueEvents lists the events of the issue number of the repository owner/name in the order
-// GitHub keeps them, oldest first, page by page. An event without an identity or without a
-// time that parses makes the answer incomplete: the order of the events could not be read
-// from it.
+// GitHub keeps them, oldest first, page by page. The order is checked, not assumed: the time
+// of an event that is earlier than the time of the one before it makes the answer incomplete,
+// as an event without an identity or without a time that parses does.
 func (c *Client) IssueEvents(ctx context.Context, repo string, number int) ([]Event, error) {
 	if number <= 0 {
 		return nil, fmt.Errorf("%w: номер issue должен быть положительным, получен %d", ErrNotFound, number)
@@ -157,6 +157,13 @@ func (c *Client) IssueEvents(ctx context.Context, repo string, number int) ([]Ev
 	})
 	if err != nil {
 		return nil, fmt.Errorf("события issue %s#%d: %w", repo, number, err)
+	}
+	for i := 1; i < len(events); i++ {
+		if events[i].At.Before(events[i-1].At) {
+			return nil, fmt.Errorf("события issue %s#%d: %w: неполный ответ: события идут не по времени — %s в %s раньше "+
+				"предыдущего в %s", repo, number, ErrUnavailable, events[i].Kind, events[i].At.Format(time.RFC3339),
+				events[i-1].At.Format(time.RFC3339))
+		}
 	}
 	return events, nil
 }

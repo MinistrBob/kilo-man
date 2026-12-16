@@ -71,11 +71,13 @@ type Report struct {
 // policy decides, the label does not. Before the reserve the poll checks what change 001 asks
 // of the background path: the label was put by a trusted initiator of the policy, the issue
 // was not changed after that — a change of the task needs a new confirmation —, and no
-// predecessor stands in the way. An issue that does not pass is not issued and its input keeps
-// the cause in SQLite, as an issue that finds the slots busy; a label taken off before the
-// reserve cancels the start with its cause kept. A task with an active attempt is left as it
-// is: after a reserve the label no longer concerns the work. When GitHub cannot be asked the
-// poll returns the error and decides nothing: the issue is read at the next successful poll.
+// predecessor stands in the way. The reserve then reads the issue, its labels and its
+// predecessors again and issues only what stands as this verified reading. An issue that does
+// not pass is not issued and its input keeps the cause in SQLite, as an issue that finds the
+// slots busy; a label taken off before the reserve cancels the start with its cause kept. A
+// task with an active attempt is left as it is: after a reserve the label no longer concerns
+// the work. When GitHub cannot be asked the poll returns the error and decides nothing: the
+// issue is read at the next successful poll.
 func Poll(ctx context.Context, st *store.Store, gh Source, in PollInput) (Report, error) {
 	if in.Slots < 1 {
 		return Report{}, fmt.Errorf("%w: предел слотов должен быть положительным, получен %d", store.ErrInvalid, in.Slots)
@@ -181,7 +183,10 @@ func pollIssue(ctx context.Context, st *store.Store, gh Source, project store.Pr
 		}
 	}
 
-	reserved, err := Reserve(ctx, st, gh, Input{Project: project.Name, Issue: issue.Number, Slots: slots, Label: label})
+	// The reserve reads the issue and the predecessors again and compares them with this reading.
+	checked := Checked{Body: issue.Body, EventID: trust.ID, EventAt: trust.At, Blockers: blockers}
+	reserved, err := Reserve(ctx, st, gh, Input{Project: project.Name, Issue: issue.Number, Slots: slots, Label: label,
+		Checked: &checked})
 	switch {
 	case err == nil:
 		if reserved.Repeated {
@@ -264,33 +269,6 @@ func unchanged(issue github.Issue, trust github.Event) string {
 			"нового подтверждения — снимите и поставьте метку снова", issue.UpdatedAt.UTC().Format(layout), trust.At.UTC().Format(layout))
 	}
 	return ""
-}
-
-// predecessorStands reports why a predecessor of the issue still stands in the way, or empty
-// when it does not: an open predecessor, one whose state GitHub does not name, or a closed one
-// whose result the coordinator has not confirmed — its attempt is active and has not reached
-// the stage done with the commit of the merge.
-func predecessorStands(ctx context.Context, st *store.Store, blocker github.Issue) string {
-	switch blocker.State {
-	case "open":
-		return fmt.Sprintf("активный предшественник #%d", blocker.Number)
-	case "closed":
-	default:
-		return fmt.Sprintf("состояние предшественника #%d не названо", blocker.Number)
-	}
-	if blocker.RepoID == "" || blocker.IssueID == "" {
-		return ""
-	}
-	task, err := st.Task(ctx, blocker.RepoID, blocker.IssueID)
-	if err != nil {
-		return ""
-	}
-	attempt, err := st.ActiveAttempt(ctx, task.ID)
-	if err != nil || attempt.Stage == store.StageDone && attempt.MergeSHA != "" {
-		return ""
-	}
-	return fmt.Sprintf("предшественник #%d закрыт, но результат не подтверждён: попытка в стадии %s",
-		blocker.Number, attempt.Stage)
 }
 
 // unasked reports whether GitHub could not be asked: the answer is missing and no decision

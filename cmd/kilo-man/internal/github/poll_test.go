@@ -147,7 +147,8 @@ func TestIssueEventsReadsEveryPage(t *testing.T) {
 	var paths []string
 	first := make([]string, 0, pageSize)
 	for i := 1; i <= pageSize; i++ {
-		first = append(first, eventItem(i, "milestoned", "MinistrBob", "", fmt.Sprintf("2026-12-01T10:%02d:00Z", i%60)))
+		at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).Add(time.Duration(i) * time.Second)
+		first = append(first, eventItem(i, "milestoned", "MinistrBob", "", at.Format(time.RFC3339)))
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.Method+" "+r.URL.RequestURI())
@@ -175,8 +176,8 @@ func TestIssueEventsReadsEveryPage(t *testing.T) {
 	if events[pageSize] != want {
 		t.Errorf("IssueEvents() последний = %+v; want %+v", events[pageSize], want)
 	}
-	if first := events[0]; first.Label != "" || first.At.Day() != 1 {
-		t.Errorf("IssueEvents() первый = %+v; want событие без метки", first)
+	if first := events[0]; first.Label != "" || first.At.Day() != 1 || first.At.Second() != 1 {
+		t.Errorf("IssueEvents() первый = %+v; want событие без метки в первую секунду", first)
 	}
 	if want := []string{"GET /repos/example/tp/issues/7/events?page=1&per_page=100",
 		"GET /repos/example/tp/issues/7/events?page=2&per_page=100"}; len(paths) != 2 || paths[0] != want[0] || paths[1] != want[1] {
@@ -231,6 +232,60 @@ func TestIssueEventsRefuseTheNumberThatIsNotPositive(t *testing.T) {
 	}
 	if requests != 0 {
 		t.Errorf("запросов %d; want 0", requests)
+	}
+}
+
+// TestIssueEventsRefuseTheAnswerOutOfOrder covers the order of the events: it is checked by
+// the time, not assumed by the position. An event dated earlier than the one before it — in
+// one page or on the page after the first — makes the answer incomplete, for the order could
+// not be read from it; events of one second stand in the order of GitHub.
+func TestIssueEventsRefuseTheAnswerOutOfOrder(t *testing.T) {
+	pages := make([]string, 0, pageSize)
+	for i := 1; i <= pageSize; i++ {
+		at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).Add(time.Duration(i) * time.Second)
+		pages = append(pages, eventItem(i, "milestoned", "MinistrBob", "", at.Format(time.RFC3339)))
+	}
+	for _, tc := range []struct {
+		name   string
+		first  []string
+		second string
+		want   string
+	}{
+		{name: "later event dated earlier in one page", first: []string{
+			eventItem(1, "milestoned", "MinistrBob", "", "2026-12-01T10:00:02Z"),
+			eventItem(2, EventLabeled, "MinistrBob", "status:ready", "2026-12-01T10:00:01Z"),
+		}, want: "не по времени"},
+		{name: "page after the first starts earlier than it ended", first: pages,
+			second: eventItem(101, EventLabeled, "MinistrBob", "status:ready", "2026-12-01T10:01:39Z"),
+			want:   "не по времени"},
+		{name: "events of one second keep the order of GitHub", first: pages,
+			second: eventItem(101, EventLabeled, "MinistrBob", "status:ready", "2026-12-01T10:01:40Z")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Query().Get("page") {
+				case "1":
+					answer(w, http.StatusOK, "["+strings.Join(tc.first, ",")+"]")
+				case "2":
+					answer(w, http.StatusOK, "["+tc.second+"]")
+				default:
+					t.Errorf("страница %q не ожидалась", r.URL.Query().Get("page"))
+					answer(w, http.StatusOK, "[]")
+				}
+			}))
+			defer server.Close()
+
+			events, err := NewClient(server.URL, server.Client()).IssueEvents(context.Background(), "example/tp", 7)
+			if tc.want == "" {
+				if err != nil || len(events) != len(tc.first)+1 {
+					t.Errorf("IssueEvents() = %d событий, %v; want %d событий по порядку", len(events), err, len(tc.first)+1)
+				}
+				return
+			}
+			if !errors.Is(err, ErrUnavailable) || events != nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("IssueEvents() = %d событий, %v; want nil и %v с причиной %q", len(events), err, ErrUnavailable, tc.want)
+			}
+		})
 	}
 }
 
