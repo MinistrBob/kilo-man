@@ -53,6 +53,18 @@ func TestRegisteredProjectIsFoundByItsRepositoryAndKeepsItsIdentifier(t *testing
 		t.Errorf("Project(\"\") error = %v; want %v", err, ErrInvalid)
 	}
 
+	// Поиск по имени — начало выдачи: имя без учёта регистра, неизвестное и пустое имена отказывают.
+	byName, err := st.ProjectByName(ctx, "Example/TP")
+	if err != nil || byName.ID != first.ID || byName.RepoID != "R_kgDOB" || byName.Name != "example/tp" {
+		t.Errorf("ProjectByName() = %+v, %v; want регистрация %d", byName, err, first.ID)
+	}
+	if _, err := st.ProjectByName(ctx, "example/other"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("ProjectByName() без регистрации error = %v; want %v", err, ErrNotFound)
+	}
+	if _, err := st.ProjectByName(ctx, " "); !errors.Is(err, ErrInvalid) {
+		t.Errorf("ProjectByName(\"\") error = %v; want %v", err, ErrInvalid)
+	}
+
 	// Повторное подключение того же ТП обновляет путь к политике и держит идентификатор и время.
 	again, err := st.RegisterProject(ctx, Project{RepoID: "R_kgDOB", Name: "example/tp",
 		PolicyPath: "/data/km/policy/v2.json"})

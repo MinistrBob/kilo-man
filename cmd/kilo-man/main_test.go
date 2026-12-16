@@ -17,12 +17,14 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/dispatch"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/policy"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/queue"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/web"
 )
@@ -42,7 +44,7 @@ func TestHelp(t *testing.T) {
 // checks only the first line. A new command goes into commands together with its case in run.
 func TestUsageListsEveryCommand(t *testing.T) {
 	commands := []string{
-		"check-spec", "connect", "run", "dispatch", "admit", "merge", "executor", "coordinator", "confirm", "web",
+		"check-spec", "connect", "reserve", "run", "dispatch", "admit", "merge", "executor", "coordinator", "confirm", "web",
 	}
 	for _, args := range [][]string{nil, {"--help"}, {"-h"}} {
 		var stdout, stderr bytes.Buffer
@@ -2161,4 +2163,433 @@ func TestCoordinatorDoesNotStartOnAConfigurationError(t *testing.T) {
 	if said := service.stderr.String(); strings.Contains(said, "Конфигурация") {
 		t.Errorf("stderr = %q; want только строки сверки", said)
 	}
+}
+
+// policyWithAssignment is the policy of the project with the keys of the assignment: the
+// trusted initiator and the accepted revision of the spec, checked in the branch accepted of
+// the clone at repo.
+func policyWithAssignment(repo, accepted string) string {
+	return withPolicy(`"reviewer": "reviewer-bot"`,
+		`"reviewer": "reviewer-bot",
+	"initiators": ["MinistrBob"],
+	"spec": {"repo": "`+repo+`", "path": "docs/spec.md", "ref": "accepted", "accepted": "`+accepted+`"}`)
+}
+
+// policyWithChangedSpec is policyWithAssignment with the spec checked at HEAD, where it was
+// changed after the acceptance.
+func policyWithChangedSpec(repo, accepted string) string {
+	return strings.Replace(policyWithAssignment(repo, accepted), `"ref": "accepted"`, `"ref": "HEAD"`, 1)
+}
+
+// reserveProject prepares the clone of the target project under root — the spec accepted in
+// the branch accepted and then changed at HEAD — and returns the database under root with the
+// registration of the project whose policy is written by content.
+func reserveProject(t *testing.T, root string, content func(repo, accepted string) string) string {
+	t.Helper()
+	repo, db := filepath.Join(root, "tp"), filepath.Join(root, "kilo-man.db")
+	const path = "docs/spec.md"
+	if err := os.MkdirAll(filepath.Join(repo, "docs"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, repo, "init", "--quiet", "--template=")
+	write := func(text string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repo, path), []byte(text), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("# ТЗ\n\nПервая версия.\n")
+	gitFixture(t, repo, "add", "--all")
+	gitFixture(t, repo, "commit", "--quiet", "-m", "accepted spec")
+	accepted := gitFixture(t, repo, "rev-parse", "HEAD")
+	gitFixture(t, repo, "branch", "accepted")
+	write("# ТЗ\n\nИзменённая редакция.\n")
+	gitFixture(t, repo, "add", "--all")
+	gitFixture(t, repo, "commit", "--quiet", "-m", "change spec")
+	policyPath := filepath.Join(root, "policy.json")
+	if err := os.WriteFile(policyPath, []byte(content(repo, accepted)), 0644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	defer st.Close()
+	if _, err := st.RegisterProject(context.Background(), store.Project{RepoID: "R_kgDOB", Name: "example/tp",
+		PolicyPath: policyPath}); err != nil {
+		t.Fatalf("RegisterProject() error = %v", err)
+	}
+	return db
+}
+
+// reserveCounts returns the number of the tasks, the attempts, the active attempts and the
+// slots in the database, read by a connection of its own.
+func reserveCounts(t *testing.T, db string) (tasks, attempts, active, slots int) {
+	t.Helper()
+	raw, err := sql.Open("sqlite", "file:"+db+"?mode=ro")
+	if err != nil {
+		t.Fatalf("open the database for reading: %v", err)
+	}
+	defer raw.Close()
+	if err := raw.QueryRow(`SELECT (SELECT count(*) FROM tasks), (SELECT count(*) FROM attempts),
+		(SELECT count(*) FROM attempts WHERE state = 'active'), (SELECT count(*) FROM slots)`).
+		Scan(&tasks, &attempts, &active, &slots); err != nil {
+		t.Fatalf("counts: %v", err)
+	}
+	return tasks, attempts, active, slots
+}
+
+// slotNumber names the slot of the answer of reserve for the diagnostics, «нет» when the
+// active attempt holds none.
+func slotNumber(result reserveResult) string {
+	if result.Slot == nil {
+		return "нет"
+	}
+	return strconv.Itoa(*result.Slot)
+}
+
+// reserveStored names what the database holds for a before/after comparison of a refusal.
+func reserveStored(t *testing.T, db string) string {
+	t.Helper()
+	tasks, attempts, active, slots := reserveCounts(t, db)
+	return fmt.Sprintf("задачи %d, попытки %d, активные %d, слоты %d", tasks, attempts, active, slots)
+}
+
+// TestReserve runs the command reserve against the stand-in of GitHub. The command reserves
+// the issue of the registered project and answers with the identifiers of the task, the
+// attempt and the slot; a repeated command answers with the identifiers of the active attempt,
+// without a slot once it was released for CI. A busy slot and every refusal of the inputs
+// change nothing. The command goes through the operation the background poll uses: each of
+// them repeats the reservation of the other, and their race leaves one attempt.
+func TestReserve(t *testing.T) {
+	const repository = `{"id":123,"node_id":"R_kgDOB","full_name":"example/tp"}`
+	var remote struct {
+		mu     sync.Mutex
+		status int
+		author string
+		state  string
+		calls  []string
+	}
+	answer := func(status int, state, author string) {
+		remote.mu.Lock()
+		defer remote.mu.Unlock()
+		remote.status, remote.state, remote.author = status, state, author
+	}
+	requests := func() []string {
+		remote.mu.Lock()
+		defer remote.mu.Unlock()
+		return append([]string(nil), remote.calls...)
+	}
+	answer(http.StatusOK, "open", "MinistrBob")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remote.mu.Lock()
+		remote.calls = append(remote.calls, r.Method+" "+r.URL.RequestURI())
+		status, state, author := remote.status, remote.state, remote.author
+		remote.mu.Unlock()
+		if strings.HasSuffix(r.URL.Path, "/repos/example/tp") {
+			io.WriteString(w, repository)
+			return
+		}
+		number := strings.TrimPrefix(r.URL.Path, "/repos/example/tp/issues/")
+		w.WriteHeader(status)
+		if status != http.StatusOK {
+			io.WriteString(w, `{"message":"Not Found"}`)
+			return
+		}
+		io.WriteString(w, `{"id":456,"node_id":"I_`+number+`","number":`+number+`,"title":"M2-05","body":"## Критерии приёмки","html_url":"https://github.com/example/tp/issues/`+number+`","state":"`+state+`","user":{"login":"`+author+`"}}`)
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	reserve := func(t *testing.T, db string, args ...string) (int, reserveResult, string, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		command := append([]string{"reserve", "--db", db, "--project", "example/tp", "--issue", "7"}, args...)
+		code := run(command, &stdout, &stderr)
+		var result reserveResult
+		if code == 0 {
+			if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+				t.Fatalf("reserve(%q) = %d, stdout = %q, stderr = %q; want JSON результата: %v", args, code, stdout.String(), stderr.String(), err)
+			}
+		} else if stdout.Len() != 0 {
+			t.Errorf("reserve(%q) = %d, stdout = %q; want пустой stdout при отказе", args, code, stdout.String())
+		}
+		return code, result, stdout.String(), stderr.String()
+	}
+	// served is the reservation of the background poll: the same operation over a connection
+	// of its own.
+	served := func(t *testing.T, db string) (queue.Reservation, error) {
+		t.Helper()
+		st, err := store.Open(db)
+		if err != nil {
+			t.Fatalf("store.Open() error = %v", err)
+		}
+		defer st.Close()
+		return queue.Reserve(context.Background(), st, githubClient(), queue.Input{Project: "example/tp", Issue: 7, Slots: 1})
+	}
+
+	t.Run("reserves and answers with the identifiers", func(t *testing.T) {
+		db := reserveProject(t, t.TempDir(), policyWithAssignment)
+		before := len(requests())
+		code, result, out, errs := reserve(t, db)
+		if code != 0 || errs != "" || result.Task != 1 || result.Attempt != 1 || result.Slot == nil ||
+			*result.Slot != 1 || result.Repeated {
+			t.Fatalf("reserve() = %d, stdout = %q, stderr = %q; want задача 1, попытка 1 и слот 1 без повтора", code, out, errs)
+		}
+		if want := `{"task":1,"attempt":1,"slot":1,"repeated":false}` + "\n"; out != want {
+			t.Errorf("stdout = %q; want %q", out, want)
+		}
+		if tasks, attempts, active, slots := reserveCounts(t, db); tasks != 1 || attempts != 1 || active != 1 || slots != 1 {
+			t.Errorf("в базе задачи %d, попытки %d, активные %d, слоты %d; want 1, 1, 1, 1", tasks, attempts, active, slots)
+		}
+		// The attempt keeps the body of the issue as it was assigned, and the slot belongs to it.
+		st, err := store.OpenReadonly(db)
+		if err != nil {
+			t.Fatalf("store.OpenReadonly() error = %v", err)
+		}
+		defer st.Close()
+		task, err := st.Task(context.Background(), "R_kgDOB", "I_7")
+		attempt, err := st.ActiveAttempt(context.Background(), task.ID)
+		slot, err := st.Slot(context.Background(), attempt.ID)
+		if err != nil || task.ID != 1 || task.Number != 7 || attempt.ID != 1 || attempt.IssueBody != "## Критерии приёмки" ||
+			slot.Number != 1 {
+			t.Errorf("в базе задача %+v, попытка %+v, слот %+v, %v; want задача 1 issue 7 с телом и слот 1", task, attempt, slot, err)
+		}
+		// The spec is checked in the local clone; GitHub is asked for the repository and the issue.
+		if got, want := requests()[before:], []string{"GET /repos/example/tp", "GET /repos/example/tp/issues/7"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("GitHub = %q; want %q", got, want)
+		}
+	})
+
+	t.Run("repeated command answers with the identifiers of the active attempt", func(t *testing.T) {
+		db := reserveProject(t, t.TempDir(), policyWithAssignment)
+		code, first, _, errs := reserve(t, db)
+		if code != 0 || first.Slot == nil {
+			t.Fatalf("reserve() = %d, stderr = %q; want успех", code, errs)
+		}
+		code, again, out, errs := reserve(t, db)
+		if code != 0 || errs != "" || again.Task != first.Task || again.Attempt != first.Attempt ||
+			slotNumber(again) != slotNumber(first) || !again.Repeated {
+			t.Errorf("reserve() повторно = %d, stdout = %q, stderr = %q; want задача %d, попытка %d и слот %s с повтором",
+				code, out, errs, first.Task, first.Attempt, slotNumber(first))
+		}
+		if tasks, attempts, active, slots := reserveCounts(t, db); tasks != 1 || attempts != 1 || active != 1 || slots != 1 {
+			t.Errorf("после повтора задачи %d, попытки %d, активные %d, слоты %d; want 1, 1, 1, 1: второй попытки нет",
+				tasks, attempts, active, slots)
+		}
+	})
+
+	t.Run("repeat after the slot was released for CI shows no slot", func(t *testing.T) {
+		db := reserveProject(t, t.TempDir(), policyWithAssignment)
+		code, first, _, errs := reserve(t, db)
+		if code != 0 || first.Slot == nil {
+			t.Fatalf("reserve() = %d, stderr = %q; want успех", code, errs)
+		}
+		// The dispatcher frees the slot of the attempt while it waits for CI.
+		st, err := store.Open(db)
+		if err != nil {
+			t.Fatalf("store.Open() error = %v", err)
+		}
+		if err := st.ReleaseSlot(context.Background(), first.Attempt); err != nil {
+			t.Fatalf("ReleaseSlot() error = %v", err)
+		}
+		st.Close()
+		code, again, out, errs := reserve(t, db)
+		if code != 0 || errs != "" || again.Task != first.Task || again.Attempt != first.Attempt || again.Slot != nil ||
+			!again.Repeated {
+			t.Errorf("reserve() после освобождения слота = %d, stdout = %q, stderr = %q; want задача %d и попытка %d с повтором",
+				code, out, errs, first.Task, first.Attempt)
+		}
+		if want := `{"task":1,"attempt":1,"slot":null,"repeated":true}` + "\n"; out != want {
+			t.Errorf("stdout = %q; want %q: слота нет", out, want)
+		}
+		if tasks, attempts, active, slots := reserveCounts(t, db); tasks != 1 || attempts != 1 || active != 1 || slots != 0 {
+			t.Errorf("после повтора задачи %d, попытки %d, активные %d, слоты %d; want 1, 1, 1, 0: повтор слот не захватывает",
+				tasks, attempts, active, slots)
+		}
+	})
+
+	t.Run("busy slot leaves no partial reservation", func(t *testing.T) {
+		db := reserveProject(t, t.TempDir(), policyWithAssignment)
+		if code, _, _, errs := reserve(t, db); code != 0 {
+			t.Fatalf("reserve() = %d, stderr = %q; want успех", code, errs)
+		}
+		before := reserveStored(t, db)
+		code, _, out, errs := reserve(t, db, "--issue", "8")
+		if code != 1 || out != "" || !strings.Contains(errs, "нет свободного слота") ||
+			!strings.Contains(errs, "состояние не изменено") {
+			t.Errorf("reserve() второй issue = %d, stdout = %q, stderr = %q; want 1 с занятым слотом", code, out, errs)
+		}
+		if after := reserveStored(t, db); after != before {
+			t.Errorf("после отказа %s; want как было: %s", after, before)
+		}
+		st, err := store.OpenReadonly(db)
+		if err != nil {
+			t.Fatalf("store.OpenReadonly() error = %v", err)
+		}
+		defer st.Close()
+		if _, err := st.Task(context.Background(), "R_kgDOB", "I_8"); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("после отказа задача второй issue читается: %v; want %v", err, store.ErrNotFound)
+		}
+	})
+
+	t.Run("refuses what is not assigned and reserves nothing", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			want    string
+			asked   bool
+			policy  func(repo, accepted string) string
+			arrange func()
+			args    []string
+		}{
+			{name: "project not registered", want: "ТП example/other не зарегистрирован в этой базе",
+				args: []string{"--project", "example/other"}},
+			{name: "spec changed since it was accepted", want: "редакции не совпадают",
+				policy: policyWithChangedSpec},
+			{name: "issue closed", want: `не открыта: состояние "closed"`, asked: true,
+				arrange: func() { answer(http.StatusOK, "closed", "MinistrBob") }},
+			{name: "author is a stranger", want: `автор "stranger" не входит в доверенные инициаторы`, asked: true,
+				arrange: func() { answer(http.StatusOK, "open", "stranger") }},
+			{name: "issue missing", want: "объект отсутствует в GitHub", asked: true,
+				arrange: func() { answer(http.StatusNotFound, "open", "MinistrBob") }},
+			{name: "GitHub unavailable", want: "GitHub недоступен", asked: true,
+				arrange: func() { answer(http.StatusInternalServerError, "open", "MinistrBob") }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				content := tc.policy
+				if content == nil {
+					content = policyWithAssignment
+				}
+				db := reserveProject(t, t.TempDir(), content)
+				answer(http.StatusOK, "open", "MinistrBob")
+				if tc.arrange != nil {
+					tc.arrange()
+				}
+				before := len(requests())
+				code, result, out, errs := reserve(t, db, tc.args...)
+				if code != 1 || out != "" || result != (reserveResult{}) || !strings.Contains(errs, tc.want) ||
+					!strings.Contains(errs, "Резервирование не выполнено, состояние не изменено") {
+					t.Errorf("reserve(%q) = %d, stdout = %q, stderr = %q; want 1 с причиной %q", tc.args, code, out, errs, tc.want)
+				}
+				if tasks, attempts, active, slots := reserveCounts(t, db); tasks != 0 || attempts != 0 || active != 0 || slots != 0 {
+					t.Errorf("после отказа задачи %d, попытки %d, активные %d, слоты %d; want 0, 0, 0, 0",
+						tasks, attempts, active, slots)
+				}
+				// The registration and the spec are checked before GitHub is asked for the issue.
+				want := 0
+				if tc.asked {
+					want = 2
+				}
+				if got := len(requests()) - before; got != want {
+					t.Errorf("обращений к GitHub %d; want %d", got, want)
+				}
+				answer(http.StatusOK, "open", "MinistrBob")
+			})
+		}
+	})
+
+	t.Run("usage", func(t *testing.T) {
+		db := reserveProject(t, t.TempDir(), policyWithAssignment)
+		var out, usage bytes.Buffer
+		if code := run([]string{"reserve", "--help"}, &out, &usage); code != 0 || out.Len() != 0 ||
+			!strings.Contains(usage.String(), "kilo-man reserve --db") || !strings.Contains(usage.String(), "--project") {
+			t.Errorf("reserve --help = %d, stdout = %q, stderr = %q; want 0 и справку", code, out.String(), usage.String())
+		}
+		for _, args := range [][]string{
+			{"reserve"},
+			{"reserve", "--db", db},
+			{"reserve", "--db", db, "--project", "example/tp"},
+			{"reserve", "--db", db, "--project", "example/tp", "--issue", "0"},
+			{"reserve", "--db", db, "--project", "example/tp", "--issue", "7", "--slots", "0"},
+			{"reserve", "--db", db, "--project", "example/tp", "--issue", "7", "extra"},
+		} {
+			var stdout, stderr bytes.Buffer
+			if code := run(args, &stdout, &stderr); code != 2 || stdout.Len() != 0 ||
+				!strings.Contains(stderr.String(), "kilo-man reserve") {
+				t.Errorf("run(%q) = %d, stdout = %q, stderr = %q; want 2 и справку", args, code, stdout.String(), stderr.String())
+			}
+		}
+		if tasks, attempts, _, slots := reserveCounts(t, db); tasks != 0 || attempts != 0 || slots != 0 {
+			t.Errorf("после отказа по параметрам задачи %d, попытки %d, слоты %d; want 0, 0, 0", tasks, attempts, slots)
+		}
+	})
+
+	// The command and the background poll call one operation: the identifiers of the first
+	// reservation come back from the other caller with the mark of a repeat.
+	t.Run("the poll repeats the reservation of the command", func(t *testing.T) {
+		db := reserveProject(t, t.TempDir(), policyWithAssignment)
+		code, first, _, errs := reserve(t, db)
+		if code != 0 || first.Slot == nil {
+			t.Fatalf("reserve() = %d, stderr = %q; want успех", code, errs)
+		}
+		again, err := served(t, db)
+		if err != nil || again.Task != first.Task || again.Attempt != first.Attempt || again.Slot == nil ||
+			*again.Slot != *first.Slot || !again.Repeated {
+			t.Errorf("queue.Reserve() после команды = %+v, %v; want задача %d, попытка %d и слот %s с повтором", again, err,
+				first.Task, first.Attempt, slotNumber(first))
+		}
+		if tasks, attempts, active, slots := reserveCounts(t, db); tasks != 1 || attempts != 1 || active != 1 || slots != 1 {
+			t.Errorf("после повтора задачи %d, попытки %d, активные %d, слоты %d; want 1, 1, 1, 1",
+				tasks, attempts, active, slots)
+		}
+	})
+
+	t.Run("the command repeats the reservation of the poll", func(t *testing.T) {
+		db := reserveProject(t, t.TempDir(), policyWithAssignment)
+		first, err := served(t, db)
+		if err != nil || first.Slot == nil || first.Repeated {
+			t.Fatalf("queue.Reserve() = %+v, %v; want новая резервация", first, err)
+		}
+		code, again, out, errs := reserve(t, db)
+		if code != 0 || errs != "" || again.Task != first.Task || again.Attempt != first.Attempt || again.Slot == nil ||
+			*again.Slot != *first.Slot || !again.Repeated {
+			t.Errorf("reserve() после опроса = %d, stdout = %q, stderr = %q; want задача %d, попытка %d и слот %d с повтором",
+				code, out, errs, first.Task, first.Attempt, *first.Slot)
+		}
+		if tasks, attempts, active, slots := reserveCounts(t, db); tasks != 1 || attempts != 1 || active != 1 || slots != 1 {
+			t.Errorf("после повтора задачи %d, попытки %d, активные %d, слоты %d; want 1, 1, 1, 1",
+				tasks, attempts, active, slots)
+		}
+	})
+
+	t.Run("race of the command with the poll leaves one attempt", func(t *testing.T) {
+		db := reserveProject(t, t.TempDir(), policyWithAssignment)
+		st, err := store.Open(db)
+		if err != nil {
+			t.Fatalf("store.Open() error = %v", err)
+		}
+		defer st.Close()
+		var stdout, stderr bytes.Buffer
+		var code int
+		var poll queue.Reservation
+		var pollErr error
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			code = run([]string{"reserve", "--db", db, "--project", "example/tp", "--issue", "7"}, &stdout, &stderr)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			poll, pollErr = queue.Reserve(context.Background(), st, githubClient(), queue.Input{Project: "example/tp", Issue: 7, Slots: 1})
+		}()
+		close(start)
+		wg.Wait()
+		var result reserveResult
+		if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+			t.Fatalf("reserve() = %d, stdout = %q, stderr = %q; want JSON результата: %v", code, stdout.String(), stderr.String(), err)
+		}
+		if code != 0 || stderr.Len() != 0 || pollErr != nil || result.Task != poll.Task || result.Attempt != poll.Attempt ||
+			poll.Slot == nil || result.Slot == nil || *result.Slot != *poll.Slot || result.Repeated == poll.Repeated {
+			t.Errorf("reserve() = %d, stdout = %q, stderr = %q, опрос = %+v, %v; want одна задача и попытка и ровно одна новая резервация",
+				code, stdout.String(), stderr.String(), poll, pollErr)
+		}
+		if tasks, attempts, active, slots := reserveCounts(t, db); tasks != 1 || attempts != 1 || active != 1 || slots != 1 {
+			t.Errorf("после гонки задачи %d, попытки %d, активные %d, слоты %d; want 1, 1, 1, 1",
+				tasks, attempts, active, slots)
+		}
+	})
 }
