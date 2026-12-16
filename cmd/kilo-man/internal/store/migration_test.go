@@ -199,7 +199,7 @@ func TestUpdateOfTheM1DatabaseKeepsEveryRecord(t *testing.T) {
 
 	// Соединение чтения базу M1 не обновляет: панели нужен координатор этой версии.
 	refused, err := OpenReadonly(path)
-	if !errors.Is(err, ErrSchema) || refused != nil || !strings.Contains(err.Error(), "нет таблицы inputs") {
+	if !errors.Is(err, ErrSchema) || refused != nil || !strings.Contains(err.Error(), "нет таблицы decisions") {
 		t.Errorf("OpenReadonly() базы M1 = %v, %v; want nil и %v с именем таблицы", refused, err, ErrSchema)
 	}
 
@@ -209,17 +209,33 @@ func TestUpdateOfTheM1DatabaseKeepsEveryRecord(t *testing.T) {
 		t.Fatalf("Open() базы M1 error = %v", err)
 	}
 	applied, err := updated.Migrations(ctx)
-	if err != nil || len(applied) != 2 || applied[0].Version != 1 || applied[1].Version != 2 ||
-		applied[0].AppliedAt.IsZero() || applied[1].AppliedAt.IsZero() {
-		t.Errorf("Migrations() после обновления = %+v, %v; want версии 1 и 2 со временем применения", applied, err)
+	if err != nil || len(applied) != 3 || applied[0].Version != 1 || applied[1].Version != 2 ||
+		applied[2].Version != 3 || applied[0].AppliedAt.IsZero() || applied[1].AppliedAt.IsZero() ||
+		applied[2].AppliedAt.IsZero() {
+		t.Errorf("Migrations() после обновления = %+v, %v; want версии 1, 2 и 3 со временем применения", applied, err)
 	}
 	if !reflect.DeepEqual(dump(t, path, m1Tables), before) {
 		t.Errorf("после обновления записи M1 изменились")
 	}
 	assertTheM1RecordsRead(t, updated)
-	var projects int
-	if err := updated.db.QueryRowContext(ctx, `SELECT count(*) FROM projects`).Scan(&projects); err != nil || projects != 0 {
-		t.Errorf("проекты после обновления = %d, %v; want пустая таблица", projects, err)
+	var projects, notices int
+	if err := updated.db.QueryRowContext(ctx, `SELECT
+		(SELECT count(*) FROM projects), (SELECT count(*) FROM notices)`).Scan(&projects, &notices); err != nil ||
+		projects != 0 || notices != 0 {
+		t.Errorf("проекты после обновления = %d, обращения = %d, %v; want пустые таблицы", projects, notices, err)
+	}
+	// Миграция 3 даёт обновленной базе ожидание решения: обращение, событие доставки и решение.
+	wait, created, err := updated.WaitForDecision(ctx, Notice{RepoID: "R_kgDOB", Kind: "exception", Object: "issue 12",
+		Version: "bbbb0000", Reason: "две правки оставили ту же ошибку", Question: "Повторять ли выдачу?",
+		Options: []Option{{Action: "approve", Title: "Повторить"}}, Number: 12,
+		Discussion: "https://github.com/example/tp/issues/12", PolicyVersion: "policy-1"})
+	if err != nil || !created {
+		t.Fatalf("WaitForDecision() после обновления = %+v, %t, %v; want сохранённое обращение", wait, created, err)
+	}
+	if _, err := updated.ResolveNotice(ctx, wait.ID, Answer{Action: "approve", Author: "MinistrBob",
+		CommentID: "IC_9", CommentURL: "https://github.com/example/tp/issues/12#issuecomment-9",
+		At: time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)}); err != nil {
+		t.Fatalf("ResolveNotice() после обновления error = %v", err)
 	}
 	if err := updated.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
