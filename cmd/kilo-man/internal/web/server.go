@@ -35,7 +35,7 @@ var funcs = template.FuncMap{
 // stages are the values of the filter by stage, the queue of the tasks without an attempt first.
 var stages = []string{Queue, store.StageDeveloping, store.StageWaitingPR, store.StageWaitingPRCI,
 	store.StageWaitingReview, store.StageReviewing, store.StageRework, store.StageReviewed,
-	store.StageNeedsHuman, store.StageTargetCI, store.StageDone}
+	store.StageNeedsHuman, store.StageTargetCI, store.StageUnsuccessful, store.StageDone}
 
 // panel serves the pages and the JSON answers of the models from the reader.
 type panel struct {

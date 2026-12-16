@@ -78,6 +78,20 @@ dd { margin-left: 0; }
 <p>Ответ — комментарий в обсуждении строкой вида <code>kilo-man decision: {{.Question.ID}} approve &lt;версия объекта&gt;</code>.</p>
 {{- end}}
 
+{{- if or .Resolution .Attempts}}
+<h2>Решение по исключению</h2>
+<dl>
+{{- if .Resolution}}
+<dt>Источник решения</dt>
+<dd>{{.Resolution.Source}}{{if .Resolution.Link}} · <a href="{{.Resolution.Link}}">открыть в GitHub</a>{{end}}</dd>
+{{- end}}
+{{- if .Attempts}}
+<dt>Оставшиеся попытки</dt>
+<dd>{{.Attempts.Left}} из {{.Attempts.Repeats}} (потрачено {{.Attempts.Spent}}); следующий повтор не раньше {{time .Attempts.DueAt}}{{if .Attempts.Cause}}; последний сбой: {{.Attempts.Cause}}{{end}}</dd>
+{{- end}}
+</dl>
+{{- end}}
+
 <h2>CI</h2>
 {{- if .Checks}}
 {{- range .Checks}}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -134,22 +135,46 @@ type Event struct {
 
 // Question is the open notice of the attempt: what the owner is asked while the task waits for
 // the decision, the decisions the answer may choose, the version of the object the answer has to
-// name and the discussion where the owner answers.
+// name, the discussion where the owner answers and the version of the policy the wait began under.
 type Question struct {
-	ID         int64
-	Kind       string
-	Reason     string
-	Question   string
-	Options    []store.Option
-	Version    string
-	Discussion string
-	CreatedAt  time.Time
+	ID            int64
+	Kind          string
+	Reason        string
+	Question      string
+	Options       []store.Option
+	Version       string
+	Discussion    string
+	PolicyVersion string
+	CreatedAt     time.Time
+}
+
+// Attempts is the count of the repeats of an action of the attempt that failed because GitHub was
+// unavailable: how many are spent of the limit, how many are left, when the next repeat is due
+// and what failed last.
+type Attempts struct {
+	Spent   int
+	Repeats int
+	Left    int
+	DueAt   time.Time
+	Cause   string
+}
+
+// Resolution is who decided — or is deciding — how the exception of the task ends, and where it
+// is written. While the attempt waits for the owner, Source names the wait and Link the
+// discussion the owner answers in. An attempt that ended without success names the owner and the
+// action in the comment Link points to, or the coordinator deciding by the flag human.exception
+// of the policy of the project — then Link is the issue of the task.
+type Resolution struct {
+	Source string
+	Link   string
 }
 
 // Card is one task with its active attempt for the owner. Stage and SHA are last known while
 // Sync.LastKnown is set. MergeSHA is the commit GitHub named as the result of the merge, empty
 // until the merge is confirmed. Question is the open notice of the wait for the decision, nil
-// while the task waits for none.
+// while the task waits for none. Attempts is the count of the repeats of a failed action, nil
+// while none failed; Resolution is the decision over the exception of the task, nil while the
+// task has none.
 type Card struct {
 	Sync       Sync
 	TaskID     int64
@@ -167,6 +192,8 @@ type Card struct {
 	Events     []Event
 	Calls      []Run
 	Question   *Question
+	Attempts   *Attempts
+	Resolution *Resolution
 }
 
 // Overview is the state of the project for the owner. Milestone is the active one: the
@@ -340,9 +367,61 @@ func (r *Reader) card(ctx context.Context, st *store.Store, taskID int64) (Card,
 	if len(open) > 0 {
 		notice := open[len(open)-1]
 		card.Question = &Question{ID: notice.ID, Kind: notice.Kind, Reason: notice.Reason, Question: notice.Question,
-			Options: notice.Options, Version: notice.Version, Discussion: notice.Discussion, CreatedAt: notice.CreatedAt}
+			Options: notice.Options, Version: notice.Version, Discussion: notice.Discussion,
+			PolicyVersion: notice.PolicyVersion, CreatedAt: notice.CreatedAt}
+	}
+	if card.Resolution, err = r.resolution(ctx, st, attempt, task.URL, card.Question); err != nil {
+		return Card{}, err
+	}
+	// The repeats of an action that failed because GitHub was unavailable are counted until an
+	// action succeeds, or left at the limit for an attempt that ended without success.
+	retry, err := st.Retry(ctx, attempt.ID)
+	switch {
+	case err == nil:
+		card.Attempts = &Attempts{Spent: retry.Spent, Repeats: retry.Repeats, Left: retry.Repeats - retry.Spent,
+			DueAt: retry.DueAt, Cause: retry.Cause}
+	case !errors.Is(err, store.ErrNotFound):
+		return Card{}, err
 	}
 	return card, nil
+}
+
+// resolution names the decision over the exception of the task. An attempt that waits for the
+// owner shows the wait and the discussion. An attempt that ended without success shows the owner
+// and the action when a decision of the owner stands — the latest notice of the exception with a
+// decision that was not taken back —, and the coordinator by the flag of the policy otherwise:
+// no notice was ever made, or the wait ended without a decision. Any other attempt has none.
+func (r *Reader) resolution(ctx context.Context, st *store.Store, attempt store.Attempt, issueURL string,
+	question *Question) (*Resolution, error) {
+	if question != nil {
+		return &Resolution{Source: fmt.Sprintf("ожидание решения владельца: обращение #%d, политика %s",
+			question.ID, question.PolicyVersion), Link: question.Discussion}, nil
+	}
+	if attempt.Stage != store.StageUnsuccessful {
+		return nil, nil
+	}
+	notices, err := st.AttemptNotices(ctx, attempt.ID, "")
+	if err != nil {
+		return nil, err
+	}
+	for i := len(notices) - 1; i >= 0; i-- {
+		if notices[i].Kind != "exception" {
+			continue
+		}
+		decision, err := st.Decision(ctx, notices[i].ID)
+		if errors.Is(err, store.ErrNotFound) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if decision.RevokedAt.IsZero() {
+			return &Resolution{Source: fmt.Sprintf("решение владельца %s: %s", decision.Author, decision.Action),
+				Link: decision.CommentURL}, nil
+		}
+		break
+	}
+	return &Resolution{Source: "решение КМ по правилу human.exception = false политики ТП", Link: issueURL}, nil
 }
 
 // sync returns what the store knows about the sync with GitHub. An access that began and was
@@ -498,6 +577,8 @@ func StageLabel(stage string) string {
 		return "Ожидание решения владельца"
 	case store.StageTargetCI:
 		return "Ожидание CI в целевой ветке"
+	case store.StageUnsuccessful:
+		return "Завершена без успеха"
 	case store.StageDone:
 		return "Завершено"
 	}
@@ -505,13 +586,16 @@ func StageLabel(stage string) string {
 }
 
 // KindLabel names the kind of an entry of the journal: the interruption of a call by a restart
-// of the coordinator, or the continuation of such a call. A common transition names none.
+// of the coordinator, the continuation of such a call, or the decision of the owner that lets
+// the work of the attempt go on. A common transition names none.
 func KindLabel(kind string) string {
 	switch kind {
 	case store.EventInterrupt:
 		return "прерывание"
 	case store.EventResume:
 		return "продолжение"
+	case store.EventDecision:
+		return "решение владельца"
 	}
 	return ""
 }
