@@ -274,6 +274,52 @@ func TestUnknownTaskIsNotFoundAndAbsentStorageIsUnavailable(t *testing.T) {
 	}
 }
 
+// TestCardPageShowsTheQuestionAndTheDiscussionLink covers the card of the task that waits for
+// the decision of the owner: the page shows the question, the possible decisions and the link
+// to the discussion with the line the owner answers by, and the model of the card carries the
+// same. The card of a task that waits for no decision has no question.
+func TestCardPageShowsTheQuestionAndTheDiscussionLink(t *testing.T) {
+	st, path := waitingStore(t)
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	auth, err := NewAuth(owner, writePassword(t, password+"\n"))
+	if err != nil {
+		t.Fatalf("NewAuth() error = %v", err)
+	}
+	handler := Handler(readerOf(path), auth)
+	got := get(handler, "/tasks/3", owner, password)
+	body := got.Body.String()
+	if got.Code != http.StatusOK {
+		t.Fatalf("GET /tasks/3 = %d; want 200:\n%s", got.Code, body)
+	}
+	escape := func(text string) string {
+		return strings.ReplaceAll(strings.ReplaceAll(text, "<", "&lt;"), ">", "&gt;")
+	}
+	for _, want := range []string{
+		"Задача #17: Задача 17", "Ожидание решения владельца", "Вопрос владельцу", "#1 (exception)",
+		escape(wait17), escape(question17), "<code>approve</code> — Продолжить;", "<code>reject</code> — Прекратить;",
+		head, `<a href="https://github.com/example/tp/issues/17">ответить в обсуждении GitHub</a>`,
+		"<code>kilo-man decision: 1 approve &lt;версия объекта&gt;</code>",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("карточка не содержит %q:\n%s", want, body)
+		}
+	}
+	assertNoSecrets(t, body)
+	if plain := get(handler, "/tasks/1", owner, password).Body.String(); strings.Contains(plain, "Вопрос владельцу") {
+		t.Errorf("карточка задачи без ожидания содержит вопрос:\n%s", plain)
+	}
+	state := get(handler, "/tasks/3/state.json", owner, password)
+	var card Card
+	if state.Code != http.StatusOK || json.Unmarshal(state.Body.Bytes(), &card) != nil || card.Question == nil ||
+		card.Question.Question != question17 || card.Question.Discussion != "https://github.com/example/tp/issues/17" ||
+		len(card.Question.Options) != 2 {
+		t.Errorf("state.json карточки = %s; want вопрос со ссылкой на обсуждение и двумя решениями", state.Body.String())
+	}
+	assertNoSecrets(t, state.Body.String())
+}
+
 // A database of the former schema is answered with 503 and the cause — not with a page of
 // gaps and not with a failure of the service — until the coordinator of this version opens it.
 func TestFormerSchemaAnswers503WithTheCause(t *testing.T) {

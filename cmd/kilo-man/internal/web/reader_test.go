@@ -38,6 +38,32 @@ const (
 	wait15  = "новый цикл проверок: HEAD " + head + hostile
 )
 
+// wait17 is the reason task 17 waits for the decision of the owner, and question17 what the
+// owner is asked there, both with the markup.
+const (
+	wait17     = "две правки оставили ошибку повторного импорта" + hostile
+	question17 = "При совпадении идентификатора обновлять существующий план или пропускать запись?" + hostile
+)
+
+// waitingStore fills a database as fixedStore does and makes task 17 wait for the decision of
+// the owner: the stage of the wait with its reason and the open notice of the attempt. It
+// returns the store with the path of its database.
+func waitingStore(t *testing.T) (*store.Store, string) {
+	t.Helper()
+	st, path := fixedStore(t)
+	ctx := context.Background()
+	if _, _, err := st.WaitForDecision(ctx, store.Notice{RepoID: "R", AttemptID: 3, Kind: "exception", Object: "issue 17",
+		Version: head, Reason: wait17, Question: question17, Options: []store.Option{
+			{Action: "approve", Title: "Продолжить"}, {Action: "reject", Title: "Прекратить"}}, Number: 17,
+		Discussion: "https://github.com/example/tp/issues/17", PolicyVersion: "policy-1"}); err != nil {
+		t.Fatalf("WaitForDecision(17) error = %v", err)
+	}
+	if _, err := st.SetStage(ctx, 3, store.StageNeedsHuman, wait17, head, 0, ""); err != nil {
+		t.Fatalf("SetStage(needs-human) error = %v", err)
+	}
+	return st, path
+}
+
 // fixedStore fills a database with the state the tests read and returns it with its path.
 func fixedStore(t *testing.T) (*store.Store, string) {
 	t.Helper()
@@ -299,6 +325,29 @@ func TestCardShowsTheAttemptWithItsHistoryAndChecks(t *testing.T) {
 	}
 	if _, err := reader.Card(ctx, 0); !errors.Is(err, store.ErrInvalid) {
 		t.Errorf("Card(0) error = %v; want %v", err, store.ErrInvalid)
+	}
+}
+
+// TestCardShowsTheQuestionOfTheWaitForTheDecision covers the task that waits for the decision of
+// the owner: the card carries the open notice — the identifier, the question, the possible
+// decisions, the version of the object and the link to the discussion. A task that waits for no
+// decision has no question.
+func TestCardShowsTheQuestionOfTheWaitForTheDecision(t *testing.T) {
+	_, path := waitingStore(t)
+	card, err := readerOf(path).Card(context.Background(), 3)
+	if err != nil || card.Number != 17 || card.Stage != store.StageNeedsHuman || card.Reason != wait17 {
+		t.Fatalf("Card(17) = %+v, %v; want задача 17 в ожидании решения владельца", card, err)
+	}
+	question := card.Question
+	if question == nil || question.ID != 1 || question.Kind != "exception" || question.Reason != wait17 ||
+		question.Question != question17 || len(question.Options) != 2 || question.Options[0].Action != "approve" ||
+		question.Options[0].Title != "Продолжить" || question.Options[1].Action != "reject" ||
+		question.Version != head || question.Discussion != "https://github.com/example/tp/issues/17" ||
+		question.CreatedAt.IsZero() {
+		t.Errorf("Card(17).Question = %+v; want открытое обращение с вопросом, решениями и ссылкой на обсуждение", question)
+	}
+	if plain, err := readerOf(path).Card(context.Background(), 1); err != nil || plain.Question != nil {
+		t.Errorf("Card(15).Question = %+v, %v; want nil: задача не ждёт решения", plain.Question, err)
 	}
 }
 

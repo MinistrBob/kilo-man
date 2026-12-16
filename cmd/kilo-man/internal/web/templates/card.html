@@ -59,6 +59,25 @@ dd { margin-left: 0; }
 {{- end}}
 </dl>
 
+{{- if .Question}}
+<h2>Вопрос владельцу</h2>
+<dl>
+<dt>Обращение</dt>
+<dd>#{{.Question.ID}} ({{.Question.Kind}})</dd>
+<dt>Причина</dt>
+<dd>{{.Question.Reason}}</dd>
+<dt>Вопрос</dt>
+<dd>{{.Question.Question}}</dd>
+<dt>Возможные решения</dt>
+<dd>{{range .Question.Options}}<code>{{.Action}}</code> — {{.Title}}; {{end}}</dd>
+<dt>Версия объекта</dt>
+<dd><span class="sha">{{.Question.Version}}</span></dd>
+<dt>Обсуждение</dt>
+<dd><a href="{{.Question.Discussion}}">ответить в обсуждении GitHub</a></dd>
+</dl>
+<p>Ответ — комментарий в обсуждении строкой вида <code>kilo-man decision: {{.Question.ID}} approve &lt;версия объекта&gt;</code>.</p>
+{{- end}}
+
 <h2>CI</h2>
 {{- if .Checks}}
 {{- range .Checks}}
