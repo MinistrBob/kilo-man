@@ -98,7 +98,9 @@ type Option struct {
 // the decisions the answer may choose and Discussion the link to the discussion of GitHub
 // where the owner answers; Number is the issue or the pull request of that discussion.
 // PolicyVersion is the version of the policy the wait began under. State is NoticeOpen,
-// NoticeResolved, NoticeSuperseded or NoticeWithdrawn.
+// NoticeResolved, NoticeSuperseded or NoticeWithdrawn. Refusal is why the last reading of the
+// discussion took no answer to the open notice — a comment with a line of an answer that decides
+// nothing —, empty while the discussion holds none or the notice is closed (RefuseAnswer).
 type Notice struct {
 	ID            int64
 	RepoID        string
@@ -115,6 +117,7 @@ type Notice struct {
 	State         string
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
+	Refusal       string
 }
 
 // Delivery is the one event of the delivery of a notice: the message the sender is to send.
@@ -164,7 +167,7 @@ type Decision struct {
 
 // noticeColumns are the columns of a notice in the order scanNotice reads them.
 const noticeColumns = `id, repo_id, attempt_id, kind, object, version, reason, question, options, number,
-	discussion, policy_version, state, created_at, updated_at`
+	discussion, policy_version, state, created_at, updated_at, refusal`
 
 // WaitForDecision stores the wait for a human decision in one transaction: the notice with its
 // cause, question, possible decisions and link to the discussion, and its one delivery event,
@@ -404,6 +407,30 @@ func unresolved(ctx context.Context, tx *sql.Tx, noticeID int64) error {
 	return fmt.Errorf("обращение %d в состоянии %s: %w", noticeID, state, ErrNoticeClosed)
 }
 
+// RefuseAnswer stores why the last reading of the discussion took no answer to the open notice:
+// the cause the owner reads in the panel. An empty cause says the discussion holds no line of
+// an answer yet. A notice that is not open stands as it is.
+func (s *Store) RefuseAnswer(ctx context.Context, noticeID int64, cause string) error {
+	if noticeID < 1 {
+		return fmt.Errorf("%w: идентификатор обращения должен быть положительным, получен %d", ErrInvalid, noticeID)
+	}
+	updated, err := s.db.ExecContext(ctx, `UPDATE notices SET refusal = ?, updated_at = ? WHERE id = ? AND state = ?`,
+		cause, formatTime(now()), noticeID, NoticeOpen)
+	if err != nil {
+		return fmt.Errorf("сохранение причины отказа обращения %d: %w", noticeID, err)
+	}
+	if count, err := updated.RowsAffected(); err != nil {
+		return fmt.Errorf("сохранение причины отказа обращения %d: %w", noticeID, err)
+	} else if count == 1 {
+		return nil
+	}
+	// Nothing was written: the notice is gone, or it is closed already.
+	if _, err := s.Notice(ctx, noticeID); err != nil {
+		return fmt.Errorf("сохранение причины отказа обращения %d: %w", noticeID, err)
+	}
+	return nil
+}
+
 // WithdrawNotice closes the open notice without a decision: its wait ended another way, and an
 // answer to the notice decides nothing any more. A notice that is not open stands as it is.
 func (s *Store) WithdrawNotice(ctx context.Context, noticeID int64) error {
@@ -510,7 +537,7 @@ func scanNotice(row scanner) (Notice, error) {
 	var options, created, updated string
 	err := row.Scan(&notice.ID, &notice.RepoID, &attempt, &notice.Kind, &notice.Object, &notice.Version, &notice.Reason,
 		&notice.Question, &options, &notice.Number, &notice.Discussion, &notice.PolicyVersion, &notice.State, &created,
-		&updated)
+		&updated, &notice.Refusal)
 	if err != nil {
 		return Notice{}, err
 	}

@@ -209,10 +209,11 @@ func TestUpdateOfTheM1DatabaseKeepsEveryRecord(t *testing.T) {
 		t.Fatalf("Open() базы M1 error = %v", err)
 	}
 	applied, err := updated.Migrations(ctx)
-	if err != nil || len(applied) != 4 || applied[0].Version != 1 || applied[1].Version != 2 ||
-		applied[2].Version != 3 || applied[3].Version != 4 || applied[0].AppliedAt.IsZero() ||
-		applied[1].AppliedAt.IsZero() || applied[2].AppliedAt.IsZero() || applied[3].AppliedAt.IsZero() {
-		t.Errorf("Migrations() после обновления = %+v, %v; want версии 1, 2, 3 и 4 со временем применения", applied, err)
+	if err != nil || len(applied) != 5 || applied[0].Version != 1 || applied[1].Version != 2 ||
+		applied[2].Version != 3 || applied[3].Version != 4 || applied[4].Version != 5 || applied[0].AppliedAt.IsZero() ||
+		applied[1].AppliedAt.IsZero() || applied[2].AppliedAt.IsZero() || applied[3].AppliedAt.IsZero() ||
+		applied[4].AppliedAt.IsZero() {
+		t.Errorf("Migrations() после обновления = %+v, %v; want версии 1, 2, 3, 4 и 5 со временем применения", applied, err)
 	}
 	if !reflect.DeepEqual(dump(t, path, m1Tables), before) {
 		t.Errorf("после обновления записи M1 изменились")

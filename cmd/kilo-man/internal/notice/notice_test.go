@@ -444,9 +444,10 @@ func TestAnswerRefusesTheCommentOfACallOfARole(t *testing.T) {
 				}
 				return
 			}
-			if got.Decision != (store.Decision{}) || !strings.Contains(got.Cause, tc.want) ||
-				!strings.Contains(got.Cause, comment.URL) || !strings.Contains(got.Cause, "ответом владельца не является") {
-				t.Fatalf("Answer() во время вызова = %+v; want без решения и с причиной о %s", got, tc.want)
+			if got.Decision != (store.Decision{}) || !got.Refused || !strings.Contains(got.Cause, tc.want) ||
+				!strings.Contains(got.Cause, comment.URL) || !strings.Contains(got.Cause, "ответом владельца не является") ||
+				!strings.Contains(got.Cause, "повторите ответ, когда ни одна роль КМ не работает") {
+				t.Fatalf("Answer() во время вызова = %+v; want без решения, с отказом и с причиной о %s", got, tc.want)
 			}
 			assertNoDecision(t, st, notice)
 		})
@@ -483,6 +484,29 @@ func TestSpansLeaveTheCallThatIsNotStoppedOpen(t *testing.T) {
 	}
 	if len(Spans(nil)) != 0 {
 		t.Errorf("Spans(nil) = %+v; want пустой список", Spans(nil))
+	}
+}
+
+// TestResultNamesTheRefusedAnswer covers the difference the panel makes: a discussion without a
+// line of an answer is no refusal — nothing is to be explained —, while a comment with a line
+// that decides nothing, or the label of the wait taken off, is a refusal with its cause.
+func TestResultNamesTheRefusedAnswer(t *testing.T) {
+	notice, st := waiting(t)
+	ctx := context.Background()
+	silent := &talk{comments: []github.Comment{said(owner, "Смотрю diff.", 1)}}
+	if got, err := Answer(ctx, st, silent, notice.ID, "example/tp", theOwner, standingOn(headB)); err != nil ||
+		got.Refused || !strings.Contains(got.Cause, "нет ответа на обращение 1") {
+		t.Fatalf("Answer() без строки ответа = %+v, %v; want без отказа: ответа ещё нет", got, err)
+	}
+	refused := &talk{comments: []github.Comment{said(stranger, line(notice.ID, ActionApprove, headB), 2)}}
+	if got, err := Answer(ctx, st, refused, notice.ID, "example/tp", theOwner, standingOn(headB)); err != nil ||
+		!got.Refused || !strings.Contains(got.Cause, "не владелец и не администратор ТП") {
+		t.Fatalf("Answer() с чужим ответом = %+v, %v; want отказ с причиной", got, err)
+	}
+	if got, err := Answer(ctx, st, silent, notice.ID, "example/tp", theOwner,
+		Standing{Version: headB, Labels: []string{}}); err != nil || !got.Refused ||
+		!strings.Contains(got.Cause, "снятие метки ответом не является") {
+		t.Fatalf("Answer() со снятой меткой = %+v, %v; want отказ с причиной о метке", got, err)
 	}
 }
 

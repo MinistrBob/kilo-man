@@ -74,6 +74,10 @@ dd { margin-left: 0; }
 <dd><span class="sha">{{.Question.Version}}</span></dd>
 <dt>Обсуждение</dt>
 <dd><a href="{{.Question.Discussion}}">ответить в обсуждении GitHub</a></dd>
+{{- if .Question.Refusal}}
+<dt>Ответ не принят</dt>
+<dd>{{.Question.Refusal}}</dd>
+{{- end}}
 </dl>
 <p>Ответ — комментарий в обсуждении строкой вида <code>kilo-man decision: {{.Question.ID}} approve &lt;версия объекта&gt;</code>.</p>
 {{- end}}

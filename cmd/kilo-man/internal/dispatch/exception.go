@@ -152,7 +152,7 @@ func (d *Dispatcher) needsHuman(ctx context.Context, attempt store.Attempt, call
 		return Result{}, err
 	}
 	if d.config.Exception != nil && !d.config.Exception.Human {
-		return d.unsuccessful(ctx, attempt, call, cause+coordinatorDecision(d.config.Exception.Version), false)
+		return d.unsuccessful(ctx, attempt, call, cause+coordinatorDecision(d.config.Exception.Version))
 	}
 	if err := d.github.AddLabels(ctx, d.config.Repo, task.Number, []string{store.LabelNeedsHuman}); err != nil {
 		return Result{}, fmt.Errorf("переход к ожиданию человека не сохранён, задача %d: %w", task.ID, err)
@@ -195,16 +195,15 @@ func (d *Dispatcher) exceptionNotice(task store.Task, attempt store.Attempt, cau
 
 // unsuccessful ends the attempt without success with the reason: the materials — the journal,
 // the checks, the verdicts, the snapshot of the worktree and the calls — stay as they are,
-// nothing is issued, the result is not confirmed, and the slot is free for another task. An
-// open notice is withdrawn: nobody is asked any more. unlabel takes the label of the wait off
-// the issue of an attempt that waited for the human. A call whose stop nobody confirmed keeps
-// the slot, as any unknown stop does, until a check confirms it.
-func (d *Dispatcher) unsuccessful(ctx context.Context, attempt store.Attempt, call store.Call, reason string,
-	unlabel bool) (Result, error) {
-	if unlabel {
-		if err := d.unlabel(ctx, attempt); err != nil {
-			return Result{}, err
-		}
+// nothing is issued, the result is not confirmed, and the slot is free for another task. The
+// label of the wait always leaves the issue first: the attempt may have got it on the way here —
+// by the wait for the unconfirmed stop of a call —, and nobody is asked any more. An open
+// notice is withdrawn. A call whose stop nobody confirmed keeps the slot, as any unknown stop
+// does, until a check confirms it.
+func (d *Dispatcher) unsuccessful(ctx context.Context, attempt store.Attempt, call store.Call,
+	reason string) (Result, error) {
+	if err := d.unlabel(ctx, attempt); err != nil {
+		return Result{}, err
 	}
 	opened, err := d.store.AttemptNotices(ctx, attempt.ID, store.NoticeOpen)
 	if err != nil {
@@ -281,7 +280,7 @@ func (d *Dispatcher) waited(ctx context.Context, attempt store.Attempt) (Result,
 		if err != nil {
 			return Result{}, err
 		}
-		return d.unsuccessful(ctx, attempt, call, attempt.Reason+coordinatorDecision(d.config.Exception.Version), true)
+		return d.unsuccessful(ctx, attempt, call, attempt.Reason+coordinatorDecision(d.config.Exception.Version))
 	}
 	task, err := d.store.TaskByID(ctx, attempt.TaskID)
 	if err != nil {
@@ -301,6 +300,18 @@ func (d *Dispatcher) waited(ctx context.Context, attempt store.Attempt) (Result,
 		return Result{}, err
 	}
 	if got.Decision.ID == 0 {
+		// A refused answer is kept with the notice, for the panel to show the owner why it
+		// decides nothing; a discussion that holds no answer yet clears the cause. The record
+		// is written when the cause changed only: a poll writes nothing.
+		refusal := ""
+		if got.Refused {
+			refusal = got.Cause
+		}
+		if latest.Refusal != refusal {
+			if err := d.store.RefuseAnswer(ctx, latest.ID, refusal); err != nil {
+				return Result{}, err
+			}
+		}
 		return Result{Stage: saved.Stage, Reason: saved.Reason, SHA: saved.SHA, Cause: got.Cause}, nil
 	}
 	return d.decided(ctx, attempt, got.Decision)
@@ -309,7 +320,7 @@ func (d *Dispatcher) waited(ctx context.Context, attempt store.Attempt) (Result,
 // decided applies the decision of the owner to the attempt whose exception it answers. Before
 // anything follows, the decision is checked again against the policy and the object: a decision
 // taken back decides nothing, and the next step asks anew. The label of the wait leaves the
-// issue first — while it stands, the attempt waits —, then the refusal ends the attempt without
+// issue first — while it stands, the attempt waits —: the refusal ends the attempt without
 // success, and the approval returns the attempt to the stage the wait began in with one step
 // past the limit that stopped it (store.Decided): a new budget is granted by an explicit
 // decision alone. A wait for a pull request returns to the developer instead: a wait that ran
@@ -327,12 +338,13 @@ func (d *Dispatcher) decided(ctx context.Context, attempt store.Attempt, decisio
 		return Result{Stage: attempt.Stage, Reason: attempt.Reason, SHA: attempt.SHA,
 			Cause: "решение отозвано: " + stored.RevokedBecause}, nil
 	}
+	if decision.Action == notice.ActionReject {
+		// The label leaves the issue inside unsuccessful, before any record.
+		return d.unsuccessful(ctx, attempt, store.Call{}, fmt.Sprintf("%s; прекращено по решению %s (%s)", attempt.Reason,
+			decision.Author, decision.CommentURL))
+	}
 	if err := d.unlabel(ctx, attempt); err != nil {
 		return Result{}, err
-	}
-	if decision.Action == notice.ActionReject {
-		return d.unsuccessful(ctx, attempt, store.Call{}, fmt.Sprintf("%s; прекращено по решению %s (%s)", attempt.Reason,
-			decision.Author, decision.CommentURL), false)
 	}
 	_, former, err := d.cameFrom(ctx, attempt)
 	if err != nil {

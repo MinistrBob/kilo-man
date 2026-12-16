@@ -1613,8 +1613,8 @@ func TestConnectRegistersTheProjectWithItsPolicy(t *testing.T) {
 	if project, err := updated.Project(ctx, "R_kgDOB"); err != nil || project != *result.Project {
 		t.Errorf("Project() = %+v, %v; want %+v", project, err, result.Project)
 	}
-	if applied, err := updated.Migrations(ctx); err != nil || len(applied) != 4 {
-		t.Errorf("Migrations() после обновления = %+v, %v; want четыре записанные миграции", applied, err)
+	if applied, err := updated.Migrations(ctx); err != nil || len(applied) != 5 {
+		t.Errorf("Migrations() после обновления = %+v, %v; want пять записанных миграций", applied, err)
 	}
 	if tasks, err := updated.Tasks(ctx); err != nil || len(tasks) != 1 || tasks[0].Number != 3 {
 		t.Errorf("Tasks() = %+v, %v; want прежняя задача M1", tasks, err)

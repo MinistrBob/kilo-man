@@ -135,7 +135,9 @@ type Event struct {
 
 // Question is the open notice of the attempt: what the owner is asked while the task waits for
 // the decision, the decisions the answer may choose, the version of the object the answer has to
-// name, the discussion where the owner answers and the version of the policy the wait began under.
+// name, the discussion where the owner answers, the version of the policy the wait began under
+// and Refusal — why the last reading of the discussion took no answer, empty while the discussion
+// holds none.
 type Question struct {
 	ID            int64
 	Kind          string
@@ -145,6 +147,7 @@ type Question struct {
 	Version       string
 	Discussion    string
 	PolicyVersion string
+	Refusal       string
 	CreatedAt     time.Time
 }
 
@@ -368,7 +371,7 @@ func (r *Reader) card(ctx context.Context, st *store.Store, taskID int64) (Card,
 		notice := open[len(open)-1]
 		card.Question = &Question{ID: notice.ID, Kind: notice.Kind, Reason: notice.Reason, Question: notice.Question,
 			Options: notice.Options, Version: notice.Version, Discussion: notice.Discussion,
-			PolicyVersion: notice.PolicyVersion, CreatedAt: notice.CreatedAt}
+			PolicyVersion: notice.PolicyVersion, Refusal: notice.Refusal, CreatedAt: notice.CreatedAt}
 	}
 	if card.Resolution, err = r.resolution(ctx, st, attempt, task.URL, card.Question); err != nil {
 		return Card{}, err

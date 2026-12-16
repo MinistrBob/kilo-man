@@ -144,8 +144,8 @@ func TestUpdateOfTheM1DatabaseGetsTheRetries(t *testing.T) {
 	if got, err := last.Retry(ctx, 2); err != nil || !reflect.DeepEqual(countOf(got), countOf(count)) {
 		t.Errorf("Retry() после повторного открытия = %+v, %v; want %+v", got, err, count)
 	}
-	if applied, err := last.Migrations(ctx); err != nil || len(applied) != 4 || applied[3].Version != 4 {
-		t.Errorf("Migrations() = %+v, %v; want версии 1, 2, 3 и 4", applied, err)
+	if applied, err := last.Migrations(ctx); err != nil || len(applied) != 5 || applied[3].Version != 4 {
+		t.Errorf("Migrations() = %+v, %v; want версии 1, 2, 3, 4 и 5", applied, err)
 	}
 	live, err := OpenReadonly(path)
 	if err != nil {

@@ -272,8 +272,9 @@ func TestTheExceptionWithTheFlagOffEndsTheAttemptWithoutSuccess(t *testing.T) {
 		!strings.Contains(ended.Reason, "решение КМ: human.exception = false (политика "+policyVersion+")") {
 		t.Fatalf("Step() = %+v; want попытка, завершённая без успеха, с причиной и источником решения", ended)
 	}
-	if len(f.gh.labeled) != 0 || len(f.gh.labels) != 0 || len(f.gh.unlabeled) != 0 {
-		t.Errorf("метки = %v %v, снятий %v; want ни одной: метка не создаётся", f.gh.labeled, f.gh.labels, f.gh.unlabeled)
+	if len(f.gh.labeled) != 0 || len(f.gh.labels) != 0 || len(f.gh.unlabeled) != 1 {
+		t.Errorf("меток ставилось %d, на месте %v, снятий %d; want метки на issue нет: она не создавалась, а снятие при завершении всегда выполняется",
+			len(f.gh.labeled), f.gh.labels, len(f.gh.unlabeled))
 	}
 	if notices := noticesOf(t, f); len(notices) != 0 {
 		t.Errorf("обращения = %+v; want ни одного", notices)
@@ -519,12 +520,15 @@ func TestTheApprovalReturnsTheWaitForAPullRequestToTheDeveloper(t *testing.T) {
 // account of the owner of the project, so a comment of that account with a valid line of an
 // answer means nothing when it was written while a call of a role ran — or after a call whose
 // stop nobody confirmed. The cause names the comment and the call; the notice stays open, the
-// label stands and nothing is issued. The same line written once no role runs decides.
+// label stands and nothing is issued. The cause is kept with the notice for the panel, and a
+// discussion without a line of an answer clears it. The same line written once no role runs
+// decides.
 func TestTheCommentOfACallOfARoleIsNoAnswer(t *testing.T) {
 	// Комментарий учётной записи владельца, написанный во время вызова reviewer, — комментарий
 	// роли: причина называет его и вызов, обращение открыто, метка стоит, ничего не выдано.
 	f := newFixture(t, 1)
 	notice := f.waitsForTheOwner()
+	ctx := context.Background()
 	call := reviewerCall(f)
 	f.gh.discussion = []github.Comment{answer(notice.ID, "approve", headA, "MinistrBob", call.StartedAt.Add(time.Second))}
 	held := f.step()
@@ -537,18 +541,85 @@ func TestTheCommentOfACallOfARoleIsNoAnswer(t *testing.T) {
 		t.Errorf("снятий %d, метка на месте %v, команд %d; want метка стоит и ничего не выдано",
 			len(f.gh.unlabeled), labelled(f), len(f.roles.commands))
 	}
-	if open, err := f.st.AttemptNotices(context.Background(), f.attempt.ID, store.NoticeOpen); err != nil || len(open) != 1 {
+	if open, err := f.st.AttemptNotices(ctx, f.attempt.ID, store.NoticeOpen); err != nil || len(open) != 1 {
 		t.Errorf("открытых обращений = %+v, %v; want обращение открыто", open, err)
 	}
-	if _, err := f.st.Decision(context.Background(), notice.ID); !errors.Is(err, store.ErrNotFound) {
+	if _, err := f.st.Decision(ctx, notice.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("Decision() error = %v; want %v: решения нет", err, store.ErrNotFound)
+	}
+	// Причина отказа сохранена с обращением — панель покажет её владельцу.
+	stored, err := f.st.Notice(ctx, notice.ID)
+	if err != nil || stored.Refusal != held.Cause || !strings.Contains(stored.Refusal,
+		"повторите ответ, когда ни одна роль КМ не работает") {
+		t.Errorf("Notice().Refusal = %q, %v; want причина отклонённого ответа: %q", stored.Refusal, err, held.Cause)
+	}
+
+	// В обсуждении больше нет строки ответа: сохранённая причина сброшена, ожидание стоит.
+	f.gh.discussion = nil
+	quiet := f.step()
+	if quiet.Stage != store.StageNeedsHuman || !strings.Contains(quiet.Cause, "нет ответа на обращение") {
+		t.Errorf("Step() без строки ответа = %+v; want ожидание с причиной об отсутствии ответа", quiet)
+	}
+	if stored, _ := f.st.Notice(ctx, notice.ID); stored.Refusal != "" || stored.State != store.NoticeOpen {
+		t.Errorf("Notice() = отказ %q, состояние %q; want открытое обращение без причины отказа", stored.Refusal, stored.State)
 	}
 
 	// Тот же комментарий после вызова — ответ владельца: ожидание кончается возвратом в ревью.
-	f.gh.discussion = append(f.gh.discussion, answer(notice.ID, "approve", headA, "MinistrBob", laterThanEveryCall(f)))
+	f.gh.discussion = []github.Comment{answer(notice.ID, "approve", headA, "MinistrBob", laterThanEveryCall(f))}
 	if returned := f.step(); returned.Stage != store.StageReviewing || len(f.gh.unlabeled) != 1 {
 		t.Errorf("Step() с ответом после вызова = %+v, снятий %d; want возврат из ожидания по ответу владельца",
 			returned, len(f.gh.unlabeled))
+	}
+}
+
+// TestTheFlagOffTakesTheLabelOffAfterAnUnconfirmedStopOfTheReviewer covers the first remark of the
+// review: the call of the reviewer is cut off and its stop is not confirmed at first, so the
+// attempt goes to the human with the label and without a notice, whatever the flag says. Once a
+// check confirms the stop and the verdict leads to the human again, the flag turned off ends the
+// attempt without success — and the label leaves the issue: it was put on the way there, and
+// nobody is asked any more. No notice is made.
+func TestTheFlagOffTakesTheLabelOffAfterAnUnconfirmedStopOfTheReviewer(t *testing.T) {
+	f := newFixture(t, 0)
+	f.withPolicy(false)
+	ctx := context.Background()
+	f.openPull(headA)
+	f.step()
+	if _, err := f.st.SetStage(ctx, f.attempt.ID, store.StageReviewing, "обязательный CI успешен", headA, 0, ""); err != nil {
+		t.Fatalf("SetStage(reviewing) error = %v", err)
+	}
+	// Reviewer прерван после публикации вердикта с вопросом владельцу; остановка не подтверждена.
+	commands := len(f.roles.commands)
+	cutOff := f.cutOff(verdictBlock(Fail, headA, "новое | NEEDS-HUMAN | повторять ли выдачу?"), commentA, true)
+	f.roles.recheckErr = fmt.Errorf("попытка %d: %w: контейнер вызова продолжает работать", f.attempt.ID, store.ErrCallActive)
+	held, err := f.d.Recover(ctx, f.task.ID)
+	if err != nil || held.Stage != store.StageNeedsHuman || !strings.Contains(held.Reason, "не подтверждена") {
+		t.Fatalf("Recover() без подтверждения = %+v, %v; want needs-human с причиной остановки", held, err)
+	}
+	if len(f.gh.labels) != 1 || !labelled(f) || len(noticesOf(t, f)) != 0 {
+		t.Fatalf("после Recover(): метки на месте %v, обращений %d; want метка на issue и ни одного обращения, пока остановка не подтверждена",
+			f.gh.labels, len(noticesOf(t, f)))
+	}
+	// Сверка подтверждает остановку: вердикт с вопросом ведёт к человеку, а флаг выключен.
+	f.roles.recheckErr = nil
+	ended, err := f.d.Recheck(ctx, f.task.ID)
+	if err != nil || ended.Stage != store.StageUnsuccessful || !strings.Contains(ended.Reason, "повторять ли выдачу?") ||
+		!strings.Contains(ended.Reason, "решение КМ: human.exception = false") {
+		t.Fatalf("Recheck() с подтверждением = %+v, %v; want попытка без успеха по вердикту с вопросом", ended, err)
+	}
+	if labelled(f) || len(f.gh.labels) != 0 || len(f.gh.unlabeled) != 1 {
+		t.Errorf("метка на месте %v, меток %d, снятий %d; want метки на issue нет: снята один раз", labelled(f),
+			len(f.gh.labels), len(f.gh.unlabeled))
+	}
+	if notices := noticesOf(t, f); len(notices) != 0 {
+		t.Errorf("обращения = %+v; want ни одного", notices)
+	}
+	if confirmed, err := f.st.Confirmed(ctx, f.task.ID); err != nil || confirmed || f.interruptions(cutOff.ID) != 1 {
+		t.Errorf("Confirmed() = %t, %v, прерываний %d; want false и одна запись о прерывании", confirmed, err,
+			f.interruptions(cutOff.ID))
+	}
+	if again := f.step(); again != ended || len(f.roles.commands) != commands {
+		t.Errorf("повторный Step() = %+v, команд %d (было %d); want то же состояние без выдачи", again,
+			len(f.roles.commands), commands)
 	}
 }
 

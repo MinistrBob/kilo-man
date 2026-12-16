@@ -261,8 +261,8 @@ func (d *Dispatcher) failedFirstCall(ctx context.Context, attempt store.Attempt,
 	cause := "вызов developer первой выдачи завершён с ошибкой: " + r.call.Err
 	if d.config.Exception != nil && !d.config.Exception.Human {
 		// The coordinator decides by the rule of the policy; the label of the wait for the stop
-		// leaves the issue when it stands there.
-		return d.unsuccessful(ctx, attempt, r.call, cause+coordinatorDecision(d.config.Exception.Version), r.recorded)
+		// leaves the issue inside unsuccessful.
+		return d.unsuccessful(ctx, attempt, r.call, cause+coordinatorDecision(d.config.Exception.Version))
 	}
 	if d.config.Exception != nil || !r.recorded {
 		return d.needsHuman(ctx, attempt, r.call, cause)

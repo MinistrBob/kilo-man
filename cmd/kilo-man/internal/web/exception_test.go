@@ -111,6 +111,54 @@ func TestCardShowsTheResolutionAndTheAttemptsLeft(t *testing.T) {
 	}
 }
 
+// TestCardPageShowsWhyTheAnswerWasNotTaken covers the second remark of the review: when the
+// owner's answer was not taken — it was written while a call of a role ran —, the card names
+// the cause with the question, in the model and on the page. A wait whose discussion holds no
+// answer yet shows no refusal.
+func TestCardPageShowsWhyTheAnswerWasNotTaken(t *testing.T) {
+	const refused17 = "комментарий https://github.com/example/tp/issues/17#issuecomment-9: написан во время вызова 5 " +
+		"роли reviewer (2026-12-17T09:00:00Z — 2026-12-17T09:20:00Z): комментарий вызова роли КМ ответом владельца " +
+		"не является — повторите ответ, когда ни одна роль КМ не работает"
+	st, path := waitingStore(t)
+	ctx := context.Background()
+	before, err := readerOf(path).Card(ctx, 3)
+	if err != nil || before.Question == nil || before.Question.Refusal != "" {
+		t.Fatalf("Card(17) до отказа = вопрос %+v, %v; want вопрос без причины отказа", before.Question, err)
+	}
+	if err := st.RefuseAnswer(ctx, 1, refused17); err != nil {
+		t.Fatalf("RefuseAnswer() error = %v", err)
+	}
+	card, err := readerOf(path).Card(ctx, 3)
+	if err != nil || card.Question == nil || card.Question.Refusal != refused17 {
+		t.Fatalf("Card(17) = вопрос %+v, %v; want вопрос с причиной отказа", card.Question, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	auth, err := NewAuth(owner, writePassword(t, password+"\n"))
+	if err != nil {
+		t.Fatalf("NewAuth() error = %v", err)
+	}
+	handler := Handler(readerOf(path), auth)
+	got := get(handler, "/tasks/3", owner, password)
+	body := got.Body.String()
+	if got.Code != http.StatusOK {
+		t.Fatalf("GET /tasks/3 = %d; want 200:\n%s", got.Code, body)
+	}
+	for _, want := range []string{"Вопрос владельцу", "Ответ не принят", refused17} {
+		if !strings.Contains(body, want) {
+			t.Errorf("карточка не содержит %q:\n%s", want, body)
+		}
+	}
+	assertNoSecrets(t, body)
+	state := get(handler, "/tasks/3/state.json", owner, password)
+	var model Card
+	if state.Code != http.StatusOK || json.Unmarshal(state.Body.Bytes(), &model) != nil || model.Question == nil ||
+		model.Question.Refusal != refused17 {
+		t.Errorf("state.json карточки = %s; want вопрос с причиной отказа", state.Body.String())
+	}
+}
+
 // TestCardPageShowsTheStageWithoutSuccessWithTheResolutionAndTheAttempts covers the seventh
 // criterion for the page: the card of the task that ended without success names the stage, the
 // source of the decision with the link and the attempts left with the term of the next repeat

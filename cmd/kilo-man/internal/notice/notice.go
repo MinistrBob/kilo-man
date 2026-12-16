@@ -153,10 +153,14 @@ type Standing struct {
 }
 
 // Result is what the discussion gave: Decision is the answer that was taken — the zero value
-// when none was —, and Cause says why none was, for the journal of the attempt.
+// when none was —, and Cause says why none was, for the journal of the attempt. Refused says the
+// discussion or the issue gave something that is no valid answer — a comment with a line of an
+// answer, or the label of the wait taken off —: Cause names it, and the owner has to be told why
+// it decides nothing. Without Refused the discussion simply holds no line of an answer yet.
 type Result struct {
 	Decision store.Decision
 	Cause    string
+	Refused  bool
 }
 
 // Answer reads the discussion of the open notice and takes the first valid answer it carries:
@@ -211,8 +215,8 @@ func Answer(ctx context.Context, st *store.Store, discussion Discussion, noticeI
 				end = call.To.Format(time.RFC3339)
 			}
 			causes = append(causes, fmt.Sprintf("комментарий %s: написан во время вызова %d роли %s (%s — %s): "+
-				"комментарий вызова роли КМ ответом владельца не является", comment.URL, call.ID, call.Role,
-				call.From.Format(time.RFC3339), end))
+				"комментарий вызова роли КМ ответом владельца не является — повторите ответ, когда ни одна роль "+
+				"КМ не работает", comment.URL, call.ID, call.Role, call.From.Format(time.RFC3339), end))
 			continue
 		}
 		decision, refusal, err := answer(ctx, st, notice, comment, who)
@@ -232,7 +236,7 @@ func Answer(ctx context.Context, st *store.Store, discussion Discussion, noticeI
 	if len(causes) == 0 {
 		return Result{Cause: fmt.Sprintf("в обсуждении %s#%d нет ответа на обращение %d", repo, notice.Number, notice.ID)}, nil
 	}
-	return Result{Cause: strings.Join(causes, "; ")}, nil
+	return Result{Cause: strings.Join(causes, "; "), Refused: true}, nil
 }
 
 // answer takes the decision of the comment when the comment is a valid answer to the notice,
