@@ -353,6 +353,76 @@ func TestAnIssueClosedBeforeTheResultGoesToTheHuman(t *testing.T) {
 	}
 }
 
+// TestAClosingThatDoesNotStandGoesToTheHuman covers the fourth criterion once the result is
+// confirmed: a closing that was taken back — the issue was closed and opened again after the
+// result —, a closing as cancelled (not planned) and a closing by an account that decides
+// nothing for the project confirm nothing. They go to the human by the existing way of an
+// exception: an open notice while human.exception is on, the end without success when it is
+// off. The task is not complete, and the coordinator closes nothing.
+func TestAClosingThatDoesNotStandGoesToTheHuman(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		arrange func(f *fixture)
+		want    string
+	}{
+		{"closed and opened again after the result", func(f *fixture) {
+			f.gh.closed("MinistrBob", github.IssueCompleted, time.Now())
+			f.gh.reopened("MinistrBob", time.Now())
+		}, "issue #11 закрыта и открыта снова после результата на " + mergeM},
+		{"closed as not planned", func(f *fixture) { f.gh.closed("MinistrBob", github.IssueNotPlanned, time.Now()) },
+			"issue #11 закрыта как отменённая (not planned)"},
+		{"closed by an account that decides nothing", func(f *fixture) {
+			f.gh.closed("stranger", github.IssueCompleted, time.Now())
+		}, "issue #11 закрыта учётной записью, которая не решает за проект"},
+	} {
+		for _, human := range []bool{true, false} {
+			way := "end without success"
+			if human {
+				way = "wait for the human"
+			}
+			t.Run(tc.name+"/"+way, func(t *testing.T) {
+				f := newFixture(t, 0)
+				ctx := context.Background()
+				f.config.Exception = &Exception{Human: human, AutoMerge: true, Version: policyVersion, Deciders: theOwner}
+				f.restart()
+				f.merged()
+				delete(f.gh.ci, mergeM)
+				if got := f.merge(); got.Stage != store.StageNeedsHuman {
+					t.Fatalf("Merge() = %+v; want ожидание закрытия issue владельцем", got)
+				}
+				tc.arrange(f)
+
+				got := f.step()
+				stage, tail := store.StageUnsuccessful, coordinatorDecision(policyVersion)
+				if human {
+					stage, tail = store.StageNeedsHuman, ""
+				}
+				if got.Stage != stage || !strings.HasPrefix(got.Reason, tc.want) || !strings.HasSuffix(got.Reason, tail) ||
+					len(f.gh.closes) != 0 {
+					t.Fatalf("Step() = %+v, запросов закрытия %d; want %s с причиной %q%s и ни одного запроса закрытия",
+						got, len(f.gh.closes), stage, tc.want, tail)
+				}
+				f.expectStage(stage, headB, "issue #11")
+				notices, err := f.st.AttemptNotices(ctx, f.attempt.ID, store.NoticeOpen)
+				switch {
+				case !human:
+					if err != nil || len(notices) != 0 {
+						t.Errorf("обращения = %+v, %v; want ни одного открытого: попытка завершена без успеха", notices, err)
+					}
+				case err != nil || len(notices) != 2 || notices[0].Kind != CloseKind || notices[1].Kind != ExceptionKind:
+					t.Errorf("обращения = %+v, %v; want обращение вида close и обращение об исключении", notices, err)
+				}
+				if confirmed, err := f.st.Confirmed(ctx, f.task.ID); err != nil || confirmed {
+					t.Errorf("Confirmed() = %v, %v; want false: потомки не разблокированы", confirmed, err)
+				}
+				if closure, err := f.st.Closure(ctx, f.attempt.ID); err != nil || closure.EventID != "" {
+					t.Errorf("Closure() = %+v, %v; want ни одного подтвердившего события", closure, err)
+				}
+			})
+		}
+	}
+}
+
 // TestJudgeClosingCountsOnlyAClosingAfterTheResult covers the fifth and the fourth criteria at
 // the rule itself: the closing of the issue confirms the task only by an event of closing that
 // came after the result — by the time GitHub names for both —, closed the issue as completed

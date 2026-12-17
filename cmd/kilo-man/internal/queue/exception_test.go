@@ -62,6 +62,76 @@ func TestAPredecessorStoppedWithoutSuccessStandsInTheWay(t *testing.T) {
 	}
 }
 
+// mergedIntoTheStage reserves the issue number as the reserve command does and leads its attempt
+// to the stage after the merge with the commit of the merge kept, as the dispatcher does once
+// the pull request is merged; the slot of the attempt is free again. It returns the reservation
+// of the task.
+func mergedIntoTheStage(t *testing.T, f *fixture, number int, stage, reason string) Reservation {
+	t.Helper()
+	ctx := context.Background()
+	other, err := Reserve(ctx, f.st, f.gh, Input{Project: "example/tp", Issue: number, Slots: 1})
+	if err != nil {
+		t.Fatalf("Reserve(%d) error = %v", number, err)
+	}
+	if _, err := f.st.Merged(ctx, other.Attempt, "dddd000000000000000000000000000000000000", stage, reason,
+		"bbbb000000000000000000000000000000000000"); err != nil {
+		t.Fatalf("Merged(%s) error = %v", stage, err)
+	}
+	if err := f.st.ReleaseSlot(ctx, other.Attempt); err != nil {
+		t.Fatalf("ReleaseSlot() error = %v", err)
+	}
+	return other
+}
+
+// TestAClosedPredecessorWhoseIssueIsNotConfirmedClosedStandsInTheWay covers the fourth criterion
+// for the descendants: a predecessor whose issue is closed in GitHub is confirmed only when its
+// attempt reached done — the closing confirmed by an event that came after the result. An attempt
+// that still waits for the closing (closing), waits for the human after a closing that came too
+// early or was taken back (needs-human), or ended without success keeps the issue that needs it
+// blocked, the issue of the predecessor being closed or not. Once the attempt stands in done,
+// the descendant is issued.
+func TestAClosedPredecessorWhoseIssueIsNotConfirmedClosedStandsInTheWay(t *testing.T) {
+	for _, tc := range []struct{ name, state, stage, want string }{
+		{name: "closing awaited, predecessor open", state: "open", stage: store.StageClosing,
+			want: "активный предшественник #59"},
+		{name: "closing awaited, predecessor closed", state: "closed", stage: store.StageClosing,
+			want: "предшественник #59 закрыт, но результат не подтверждён: попытка в стадии closing"},
+		{name: "premature closing goes to the human", state: "closed", stage: store.StageNeedsHuman,
+			want: "предшественник #59 закрыт, но результат не подтверждён: попытка в стадии needs-human"},
+		{name: "cancelled closing ends without success", state: "closed", stage: store.StageUnsuccessful,
+			want: "предшественник #59 закрыт, но результат не подтверждён: попытка в стадии unsuccessful"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, gh, _ := pollFixture(t)
+			other := mergedIntoTheStage(t, f, 59, tc.stage, "issue #59 закрыта до подтверждения результата")
+			if confirmed, err := f.st.Confirmed(context.Background(), other.Task); err != nil || confirmed {
+				t.Errorf("Confirmed(%d) = %t, %v; want false: закрытие issue не подтверждено", other.Task, confirmed, err)
+			}
+			gh.blockers = map[int][]github.Issue{7: {{RepoID: "R_kgDOB", IssueID: "I_59", Number: 59, State: tc.state}}}
+			report, err := pollOf(t, f, gh)
+			if err != nil || len(report.Outcomes) != 1 || report.Outcomes[0].State != OutcomeBlocked ||
+				!strings.Contains(report.Outcomes[0].Reason, tc.want) || report.Outcomes[0].Task != 0 {
+				t.Fatalf("Poll() = %+v, %v; want issue 7 заблокирована причиной %q", report, err, tc.want)
+			}
+			if tasks, attempts, active, slots := counts(t, f.db); tasks != 1 || attempts != 1 || active != 1 || slots != 0 {
+				t.Errorf("задачи %d, попытки %d, активные %d, слоты %d; want 1, 1, 1, 0: потомок не выдан", tasks, attempts,
+					active, slots)
+			}
+		})
+	}
+
+	// Closing confirmed — the attempt stands in done: the descendant is issued.
+	f, gh, _ := pollFixture(t)
+	done := mergedIntoTheStage(t, f, 59, store.StageDone, "issue #59 закрыта после результата: задача выполнена")
+	if confirmed, err := f.st.Confirmed(context.Background(), done.Task); err != nil || !confirmed {
+		t.Errorf("Confirmed(%d) = %t, %v; want true: результат и закрытие подтверждены", done.Task, confirmed, err)
+	}
+	gh.blockers = map[int][]github.Issue{7: {{RepoID: "R_kgDOB", IssueID: "I_59", Number: 59, State: "closed"}}}
+	if report, err := pollOf(t, f, gh); err != nil || len(report.Outcomes) != 1 || report.Outcomes[0].State != OutcomeReserved {
+		t.Errorf("Poll() с подтверждённым предшественником = %+v, %v; want issue 7 выдана", report, err)
+	}
+}
+
 // TestTheLabelDoesNotRestartTheInputStoppedWithoutSuccess covers the fourth criterion: the label
 // of the ready input stays on the issue of the task whose attempt ended without success, and
 // the polls keep listing it; no second attempt is made, no slot is taken and no budget is
