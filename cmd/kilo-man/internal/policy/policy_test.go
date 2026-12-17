@@ -51,7 +51,7 @@ func TestLoadReturnsTheManualDefaultsForTheFlagsThatAreAbsent(t *testing.T) {
 	if loaded.Automation || loaded.AppChecks || loaded.Repo != "example/tp" || loaded.Working != "origin/develop" ||
 		loaded.Release != "main" || loaded.Reviewer != "reviewer-bot" ||
 		len(loaded.Checks) != 1 || loaded.Checks[0] != (Check{Source: github.SourceActions, Name: "check"}) ||
-		len(loaded.Paths) != 1 || loaded.Paths[0] != "cmd/kilo-man" {
+		len(loaded.Paths) != 1 || loaded.Paths[0] != "cmd/kilo-man" || len(loaded.Gates) != 0 {
 		t.Errorf("Load() = %+v; want ручные значения с настройками ТП", loaded)
 	}
 	if len(loaded.Human) != len(HumanFlags) {
@@ -156,8 +156,20 @@ func TestLoadRefusesWhatCannotBeUsed(t *testing.T) {
 		{"path twice", edit(`"paths": ["cmd/kilo-man/"]`, `"paths": ["cmd/", "cmd"]`), `ключ paths: путь "cmd" повторяется`},
 		{"automation not implemented", edit(`"repo"`, `"automation": true, "repo"`),
 			"ключ automation: фоновая выдача не реализована (M2-06); оставьте false"},
-		{"decision of the coordinator not implemented", edit(`"repo"`, `"human": {"pr": false}, "repo"`),
-			"ключ human.pr: собственное решение КМ по флагу pr не реализовано; оставьте true"},
+		{"decision of the coordinator not implemented", edit(`"repo"`, `"human": {"close_issue": false}, "repo"`),
+			"ключ human.close_issue: собственное решение КМ по флагу close_issue не реализовано; оставьте true"},
+		{"gates of the wrong type", edit(`"repo"`, `"gates": "docs/design/", "repo"`),
+			"ключ gates: ожидается массив, а в файле строка"},
+		{"gate of the wrong type", edit(`"repo"`, `"gates": [7], "repo"`),
+			"ключ gates[0]: ожидается строка, а в файле число"},
+		{"absolute gate", edit(`"repo"`, `"gates": ["/etc"], "repo"`),
+			`ключ gates[0]: путь должен быть относительным путём в проекте, а в файле путь "/etc"`},
+		{"gate above the gates", edit(`"repo"`, `"gates": ["../other"], "repo"`),
+			`ключ gates[0]: путь должен быть относительным путём в проекте, а в файле путь "../other"`},
+		{"gate outside the gates", edit(`"repo"`, `"gates": ["cmd/kilo-man/"], "repo"`),
+			`ключ gates[0]: путь "cmd/kilo-man" лежит вне гейтов (Makefile, .github/, AGENTS.md, .kilo/, docs/spec.md, docs/changes/, docs/design/`},
+		{"gate twice", edit(`"repo"`, `"gates": ["docs/design", "docs/design/"], "repo"`),
+			`ключ gates: путь "docs/design" повторяется`},
 		{"initiators of the wrong type", edit(`"repo"`, `"initiators": "MinistrBob", "repo"`),
 			"ключ initiators: ожидается массив, а в файле строка"},
 		{"initiator of the wrong type", edit(`"repo"`, `"initiators": [7], "repo"`),
@@ -409,9 +421,9 @@ func TestLoadReadsTheOwnerAndTheAdministrators(t *testing.T) {
 	}
 }
 
-// TestLoadReadsTheExceptionFlagOff covers the one flag that may be off: human.exception = false
-// loads, the other flags stay on, and the policy that names the flag on — or omits it, as the
-// manual policy and a value built without the flags do — waits for the human.
+// TestLoadReadsTheExceptionFlagOff covers human.exception = false: it loads, the other flags
+// stay on, and the policy that names the flag on — or omits it, as the manual policy and a value
+// built without the flags do — waits for the human.
 func TestLoadReadsTheExceptionFlagOff(t *testing.T) {
 	off, err := Load(write(t, "exception-off.json", edit(`"repo"`, `"human": {"exception": false}, "repo"`)))
 	if err != nil {
@@ -436,6 +448,53 @@ func TestLoadReadsTheExceptionFlagOff(t *testing.T) {
 	if err != nil || !omitted.WaitsForTheHuman(FlagException) || !bare.WaitsForTheHuman(FlagException) {
 		t.Errorf("human.exception опущен: у файла %t, у значения без флагов %t, %v; want true и true: опущенное значение оставляет решение человеку",
 			omitted.WaitsForTheHuman(FlagException), bare.WaitsForTheHuman(FlagException), err)
+	}
+}
+
+// TestLoadReadsTheFlagsOfTheMergeAndTheGates covers human.pr and human.protected turned off and
+// the changes of the gates the policy lists for the coordinator: the three flags the
+// coordinator decides by load, the others stay on, and the policy that omits the flags — or a
+// value built without them — waits for the human. The listed paths lose their trailing slash.
+func TestLoadReadsTheFlagsOfTheMergeAndTheGates(t *testing.T) {
+	off, err := Load(write(t, "merge-off.json", edit(`"repo"`,
+		`"gates": ["docs/design/", ".github/workflows/ci.yml", "Makefile"], "human": {"pr": false, "protected": false}, "repo"`)))
+	if err != nil {
+		t.Fatalf("Load() с human.pr = false и human.protected = false error = %v; want политика читается", err)
+	}
+	if off.WaitsForTheHuman(FlagPR) || off.WaitsForTheHuman(FlagProtected) || len(off.Human) != len(HumanFlags) {
+		t.Errorf("Load() с выключенными pr и protected: флаги %v; want все флаги, кроме %s и %s, включены",
+			off.Human, FlagPR, FlagProtected)
+	}
+	for _, flag := range HumanFlags {
+		if want := flag != FlagPR && flag != FlagProtected; off.WaitsForTheHuman(flag) != want {
+			t.Errorf("WaitsForTheHuman(%q) = %t; want %t", flag, off.WaitsForTheHuman(flag), want)
+		}
+	}
+	if want := []string{"docs/design", ".github/workflows/ci.yml", "Makefile"}; !reflect.DeepEqual(off.Gates, want) {
+		t.Errorf("Gates = %q; want %q", off.Gates, want)
+	}
+	if on, err := Load(write(t, "merge-on.json", edit(`"repo"`, `"human": {"pr": true, "protected": true}, "repo"`))); err != nil ||
+		!on.WaitsForTheHuman(FlagPR) || !on.WaitsForTheHuman(FlagProtected) || len(on.Gates) != 0 {
+		t.Errorf("Load() с human.pr = true и human.protected = true = %+v, %v; want ожидание человека и никаких путей гейтов",
+			on, err)
+	}
+	// Опущенное значение — то же, что true: мерж и изменение гейтов ждут владельца.
+	omitted, err := Load(write(t, "omitted-merge.json", manual))
+	bare := Policy{}
+	for _, flag := range []string{FlagPR, FlagProtected} {
+		if err != nil || !omitted.WaitsForTheHuman(flag) || !bare.WaitsForTheHuman(flag) {
+			t.Errorf("human.%s опущен: у файла %t, у значения без флагов %t, %v; want true и true: опущенное значение ждёт владельца",
+				flag, omitted.WaitsForTheHuman(flag), bare.WaitsForTheHuman(flag), err)
+		}
+	}
+	// Каталог гейта называется и без концевой косой черты, файл гейта — сам.
+	for gate, loads := range map[string]bool{"docs/design/": true, "docs/design": true, "docs/design/other": true,
+		"docs/spec.md": true, "docs": false, "docs/changes/001-x.md": true, ".github/workflows/ci.yml": true,
+		"kilo/": false, "AGENTS.md": true, "AGENTS": false} {
+		_, err := Load(write(t, "gate.json", edit(`"repo"`, `"gates": ["`+gate+`"], "repo"`)))
+		if loads != (err == nil) {
+			t.Errorf("Load() с gates [%q] error = %v; want loads %t", gate, err, loads)
+		}
 	}
 }
 

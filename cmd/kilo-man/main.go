@@ -981,7 +981,7 @@ func runAdmit(args []string, stdout, stderr io.Writer) int {
 	}
 	admission, err := dispatch.NewAdmission(st, githubClient(),
 		dispatch.AdmissionConfig{Repo: *githubRepo, Base: prBranch(*base), Checks: requiredChecks(settings, names), Allowed: allowed,
-			Reviewer: *reviewer})
+			Reviewer: *reviewer, Gates: gateRuleOf(settings)})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -1177,16 +1177,28 @@ func policyOf(project store.Project) (policy.Policy, error) {
 const retryPause = time.Minute
 
 // exceptionOf is what the commands of the dispatcher take from the policy of the registered
-// project for an exception of the task: the flag human.exception — off means the coordinator
-// ends the attempt without success instead of waiting for the human —, the version of the policy
-// and who decides for the project. An installation without a policy gets nil: there the attempt
-// goes to the human as in M1.
+// project for an exception of the task and for the approvals of the merge: the flags
+// human.exception, human.pr and human.protected — off means the coordinator decides by its rule
+// instead of waiting for the human —, the changes of the gates the policy lists for the
+// coordinator, the version of the policy and who decides for the project. An installation
+// without a policy gets nil: there the attempt goes to the human as in M1, the merge waits for
+// no approval and every change of the gates holds the merge.
 func exceptionOf(settings *policy.Policy) *dispatch.Exception {
 	if settings == nil {
 		return nil
 	}
-	return &dispatch.Exception{Human: settings.WaitsForTheHuman(policy.FlagException), Version: settings.Version,
-		Deciders: *settings}
+	return &dispatch.Exception{Human: settings.WaitsForTheHuman(policy.FlagException),
+		AutoMerge: !settings.WaitsForTheHuman(policy.FlagPR), AutoGates: !settings.WaitsForTheHuman(policy.FlagProtected),
+		Gates: settings.Gates, Version: settings.Version, Deciders: *settings}
+}
+
+// gateRuleOf is what the admission of the merge takes from the policy of the registered project
+// for a change of the gates; nil without a policy, where the change is the owner's decision.
+func gateRuleOf(settings *policy.Policy) *dispatch.GateRule {
+	if exception := exceptionOf(settings); exception != nil {
+		return &dispatch.GateRule{Auto: exception.AutoGates, Allowed: exception.Gates, Version: exception.Version}
+	}
+	return nil
 }
 
 // projectOf returns the policy of the registered project the task belongs to, or nil for an

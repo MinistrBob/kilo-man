@@ -6,10 +6,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/notice"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/policy"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
 
@@ -26,23 +28,42 @@ var ErrRetry = errors.New("повтор не настал")
 const ExceptionKind = "exception"
 
 // Exception is what the dispatcher takes from the policy of the registered project for an
-// exception of the task. Without one — the installation without a policy — the attempt goes to
-// the human as in M1: with the label and without a notice, and no decision is read.
+// exception of the task and for the approvals of the merge; it is named after its first use.
+// Without one — the installation without a policy — the attempt goes to the human as in M1:
+// with the label and without a notice, and no decision is read; the merge waits for no approval,
+// and every change of the gates holds the merge as the decision of the owner.
 type Exception struct {
 	// Human is the flag human.exception: on — the attempt goes to the human with a notice and
 	// waits for the decision; off — the coordinator ends the attempt without success with the
 	// cause, and no label and no notice are made.
 	Human bool
+	// AutoMerge is the flag human.pr turned off: the coordinator performs the admission and the
+	// merge after the PASS and the other checks. With it off the merge waits for the approval of
+	// the owner of the HEAD of the pull request (notice of the kind pr).
+	AutoMerge bool
+	// AutoGates is the flag human.protected turned off: the coordinator lets through the changes
+	// of the gates the policy lists (Gates) and ends the attempt without success on any other.
+	// With it off a change of the gates waits for a separate approval of the owner (notice of
+	// the kind protected).
+	AutoGates bool
+	// Gates are the changes of the gates the policy lists for AutoGates.
+	Gates []string
 	// Version is the version of the policy the wait begins under, and Deciders says whose
 	// answer decides for the project. The policy of the project satisfies it.
 	Version  string
 	Deciders notice.Deciders
 }
 
+// decidedBy names the source of the decision of the coordinator by a flag of the policy of the
+// project that is turned off: not a human.
+func decidedBy(flag, version string) string {
+	return "; решение КМ: human." + flag + " = false (политика " + version + ")"
+}
+
 // coordinatorDecision names the source of the decision that ends an attempt without success:
-// the coordinator by the flag of the policy of the project, not a human.
+// the coordinator by the flag human.exception of the policy of the project, not a human.
 func coordinatorDecision(version string) string {
-	return "; решение КМ: human.exception = false (политика " + version + ")"
+	return decidedBy(policy.FlagException, version)
 }
 
 // versionOf is the version of the object of the notice of the attempt: the commit of the pull
@@ -226,14 +247,16 @@ func (d *Dispatcher) unsuccessful(ctx context.Context, attempt store.Attempt, ca
 }
 
 // waited is the step of an attempt that waits for a human decision. Without a policy, and for
-// a wait that has no notice of an exception — the unconfirmed stop of a call waits for Recheck —,
-// the saved state comes back and nothing is read. With an open notice the discussion of the issue
-// is read for the answer (notice.Answer): a comment of a call of a role of the coordinator is
-// no answer, whatever it says. Without a valid answer the wait stands and Cause says why none
-// was taken; with one the decision is applied (decided). A notice whose decision was taken back
-// before it could act asks anew. While the flag human.exception was turned off, the pending
-// transition is evaluated anew under the policy that stands now: the coordinator decides by its
-// rule.
+// a wait that has no notice the dispatcher reads — the unconfirmed stop of a call waits for
+// Recheck —, the saved state comes back and nothing is read. With an open notice of an exception
+// the discussion of the issue is read for the answer (notice.Answer): a comment of a call of a
+// role of the coordinator is no answer, whatever it says. Without a valid answer the wait stands
+// and Cause says why none was taken; with one the decision is applied (decided). A notice whose
+// decision was taken back before it could act asks anew. While the flag human.exception was
+// turned off, the pending transition is evaluated anew under the policy that stands now: the
+// coordinator decides by its rule. A notice of an approval of the merge — pr or protected — is
+// read by waitedApproval: the question is about the commit of the pull request, and the answer
+// comes from its discussion.
 func (d *Dispatcher) waited(ctx context.Context, attempt store.Attempt) (Result, error) {
 	saved := Result{Stage: attempt.Stage, Reason: attempt.Reason, SHA: attempt.SHA}
 	if d.config.Exception == nil {
@@ -245,12 +268,15 @@ func (d *Dispatcher) waited(ctx context.Context, attempt store.Attempt) (Result,
 	}
 	var latest store.Notice
 	for _, notice := range notices {
-		if notice.Kind == ExceptionKind {
+		if slices.Contains(readKinds, notice.Kind) {
 			latest = notice
 		}
 	}
 	if latest.ID == 0 {
 		return saved, nil
+	}
+	if latest.Kind != ExceptionKind {
+		return d.waitedApproval(ctx, attempt, latest, saved)
 	}
 	switch latest.State {
 	case store.NoticeResolved:

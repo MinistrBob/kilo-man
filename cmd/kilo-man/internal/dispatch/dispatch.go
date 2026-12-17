@@ -162,7 +162,7 @@ func New(st *store.Store, gh GitHub, roles Roles, config Config) (*Dispatcher, e
 	}
 	config.MergeMethod = method
 	admit, err := NewAdmission(st, gh, AdmissionConfig{Repo: config.Repo, Base: config.Base,
-		Checks: config.Checks, Allowed: config.Allowed, Reviewer: config.Reviewer})
+		Checks: config.Checks, Allowed: config.Allowed, Reviewer: config.Reviewer, Gates: gateRule(config.Exception)})
 	if err != nil {
 		return nil, err
 	}

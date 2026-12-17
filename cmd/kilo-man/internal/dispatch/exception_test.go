@@ -31,10 +31,12 @@ func (f *fixture) rebuild() {
 }
 
 // withPolicy gives the fixture the policy of a registered project with the flag human.exception
-// as the test names it.
+// as the test names it. The merge of the pull request waits for no approval of the owner here
+// (AutoMerge on, as if human.pr were off): the tests of the exception come to the merge without
+// a notice of the kind pr, and the tests of the approval turn it off for themselves.
 func (f *fixture) withPolicy(human bool) {
 	f.t.Helper()
-	f.config.Exception = &Exception{Human: human, Version: policyVersion, Deciders: theOwner}
+	f.config.Exception = &Exception{Human: human, AutoMerge: true, Version: policyVersion, Deciders: theOwner}
 	f.rebuild()
 }
 
@@ -682,12 +684,20 @@ func TestAWaitThatIsSetByDesignIsNoExceptionHoweverLongGitHubFails(t *testing.T)
 // TestAWaitForADecisionOfAnotherKindIsNoExceptionWithTheFlagOff covers the second half of the
 // sixth criterion: a wait that the dispatcher sets by design for a decision of another kind —
 // the wait for the decision about the merge — is not an exception of the task. With the flag
-// human.exception off the attempt keeps waiting: no label is taken off, no discussion is read for
-// an exception, and the attempt does not end without success.
+// human.exception off the attempt keeps waiting: no label is taken off, the discussion is read
+// for the answer to the notice about the merge alone, and the attempt does not end without
+// success.
 func TestAWaitForADecisionOfAnotherKindIsNoExceptionWithTheFlagOff(t *testing.T) {
 	f := newFixture(t, 0)
 	f.withPolicy(false)
+	f.config.Exception.AutoMerge = false
+	f.rebuild()
 	ctx := context.Background()
+	f.openPull(headA)
+	if err := f.st.SavePullRequest(ctx, store.PullRequest{AttemptID: f.attempt.ID, Number: 7, Repo: repo,
+		HeadBranch: branch, BaseBranch: base, HeadSHA: headA, BaseSHA: baseHead, URL: prURL}); err != nil {
+		t.Fatalf("SavePullRequest() error = %v", err)
+	}
 	if _, err := f.st.SetStage(ctx, f.attempt.ID, store.StageNeedsHuman, "допуск к мержу ждёт решения владельца", headA, 0, ""); err != nil {
 		t.Fatalf("SetStage() error = %v", err)
 	}
@@ -699,9 +709,11 @@ func TestAWaitForADecisionOfAnotherKindIsNoExceptionWithTheFlagOff(t *testing.T)
 	}
 	saved := Result{Stage: store.StageNeedsHuman, Reason: "допуск к мержу ждёт решения владельца", SHA: headA}
 	before := len(events(t, f))
-	if got := f.step(); got != saved || len(f.gh.unlabeled) != 0 || f.gh.commentReads != 0 {
-		t.Errorf("Step() в ожидании решения о мерже = %+v, снятий %d, чтений %d; want сохранённое состояние без разбора",
-			got, len(f.gh.unlabeled), f.gh.commentReads)
+	got := f.step()
+	if got.Stage != saved.Stage || got.Reason != saved.Reason || got.SHA != saved.SHA || len(f.gh.unlabeled) != 0 ||
+		f.gh.commentReads != 1 || !strings.Contains(got.Cause, "нет ответа на обращение") {
+		t.Errorf("Step() в ожидании решения о мерже = %+v, снятий %d, чтений %d; want сохранённое состояние, "+
+			"одно чтение обсуждения PR без ответа и без снятия метки", got, len(f.gh.unlabeled), f.gh.commentReads)
 	}
 	if open, err := f.st.AttemptNotices(ctx, f.attempt.ID, store.NoticeOpen); err != nil || len(open) != 1 || open[0].Kind != "pr" {
 		t.Errorf("открытых обращений = %+v, %v; want то же открытое обращение о мерже", open, err)

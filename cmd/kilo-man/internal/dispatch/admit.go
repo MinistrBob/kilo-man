@@ -10,13 +10,20 @@ import (
 	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/policy"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/runner"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
 
-// gates are the paths of the project a pull request may never change on its own: the rules of
-// the checks and the roles, and the requirements. Their change is the owner's decision.
-var gates = []string{"Makefile", ".github/", "AGENTS.md", ".kilo/", "docs/spec.md", "docs/changes/", "docs/design/"}
+// Leads of the reason of the hold a change of the gates makes. Without the policy of the project
+// the change is the decision of the owner; with the flag human.protected on it waits for a
+// separate approval of the owner, with it off the coordinator refuses what the policy does not
+// list.
+const (
+	gatesOfOwner     = "изменение гейтов — решение владельца: "
+	gatesWaitApprove = "изменение гейтов — нужно отдельное одобрение владельца (human.protected = true): "
+	gatesRefused     = "изменение гейтов отклонено КМ: операция не перечислена в политике (human.protected = false): "
+)
 
 // Patterns of a checkable evidence: a Go test by name, a `go test` invocation with -run, a
 // command of reproduction, a run of CI by its link, a commit as git prints it shortly, a link
@@ -30,6 +37,20 @@ var (
 	shortHead    = regexp.MustCompile(`(^|[^0-9a-fA-F])([0-9a-fA-F]{7,40})($|[^0-9a-fA-F])`)
 )
 
+// GateRule is what the policy of the project says of a change of the gates of the pull request
+// (policy.Protected). Without one — the installation without a policy — every change of the
+// gates is the decision of the owner, and the merge stays held.
+type GateRule struct {
+	// Auto is the flag human.protected turned off: the coordinator decides by the list — a
+	// change inside Allowed is let through, any other is refused.
+	Auto bool
+	// Allowed are the changes of the gates the policy lists: paths of the project.
+	Allowed []string
+	// Version is the version of the policy: an approval of the owner stands under the version it
+	// was given for.
+	Version string
+}
+
 // AdmissionConfig is what the admission of the merge reads from the target project.
 type AdmissionConfig struct {
 	Repo     string            // GitHub owner/name of the target project
@@ -37,6 +58,7 @@ type AdmissionConfig struct {
 	Checks   []github.Required // required checks with their sources, for the event of the pull request
 	Allowed  []string          // paths a pull request may change: a file or a directory with its content
 	Reviewer string            // GitHub account that publishes the verdicts of the reviewer
+	Gates    *GateRule         // what the policy says of a change of the gates; nil without a policy
 }
 
 // Decision is the admission of one task for the current HEAD of its pull request.
@@ -44,6 +66,25 @@ type Decision struct {
 	Admitted bool     `json:"admitted"`
 	Expected string   `json:"expected"` // the HEAD the merge would be asked for
 	Reasons  []string `json:"reasons"`  // why the merge is held; empty when admitted
+
+	// Gates are the changed files of the gates that wait for a separate approval of the owner on
+	// this commit — human.protected is on — and that the approval standing for the commit does
+	// not cover; the dispatcher asks for the approval. Refused are the changed files of the gates
+	// the coordinator refuses — human.protected is off and the policy does not list them; the
+	// dispatcher ends the attempt without success. Both are named in Reasons.
+	Gates   []string `json:"gates,omitempty"`
+	Refused []string `json:"refused,omitempty"`
+}
+
+// besideTheGates reports whether the commit is held by anything but its gates. The gates take
+// one reason of the decision or none; every other reason is a condition the owner decides
+// nothing about, and while one stands the dispatcher asks for no approval.
+func (d Decision) besideTheGates() bool {
+	reasons := len(d.Reasons)
+	if len(d.Gates)+len(d.Refused) > 0 {
+		reasons--
+	}
+	return reasons > 0
 }
 
 // Admission checks the conditions of the merge of one task against GitHub and the store.
@@ -73,6 +114,19 @@ func NewAdmission(st *store.Store, gh GitHub, config AdmissionConfig) (*Admissio
 		allowed = append(allowed, path)
 	}
 	config.Allowed = allowed
+	if rule := config.Gates; rule != nil {
+		// The policy of the project checks its list; the admission takes the list as any config.
+		for _, gate := range rule.Allowed {
+			if gate = strings.TrimSuffix(strings.TrimSpace(gate), "/"); gate == "" || strings.HasPrefix(gate, "/") ||
+				strings.Contains(gate, "..") {
+				return nil, fmt.Errorf("%w: изменение гейта должно быть относительным путём в проекте, получено %q",
+					ErrInvalid, gate)
+			}
+		}
+		if rule.Version == "" {
+			return nil, fmt.Errorf("%w: с правилом гейтов нужна версия политики", ErrInvalid)
+		}
+	}
 	return &Admission{store: st, github: syncGitHub(st, gh), config: config}, nil
 }
 
@@ -111,6 +165,13 @@ func (a *Admission) Admit(ctx context.Context, taskID int64) (Decision, error) {
 	files, err := a.github.PullRequestFiles(ctx, saved.Repo, saved.Number)
 	if err != nil {
 		return Decision{}, err
+	}
+	gate, err := a.gates(ctx, attempt.ID, head, files)
+	if err != nil {
+		return Decision{}, err
+	}
+	if gate.reason != "" {
+		reasons = append(reasons, gate.reason)
 	}
 	reasons = append(reasons, a.paths(files)...)
 	issue, err := a.github.Issue(ctx, a.config.Repo, task.Number)
@@ -151,7 +212,7 @@ func (a *Admission) Admit(ctx context.Context, taskID int64) (Decision, error) {
 			return held(head, "история замечаний недоступна: "+err.Error()), nil
 		}
 	}
-	verdict, err := a.verdict(ctx, reviews, head)
+	verdict, err := a.verdict(ctx, attempt.ID, reviews, head)
 	if err != nil {
 		return Decision{}, err
 	}
@@ -163,7 +224,8 @@ func (a *Admission) Admit(ctx context.Context, taskID int64) (Decision, error) {
 	if len(reasons) == 0 {
 		reasons = []string{}
 	}
-	return Decision{Admitted: len(reasons) == 0, Expected: head, Reasons: reasons}, nil
+	return Decision{Admitted: len(reasons) == 0, Expected: head, Reasons: reasons, Gates: gate.waiting,
+		Refused: gate.refused}, nil
 }
 
 // held is the decision that keeps the merge away from the HEAD with the reasons.
@@ -189,27 +251,68 @@ func (a *Admission) pullState(pull github.PullRequest) []string {
 	return reasons
 }
 
-// paths names the changed files the pull request may not contain: the gates, which are the
-// owner's decision, and the files outside the allowed paths.
-func (a *Admission) paths(files []string) []string {
-	var changed, outside []string
+// gateHold is how the changed files of the gates enter the decision of the admission.
+type gateHold struct {
+	reason  string   // the reason of the hold they make, empty when nothing waits for them
+	waiting []string // the files that wait for a separate approval of the owner
+	refused []string // the files the coordinator refuses by the policy
+}
+
+// gates judges the changed files of the gates — policy.Protected — by what the policy of the
+// project says (GateRule). Without the policy the change is the decision of the owner. With the
+// flag human.protected off the coordinator decides by the list: a change the policy lists is
+// let through, any other is refused. With the flag on the change waits for a separate approval
+// of the owner, unless the approval standing for the commit covers it already.
+func (a *Admission) gates(ctx context.Context, attemptID int64, head string, files []string) (gateHold, error) {
+	var changed []string
 	for _, file := range files {
-		switch {
-		case underAny(file, gates):
+		if underAny(file, policy.Protected) && !underAny(file, a.listed()) {
 			changed = append(changed, file)
-		case underAny(file, a.config.Allowed):
-		default:
+		}
+	}
+	if len(changed) == 0 {
+		return gateHold{}, nil
+	}
+	names := strings.Join(changed, ", ")
+	rule := a.config.Gates
+	switch {
+	case rule == nil:
+		return gateHold{reason: gatesOfOwner + names}, nil
+	case rule.Auto:
+		return gateHold{reason: gatesRefused + names, refused: changed}, nil
+	}
+	approved, err := approval(ctx, a.store, attemptID, ProtectedKind, rule.Version, head)
+	if err != nil {
+		return gateHold{}, err
+	}
+	if approved {
+		return gateHold{}, nil
+	}
+	return gateHold{reason: gatesWaitApprove + names, waiting: changed}, nil
+}
+
+// listed are the changes of the gates the policy lets the coordinator decide about: none while
+// human.protected is on.
+func (a *Admission) listed() []string {
+	if rule := a.config.Gates; rule != nil && rule.Auto {
+		return rule.Allowed
+	}
+	return nil
+}
+
+// paths names the changed files outside the allowed paths. The files of the gates are not among
+// them: gates judges them apart.
+func (a *Admission) paths(files []string) []string {
+	var outside []string
+	for _, file := range files {
+		if !underAny(file, policy.Protected) && !underAny(file, a.config.Allowed) {
 			outside = append(outside, file)
 		}
 	}
-	var reasons []string
-	if len(changed) > 0 {
-		reasons = append(reasons, "изменение гейтов — решение владельца: "+strings.Join(changed, ", "))
+	if len(outside) == 0 {
+		return nil
 	}
-	if len(outside) > 0 {
-		reasons = append(reasons, "файлы вне разрешённых путей: "+strings.Join(outside, ", "))
-	}
-	return reasons
+	return []string{"файлы вне разрешённых путей: " + strings.Join(outside, ", ")}
 }
 
 // criteria names why the acceptance criteria of the task may have changed since the attempt
@@ -360,9 +463,11 @@ func reviewOn(reviews []store.Review, head string) *store.Review {
 
 // verdict reports why the commit has no independent PASS of the reviewer the coordinator
 // called, or nothing. A verdict counts only when the store keeps it with the stopped call of
-// the reviewer that produced it: a comment with the text PASS alone is no verdict, and a
-// verdict on another commit does not cover this one.
-func (a *Admission) verdict(ctx context.Context, reviews []store.Review, head string) (string, error) {
+// the reviewer of this attempt that produced it: a comment with the text PASS alone is no
+// verdict, a verdict on another commit does not cover this one, and a call of another attempt
+// does not cover this one. The pull request is bound by the attempt: the comment of the verdict
+// is read from the discussion of the pull request saved for it (reconcile).
+func (a *Admission) verdict(ctx context.Context, attemptID int64, reviews []store.Review, head string) (string, error) {
 	var others []string
 	for _, review := range reviews {
 		if review.SHA != head {
@@ -379,7 +484,11 @@ func (a *Admission) verdict(ctx context.Context, reviews []store.Review, head st
 		if err != nil {
 			return "", err
 		}
-		if call.Role != runner.RoleReviewer || call.State != store.CallStopped {
+		switch {
+		case call.AttemptID != attemptID:
+			return fmt.Sprintf("PASS на %s (%s) принадлежит вызову %d попытки %d, а не попытке %d",
+				head, review.CommentURL, call.ID, call.AttemptID, attemptID), nil
+		case call.Role != runner.RoleReviewer || call.State != store.CallStopped:
 			return fmt.Sprintf("PASS на %s (%s) принадлежит вызову %d роли %q в состоянии %q, а не остановленному вызову reviewer",
 				head, review.CommentURL, call.ID, call.Role, call.State), nil
 		}

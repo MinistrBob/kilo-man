@@ -34,23 +34,43 @@ var ErrInvalid = errors.New("недействительна")
 var sources = []string{github.SourceActions, github.SourceApp}
 
 // HumanFlags are the flags of the participation of the human in the order of the table of
-// change 001. A flag that is on waits for the human; every one is on by default. Only exception
-// may be off — the coordinator then ends the attempt without success instead of waiting —: the
-// decision of the coordinator by any other flag is not implemented yet, and the file refuses it.
+// change 001. A flag that is on waits for the human; every one is on by default. exception, pr
+// and protected may be off — the coordinator then decides by its rule —: the decision of the
+// coordinator by any other flag is not implemented yet, and the file refuses it.
 var HumanFlags = []string{
 	"spec", "change", "plan", "pr", "close_issue", "exception", "milestone", "release", "protected",
 	"production", "cleanup",
 }
 
-// FlagException names the flag of the exception of a task: a limit reached, a conflict or no
-// safe action left.
-const FlagException = "exception"
+const (
+	// FlagException names the flag of the exception of a task: a limit reached, a conflict or no
+	// safe action left.
+	FlagException = "exception"
+	// FlagPR names the flag of the approval of the merge of the pull request: on — the merge
+	// waits for the approval of the owner of the HEAD of the pull request.
+	FlagPR = "pr"
+	// FlagProtected names the flag of the changes of the gates and of the access: on — they
+	// wait for a separate approval of the owner; off — the coordinator lets through the changes
+	// the policy lists (Gates) and rejects the others.
+	FlagProtected = "protected"
+)
 
-// keys are the keys of the file of the policy. initiators, spec, owner and admins are
+// decided are the flags whose decision by the coordinator is implemented: the policy may turn
+// them off. By every other flag the file refuses the value off.
+var decided = []string{FlagException, FlagPR, FlagProtected}
+
+// Protected are the gates of a target project: the paths a pull request may never change on
+// its own — the rules of the checks and the roles, and the requirements. By the flag
+// human.protected their change is the decision of the owner, or of the coordinator by the
+// changes the policy lists under the key gates; the admission of the merge reads them.
+var Protected = []string{"Makefile", ".github/", "AGENTS.md", ".kilo/", "docs/spec.md", "docs/changes/", "docs/design/"}
+
+// keys are the keys of the file of the policy. initiators, spec, owner, admins and gates are
 // optional: without them the commands of M1 work as before, the assignment of an issue refuses
-// with the cause, and no answer of the discussion decides a wait for the human.
-var keys = []string{"admins", "automation", "app_checks", "human", "initiators", "owner", "repo", "branches", "checks",
-	"paths", "reviewer", "spec"}
+// with the cause, no answer of the discussion decides a wait for the human, and the coordinator
+// lets through no change of the gates.
+var keys = []string{"admins", "automation", "app_checks", "gates", "human", "initiators", "owner", "repo", "branches",
+	"checks", "paths", "reviewer", "spec"}
 
 // Check is one required check of the target project with its source and, for a check of an
 // application, the application it is bound to. It is what the adapter of GitHub matches,
@@ -66,7 +86,9 @@ type Check = github.Required
 // takes, and Spec the accepted revision of the spec; both are nil unless their key is set.
 // Owner is the account of GitHub of the owner of the project and Admins the accounts of its
 // administrators: they are the ones whose answer decides a wait for the human; both are empty
-// unless their key is set, and then nobody decides.
+// unless their key is set, and then nobody decides. Gates are the changes of the gates the
+// coordinator lets through by itself while human.protected is off — it rejects every other
+// change of the gates —; they are empty unless the key is set.
 type Policy struct {
 	Path       string          `json:"path"`
 	Version    string          `json:"version"`
@@ -75,6 +97,7 @@ type Policy struct {
 	Release    string          `json:"release_branch"`
 	Checks     []Check         `json:"checks"`
 	Paths      []string        `json:"paths"`
+	Gates      []string        `json:"gates,omitempty"`
 	Reviewer   string          `json:"reviewer"`
 	Automation bool            `json:"automation"`
 	AppChecks  bool            `json:"app_checks"`
@@ -267,6 +290,11 @@ func parse(path string, content []byte) (Policy, error) {
 	if err := pathsOf(path, file, &p); err != nil {
 		return Policy{}, err
 	}
+	if raw, ok := file["gates"]; ok {
+		if err := gatesOf(path, raw, &p); err != nil {
+			return Policy{}, err
+		}
+	}
 	if err := required(path, file, "reviewer", &p.Reviewer); err != nil {
 		return Policy{}, err
 	}
@@ -277,9 +305,8 @@ func parse(path string, content []byte) (Policy, error) {
 }
 
 // flagsOf reads the object of the flags of the human into human, which already holds the
-// defaults. A flag that is off turns the decision of the coordinator on; by exception that
-// decision is implemented — the attempt ends without success —, and by every other flag it is
-// refused with the cause.
+// defaults. A flag that is off turns the decision of the coordinator on; by exception, pr and
+// protected that decision is implemented, and by every other flag it is refused with the cause.
 func flagsOf(path string, raw json.RawMessage, human map[string]bool) error {
 	flags := map[string]json.RawMessage{}
 	if err := value(path, "human", raw, &flags); err != nil {
@@ -293,7 +320,7 @@ func flagsOf(path string, raw json.RawMessage, human map[string]bool) error {
 		if err := value(path, "human."+name, flags[name], &on); err != nil {
 			return err
 		}
-		if !on && name != FlagException {
+		if !on && !slices.Contains(decided, name) {
 			return invalid(path, "ключ human.%s: собственное решение КМ по флагу %s не реализовано; оставьте true",
 				name, name)
 		}
@@ -431,13 +458,9 @@ func pathsOf(path string, file map[string]json.RawMessage, p *Policy) error {
 		return invalid(path, "ключ paths: нужен хотя бы один разрешённый путь")
 	}
 	for i, item := range items {
-		var allowed string
-		if err := value(path, fmt.Sprintf("paths[%d]", i), item, &allowed); err != nil {
+		allowed, err := pathOf(path, "paths", i, item)
+		if err != nil {
 			return err
-		}
-		if allowed = strings.TrimSuffix(strings.TrimSpace(allowed), "/"); allowed == "" ||
-			strings.HasPrefix(allowed, "/") || strings.Contains(allowed, "..") {
-			return invalid(path, "ключ paths[%d]: путь должен быть относительным путём в проекте, а в файле путь %q", i, allowed)
 		}
 		if slices.Contains(p.Paths, allowed) {
 			return invalid(path, "ключ paths: путь %q повторяется", allowed)
@@ -445,6 +468,55 @@ func pathsOf(path string, file map[string]json.RawMessage, p *Policy) error {
 		p.Paths = append(p.Paths, allowed)
 	}
 	return nil
+}
+
+// gatesOf reads the changes of the gates the coordinator lets through by itself with
+// human.protected off: relative paths of the project inside the gates, every path once. A path
+// outside the gates is no change of them: the key paths allows it.
+func gatesOf(path string, raw json.RawMessage, p *Policy) error {
+	items := []json.RawMessage{}
+	if err := value(path, "gates", raw, &items); err != nil {
+		return err
+	}
+	for i, item := range items {
+		gate, err := pathOf(path, "gates", i, item)
+		if err != nil {
+			return err
+		}
+		if !inside(gate, Protected) {
+			return invalid(path, "ключ gates[%d]: путь %q лежит вне гейтов (%s); изменения остальных путей разрешает ключ paths",
+				i, gate, strings.Join(Protected, ", "))
+		}
+		if slices.Contains(p.Gates, gate) {
+			return invalid(path, "ключ gates: путь %q повторяется", gate)
+		}
+		p.Gates = append(p.Gates, gate)
+	}
+	return nil
+}
+
+// pathOf reads one path of a list of the policy: a relative path of the project without the
+// trailing slash.
+func pathOf(path, key string, i int, item json.RawMessage) (string, error) {
+	var read string
+	if err := value(path, fmt.Sprintf("%s[%d]", key, i), item, &read); err != nil {
+		return "", err
+	}
+	if read = strings.TrimSuffix(strings.TrimSpace(read), "/"); read == "" || strings.HasPrefix(read, "/") ||
+		strings.Contains(read, "..") {
+		return "", invalid(path, "ключ %s[%d]: путь должен быть относительным путём в проекте, а в файле путь %q", key, i, read)
+	}
+	return read, nil
+}
+
+// inside reports whether the file is one of the paths or lies below one of them. A path that
+// names a directory takes the files below it, with or without its trailing slash; a file takes
+// itself alone.
+func inside(file string, paths []string) bool {
+	return slices.ContainsFunc(paths, func(named string) bool {
+		named = strings.TrimSuffix(named, "/")
+		return file == named || strings.HasPrefix(file, named+"/")
+	})
 }
 
 // initiatorsOf reads the trusted initiators of the project: the accounts of GitHub whose issue
