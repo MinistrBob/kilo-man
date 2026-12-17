@@ -128,6 +128,13 @@ func TestLoadRefusesWhatCannotBeUsed(t *testing.T) {
 			"ключ reviewer: ожидается строка, а в файле число"},
 		{"repo missing", edit("\"repo\": \"example/tp\",\n\t", ""), "ключ repo: обязательный ключ отсутствует"},
 		{"release branch missing", edit(`, "release": "main"`, ``), "ключ branches.release: обязательный ключ отсутствует"},
+		{"the working branch is the release branch", edit(`"release": "main"`, `"release": "origin/develop"`),
+			`ключ branches: рабочая и релизная ветки совпадают ("origin/develop" и "origin/develop"): ` +
+				"мерж задачи в рабочей ветке стал бы мержем в релизную"},
+		{"the working branch is the release branch by another name of its remote",
+			edit(`"release": "main"`, `"release": "develop"`),
+			`ключ branches: рабочая и релизная ветки совпадают ("origin/develop" и "develop"): ` +
+				"мерж задачи в рабочей ветке стал бы мержем в релизную"},
 		{"checks missing", edit("\"checks\": [{\"source\": \"github-actions\", \"name\": \"check\"}],\n\t", ""),
 			"ключ checks: обязательный ключ отсутствует"},
 		{"no check", edit(`"checks": [{"source": "github-actions", "name": "check"}]`, `"checks": []`),

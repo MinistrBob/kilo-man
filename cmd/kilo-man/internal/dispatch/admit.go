@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -259,15 +260,20 @@ type gateHold struct {
 }
 
 // gates judges the changed files of the gates — policy.Protected — by what the policy of the
-// project says (GateRule). Without the policy the change is the decision of the owner. With the
-// flag human.protected off the coordinator decides by the list: a change the policy lists is
-// let through, any other is refused. With the flag on the change waits for a separate approval
-// of the owner, unless the approval standing for the commit covers it already.
-func (a *Admission) gates(ctx context.Context, attemptID int64, head string, files []string) (gateHold, error) {
+// project says (GateRule). Both names of a change count, the new one and the former one of a
+// renaming: the renaming takes the file away from the former path, so a gate is changed by a
+// renaming out of it as by an edit, and a renaming into a gate changes it too. Without the
+// policy the change is the decision of the owner. With the flag human.protected off the
+// coordinator decides by the list: a change the policy lists is let through, any other is
+// refused. With the flag on the change waits for a separate approval of the owner, unless the
+// approval standing for the commit covers it already.
+func (a *Admission) gates(ctx context.Context, attemptID int64, head string, files []github.File) (gateHold, error) {
 	var changed []string
 	for _, file := range files {
-		if underAny(file, policy.Protected) && !underAny(file, a.listed()) {
-			changed = append(changed, file)
+		if slices.ContainsFunc(touched(file), func(path string) bool {
+			return underAny(path, policy.Protected) && !underAny(path, a.listed())
+		}) {
+			changed = append(changed, named(file))
 		}
 	}
 	if len(changed) == 0 {
@@ -301,18 +307,40 @@ func (a *Admission) listed() []string {
 }
 
 // paths names the changed files outside the allowed paths. The files of the gates are not among
-// them: gates judges them apart.
-func (a *Admission) paths(files []string) []string {
+// them: gates judges them apart. Both names of a change count here as well: a renaming into the
+// allowed paths takes the file away from a path outside them, and that is a change of a file the
+// pull request may not touch.
+func (a *Admission) paths(files []github.File) []string {
 	var outside []string
 	for _, file := range files {
-		if !underAny(file, policy.Protected) && !underAny(file, a.config.Allowed) {
-			outside = append(outside, file)
+		for _, path := range touched(file) {
+			if !underAny(path, policy.Protected) && !underAny(path, a.config.Allowed) {
+				outside = append(outside, path)
+			}
 		}
 	}
 	if len(outside) == 0 {
 		return nil
 	}
 	return []string{"файлы вне разрешённых путей: " + strings.Join(outside, ", ")}
+}
+
+// touched are the paths one changed file touches: its path and, when the pull request renames
+// it, the path it had before.
+func touched(file github.File) []string {
+	if file.PreviousPath == "" {
+		return []string{file.Path}
+	}
+	return []string{file.Path, file.PreviousPath}
+}
+
+// named is how a reason names the change of a file: its path, or the renaming from the former
+// path to the new one.
+func named(file github.File) string {
+	if file.PreviousPath == "" {
+		return file.Path
+	}
+	return file.PreviousPath + " → " + file.Path
 }
 
 // criteria names why the acceptance criteria of the task may have changed since the attempt

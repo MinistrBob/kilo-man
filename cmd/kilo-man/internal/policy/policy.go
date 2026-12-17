@@ -359,7 +359,23 @@ func branchesOf(path string, file map[string]json.RawMessage, p *Policy) error {
 			return invalid(path, "ключ branches.%s: укажите ветку ТП", branch.key)
 		}
 	}
+	// The merge of a task goes into the working branch. With the release branch of the same name
+	// every such merge would be a merge into the release branch, whatever else the policy says.
+	if branchName(p.Working) == branchName(p.Release) {
+		return invalid(path, "ключ branches: рабочая и релизная ветки совпадают (%q и %q): "+
+			"мерж задачи в рабочей ветке стал бы мержем в релизную", p.Working, p.Release)
+	}
 	return nil
+}
+
+// branchName is the branch without the name of its remote, as the commands take the working
+// branch: origin/develop and origin/e2e/m1 give develop and e2e/m1, and a name without a slash
+// stays as it is (prBranch in main.go).
+func branchName(branch string) string {
+	if _, name, found := strings.Cut(branch, "/"); found {
+		return name
+	}
+	return branch
 }
 
 // checksOf reads the required checks with their sources: at least one, every name once. A

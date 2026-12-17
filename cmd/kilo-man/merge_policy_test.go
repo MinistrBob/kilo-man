@@ -18,11 +18,13 @@ import (
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
 
-// These are the commits of the pull request of the tests of the merge of a registered project.
+// These are the commits of the pull request of the tests of the merge of a registered project,
+// and the answer of GitHub about the files it changes: one file inside the allowed paths.
 const (
 	policyHead  = "bbbb000000000000000000000000000000000000"
 	policyBase  = "cccc000000000000000000000000000000000000"
 	policyMerge = "dddd000000000000000000000000000000000000"
+	plainFiles  = `[{"filename":"cmd/kilo-man/main.go","status":"modified"}]`
 )
 
 // reviewedProject registers the project under root with its policy — the manual defaults, so
@@ -89,8 +91,10 @@ func TestRegisteredProjectMergesAfterTheApprovalAndTouchesNoProductionPath(t *te
 		merged bool
 		answer string // the discussion of the pull request; empty while the owner has not answered
 		base   string
+		files  string // the answer about the changed files of the pull request
 	}
 	remote.base = "develop"
+	remote.files = plainFiles
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		remote.paths = append(remote.paths, r.Method+" "+r.URL.RequestURI())
 		switch {
@@ -122,7 +126,7 @@ func TestRegisteredProjectMergesAfterTheApprovalAndTouchesNoProductionPath(t *te
 		case r.URL.Path == "/repos/example/tp/pulls/7/reviews":
 			io.WriteString(w, `[]`)
 		case r.URL.Path == "/repos/example/tp/pulls/7/files":
-			io.WriteString(w, `[{"filename":"cmd/kilo-man/main.go","status":"modified"}]`)
+			io.WriteString(w, remote.files)
 		case r.URL.Path == "/repos/example/tp/branches/develop":
 			io.WriteString(w, `{"name":"develop","commit":{"sha":"`+policyBase+`"}}`)
 		case r.URL.Path == "/repos/example/tp/issues/11":
@@ -252,6 +256,7 @@ func TestRegisteredProjectMergesAfterTheApprovalAndTouchesNoProductionPath(t *te
 		root := t.TempDir()
 		db, task := reviewedProject(t, root)
 		remote.paths, remote.merges, remote.merged, remote.answer, remote.base = nil, nil, false, "", "main"
+		remote.files = plainFiles
 		held := merge(db, task)
 		if held.Stage != store.StageReviewed || held.SHA != policyHead || held.Merge != "" || held.Admission == nil ||
 			held.Admission.Admitted || len(held.Admission.Reasons) != 1 ||
@@ -261,6 +266,26 @@ func TestRegisteredProjectMergesAfterTheApprovalAndTouchesNoProductionPath(t *te
 		if got := writes(); len(got) != 0 || len(remote.merges) != 0 {
 			t.Errorf("записи в GitHub = %q, запросы мержа %q; want ничего: удержанный мерж не пишет", got, remote.merges)
 		}
-		remote.base = "develop"
+	})
+
+	t.Run("a renamed gate file waits for the approval", func(t *testing.T) {
+		// The first remark of the review of PR #110: the adapter reads the former name of a renamed
+		// file, and the admission judges it as the gate it takes the file away from.
+		root := t.TempDir()
+		db, task := reviewedProject(t, root)
+		remote.paths, remote.merges, remote.merged, remote.answer, remote.base = nil, nil, false, "", "develop"
+		remote.files = `[{"filename":"cmd/kilo-man/AGENTS.md","previous_filename":"AGENTS.md","status":"renamed"}]`
+		asked := merge(db, task)
+		if asked.Stage != store.StageNeedsHuman || asked.SHA != policyHead || asked.Merge != "" || asked.Admission == nil ||
+			asked.Admission.Admitted || len(remote.merges) != 0 ||
+			!strings.Contains(asked.Reason, "нужно отдельное одобрение владельца (human.protected = true, политика ") ||
+			!strings.Contains(asked.Reason, "AGENTS.md → cmd/kilo-man/AGENTS.md") {
+			t.Errorf("merge() = %+v, запросы %+v; want needs-human: переименование файла гейта замечено по прежнему имени",
+				asked, remote.merges)
+		}
+		if got := writes(); !reflect.DeepEqual(got, []string{"POST /repos/example/tp/issues/11/labels"}) {
+			t.Errorf("записи в GitHub = %q; want только метка status:needs-human на задаче", got)
+		}
+		remote.files = plainFiles
 	})
 }

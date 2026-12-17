@@ -16,13 +16,17 @@ func TestPullRequestFiles(t *testing.T) {
 		name     string
 		body     string
 		status   int
-		want     []string
+		want     []File
 		wantErr  error
 		wantPath string
 	}{
 		{name: "files in order", body: `[{"filename":"cmd/kilo-man/main.go","status":"modified"},{"filename":"Makefile","status":"modified"}]`,
-			want: []string{"cmd/kilo-man/main.go", "Makefile"}, wantPath: readFiles},
-		{name: "no changes", body: `[]`, want: []string{}, wantPath: readFiles},
+			want: []File{{Path: "cmd/kilo-man/main.go"}, {Path: "Makefile"}}, wantPath: readFiles},
+		{name: "no changes", body: `[]`, want: []File{}, wantPath: readFiles},
+		{name: "renamed file keeps its former name", body: `[{"filename":"cmd/kilo-man/AGENTS.md","previous_filename":"AGENTS.md",` +
+			`"status":"renamed"}]`, want: []File{{Path: "cmd/kilo-man/AGENTS.md", PreviousPath: "AGENTS.md"}}, wantPath: readFiles},
+		{name: "removed file has no former name", body: `[{"filename":"cmd/kilo-man/x.go","status":"removed"}]`,
+			want: []File{{Path: "cmd/kilo-man/x.go"}}, wantPath: readFiles},
 		{name: "file without name", body: `[{"filename":""}]`, wantErr: ErrUnavailable, wantPath: readFiles},
 		{name: "truncated answer", body: `[{"filename":`, wantErr: ErrUnavailable, wantPath: readFiles},
 		{name: "pull request missing", status: http.StatusNotFound, wantErr: ErrNotFound, wantPath: readFiles},
@@ -49,7 +53,7 @@ func TestPullRequestFiles(t *testing.T) {
 					t.Errorf("PullRequestFiles() = %q; want nil next to the error", got)
 				}
 			} else if !reflect.DeepEqual(got, tc.want) {
-				t.Errorf("PullRequestFiles() = %q; want %q", got, tc.want)
+				t.Errorf("PullRequestFiles() = %+v; want %+v", got, tc.want)
 			}
 			if !reflect.DeepEqual(paths, []string{tc.wantPath}) {
 				t.Errorf("requests = %q; want %q", paths, []string{tc.wantPath})
@@ -92,8 +96,9 @@ func TestPullRequestFilesReadsEveryPage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PullRequestFiles() error = %v", err)
 	}
-	if len(got) != 102 || got[0] != "cmd/file1.go" || got[101] != "cmd/file102.go" {
-		t.Errorf("PullRequestFiles() = %d files, first %q, last %q; want 102 in order", len(got), got[0], got[len(got)-1])
+	if len(got) != 102 || got[0].Path != "cmd/file1.go" || got[101].Path != "cmd/file102.go" || got[0].PreviousPath != "" {
+		t.Errorf("PullRequestFiles() = %d files, first %+v, last %q; want 102 in order without former names",
+			len(got), got[0], got[len(got)-1].Path)
 	}
 	want := []string{readFiles, "GET /repos/example/tp/pulls/7/files?page=2&per_page=100"}
 	if !reflect.DeepEqual(paths, want) {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/notice"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/runner"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
@@ -204,6 +205,103 @@ func TestAPassIsCountedOnlyFromTheCallOfTheReviewerOfTheAttemptOnTheCommit(t *te
 		if got := f.admit(); got.Admitted || !strings.Contains(joined(got), "независимый PASS reviewer есть только на "+
 			headA+" (FAIL), eeee000000000000000000000000000000000000 (PASS), текущий HEAD "+headB) {
 			t.Errorf("Admit() с PASS на другом коммите = %+v; want удержан: новый коммит требует нового ревью", got)
+		}
+	})
+}
+
+// TestARenamedFileIsJudgedByBothNames covers the first remark of the review of PR #110: a
+// renaming changes two paths — the file leaves the former one and appears at the new one —, and
+// the admission judges both. A gate counts by the former name as by the new one: without a policy
+// the hold names the renaming, with human.protected on it waits for a separate approval of the
+// owner, with it off the coordinator refuses it unless the policy lists the gate. A renaming
+// from a path outside the allowed ones into them is held: the pull request takes the file away
+// from a path it may not touch. A renaming inside the allowed paths between files that are no
+// gates hinders nothing.
+func TestARenamedFileIsJudgedByBothNames(t *testing.T) {
+	const renamed = "AGENTS.md → cmd/kilo-man/AGENTS.md"
+	const by = "; решение КМ: human.protected = false (политика " + policyVersion + ")"
+	gate := func(f *fixture) {
+		f.gh.renamed = []github.File{{Path: "cmd/kilo-man/AGENTS.md", PreviousPath: "AGENTS.md"}}
+	}
+	t.Run("without a policy", func(t *testing.T) {
+		f := newFixture(t, 0)
+		f.reviewedOn(headB, commentB, fixedOnB)
+		gate(f)
+		if got := f.merge(); got.Stage != store.StageReviewed || !strings.HasPrefix(got.Reason, MergeHeld+": "+gatesOfOwner+
+			renamed) || got.Admission == nil || len(got.Admission.Reasons) != 1 || len(f.gh.merges) != 0 {
+			t.Errorf("Merge() = %+v; want удержан: переименование файла гейта — решение владельца", got)
+		}
+	})
+	t.Run("human.protected on", func(t *testing.T) {
+		f := newFixture(t, 0)
+		f.approvalPolicy(true, false)
+		f.reviewedOn(headB, commentB, fixedOnB)
+		f.setCI(mergeM, notStarted)
+		gate(f)
+		_, open := f.asksFor(ProtectedKind)
+		if open.Reason != "PR #7 на "+headB+" изменяет гейты, нужно отдельное одобрение владельца (human.protected = true, "+
+			"политика "+policyVersion+"): "+renamed || open.Question != "Разрешить изменение гейтов в PR #7 на HEAD "+headB+
+			": "+renamed+"?" {
+			t.Fatalf("обращение = %+v; want вопрос об отдельном одобрении с именем переименования %q", open, renamed)
+		}
+		f.answered(open, notice.ActionApprove, headB, "MinistrBob")
+		if decided := f.step(); decided.Stage != store.StageReviewed {
+			t.Fatalf("Step() с одобрением = %+v; want reviewed", decided)
+		}
+		if result := f.merge(); result.Stage != store.StageTargetCI || result.Merge != mergeM || len(f.gh.merges) != 1 {
+			t.Errorf("Merge() после одобрения = %+v; want мерж: переименование гейта покрыто решением владельца", result)
+		}
+	})
+	t.Run("human.protected off", func(t *testing.T) {
+		f := newFixture(t, 0)
+		f.approvalPolicy(true, true)
+		f.reviewedOn(headB, commentB, fixedOnB)
+		gate(f)
+		got := f.merge()
+		if got.Stage != store.StageUnsuccessful || got.Reason != gatesRefused+renamed+by || got.Admission == nil ||
+			!reflect.DeepEqual(got.Admission.Refused, []string{renamed}) || len(f.gh.merges) != 0 || len(f.gh.labeled) != 0 {
+			t.Errorf("Merge() = %+v; want %s: переименование файла гейта не перечислено в политике", got, store.StageUnsuccessful)
+		}
+		// Гейт назван в списке — переименование из него проходит; переименование в гейт, которого
+		// нет в списке, отклоняется.
+		listed, into := newFixture(t, 0), newFixture(t, 0)
+		listed.approvalPolicy(true, true, "AGENTS.md")
+		listed.reviewedOn(headB, commentB, fixedOnB)
+		listed.setCI(mergeM, notStarted)
+		gate(listed)
+		if got := listed.merge(); got.Stage != store.StageTargetCI || got.Merge != mergeM {
+			t.Errorf("Merge() с перечисленным гейтом = %+v; want мерж", got)
+		}
+		into.approvalPolicy(true, true, "AGENTS.md")
+		into.reviewedOn(headB, commentB, fixedOnB)
+		into.gh.renamed = []github.File{{Path: ".github/workflows/ci.yml", PreviousPath: "cmd/kilo-man/ci.yml"}}
+		if got := into.merge(); got.Stage != store.StageUnsuccessful ||
+			got.Reason != gatesRefused+"cmd/kilo-man/ci.yml → .github/workflows/ci.yml"+by || len(into.gh.merges) != 0 {
+			t.Errorf("Merge() с переименованием в неперечисленный гейт = %+v; want %s", got, store.StageUnsuccessful)
+		}
+	})
+	t.Run("from outside the allowed paths", func(t *testing.T) {
+		for _, policy := range []bool{false, true} {
+			f := newFixture(t, 0)
+			if policy {
+				f.approvalPolicy(true, true)
+			}
+			f.reviewedOn(headB, commentB, fixedOnB)
+			f.gh.renamed = []github.File{{Path: "cmd/kilo-man/x.go", PreviousPath: "cmd/other/x.go"}}
+			got := f.merge()
+			if got.Stage != store.StageReviewed || !strings.HasPrefix(got.Reason, MergeHeld+
+				": файлы вне разрешённых путей: cmd/other/x.go") || got.Admission == nil || len(got.Admission.Reasons) != 1 ||
+				len(f.gh.merges) != 0 || len(f.gh.labeled) != 0 {
+				t.Errorf("Merge() с политикой %t = %+v; want удержан: файл убран из пути вне разрешённых", policy, got)
+			}
+		}
+	})
+	t.Run("inside the allowed paths", func(t *testing.T) {
+		f := newFixture(t, 0)
+		f.reviewedOn(headB, commentB, fixedOnB)
+		f.gh.renamed = []github.File{{Path: "cmd/kilo-man/b.go", PreviousPath: "cmd/kilo-man/a.go"}}
+		if got := f.admit(); !got.Admitted {
+			t.Errorf("Admit() с переименованием внутри разрешённых путей = %+v; want допустим", got)
 		}
 	})
 }

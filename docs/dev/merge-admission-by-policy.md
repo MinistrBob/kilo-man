@@ -6,10 +6,11 @@
 `AdmissionConfig.Gates`, `Decision.Gates`, `Decision.Refused`, `besideTheGates`, `gates`,
 `listed`, `confirmComment`, `verdict`), `merge.go` (`mergePull`), `exception.go` (`Exception`
 с полями `AutoMerge`, `AutoGates`, `Gates`, `waited`, `decidedBy`, `CoordinatorDecision`);
+связь с GitHub — `cmd/kilo-man/internal/github/files.go` (`File`, `PullRequestFiles`);
 политика — `cmd/kilo-man/internal/policy/policy.go` (`FlagPR`, `FlagProtected`, `decided`,
-`Protected`, `Policy.Gates`, `gatesOf`, `inside`); команды — `cmd/kilo-man/main.go`
-(`exceptionOf`, `gateRuleOf`); панель — `cmd/kilo-man/internal/web/reader.go` (`resolution`,
-`decidedBy`).
+`Protected`, `Policy.Gates`, `gatesOf`, `inside`, `branchesOf`, `branchName`); команды —
+`cmd/kilo-man/main.go` (`exceptionOf`, `gateRuleOf`); панель —
+`cmd/kilo-man/internal/web/reader.go` (`resolution`, `decidedBy`).
 
 ## Что случилось
 
@@ -33,6 +34,11 @@
 - Удержание «FIXED по пункту … подтверждён reviewer на <старый SHA>, текущий HEAD <новый SHA>:
   новый коммит требует новых свидетельств» на новом коммите: замечание закрыто только на прежнем
   коммите, reviewer должен назвать исход пункта на новом.
+- Удержание «файлы вне разрешённых путей: <прежний путь>», хотя в PR файл только появляется в
+  разрешённом каталоге: PR переименовывает файл из пути вне `paths` — удаление из прежнего пути
+  судится тоже (пункт 12).
+- `ErrInvalid: ключ branches: рабочая и релизная ветки совпадают (…)` при загрузке политики —
+  ветки названы одинаково, с учётом имени удалённого хранилища (пункт 13).
 - `make lint` называет новый тестовый файл: литералы-таблицы с одной парой на строке выравниваются
   по соседним однопарным строкам; строка с несколькими парами начинается с одного пробела
   ([make-only-shell](make-only-shell.md), [human-decision-answer-format](human-decision-answer-format.md)).
@@ -140,8 +146,24 @@
     autoGates, gates…)`. На новом HEAD PASS должен назвать исход замечания на этом HEAD
     (`fixedOnC`), иначе мерж удержан по свидетельству раньше, чем спрашивается одобрение. Ответ
     владельца ставьте на `laterThanEveryCall(f)`, а в CLI-тестах — не раньше чем через минуту
-    (`callMargin`) после окончания вызова. Повторяйте `writes()` после сброса `remote.paths`:
+    (`callMargin`) после окончания     вызова. Повторяйте `writes()` после сброса `remote.paths`:
     сервер один на оба случая, и `merged` из первого случая приходится сбрасывать.
+12. **Переименование судится по двум именам.** Адаптер отдаёт каждый файл с прежним именем
+    (`github.File`: `Path` и `PreviousPath` из `previous_filename` ответа GitHub). Допуск судит
+    оба имени — `touched` — и в гейтах, и в разрешённых путях: переименование из гейта
+    (`AGENTS.md → cmd/kilo-man/AGENTS.md`) — изменение гейта по правилу `protected`, в гейт —
+    тоже; переименование из пути вне `paths` в разрешённый — удержание «файлы вне разрешённых
+    путей: <прежний путь>»; внутри `paths` между обычными файлами — не мешает. В причине и в
+    `Decision.Gates` / `Refused` переименование пишется как «прежний → новый» (`named`), и один
+    файл попадает в список один раз, даже если оба имени лежат в гейтах. До первого круга ревью
+    PR #110 судилось только новое имя: переименование файла гейта в разрешённый путь проходило
+    допуск чисто.
+13. **Рабочая и релизная ветки различаются.** Политика, в которой `branches.working` и
+    `branches.release` называют одну ветку, недействительна — `ErrInvalid` с путём и причиной.
+    Сравнение идёт по имени без удалённого хранилища (`branchName`, как `prBranch` в `main.go`):
+    `origin/develop` и `develop` — одна ветка. Иначе ошибка в политике превращала бы рабочий мерж
+    в мерж в релизную ветку, а мерж в релизную ветку шагу допуска не принадлежит (PR с базой
+    `main` удержан, пункт 9).
 
 Проверки: `policy/policy_test.go` (`TestLoadReadsTheFlagsOfTheMergeAndTheGates`,
 `TestLoadRefusesWhatCannotBeUsed` — случаи `gates`), `dispatch/approval_test.go`
@@ -156,8 +178,12 @@
 `TestMergeStartsTheChecksAnewWhenTheHeadMovedAfterTheReview`), `dispatch/admit_gates_test.go`
 (`TestAdmitJudgesTheGatesByThePolicyOfTheProject`,
 `TestAdmitCountsTheCheckOfAnApplicationOnlyFromItsObservation`,
-`TestAPassIsCountedOnlyFromTheCallOfTheReviewerOfTheAttemptOnTheCommit`), `github/production_test.go`
+`TestAPassIsCountedOnlyFromTheCallOfTheReviewerOfTheAttemptOnTheCommit`,
+`TestARenamedFileIsJudgedByBothNames`), `github/files_test.go` (`TestPullRequestFiles` — случаи
+renamed и removed), `github/production_test.go`
 (`TestTheAdapterHasNoWayToTagOrToRelease`), `cmd/kilo-man/merge_policy_test.go`
-(`TestRegisteredProjectMergesAfterTheApprovalAndTouchesNoProductionPath`),
-`cmd/kilo-man/exception_test.go` (`TestExceptionOfThePolicy`), `web/approval_test.go`
-(`TestCardShowsTheWaitForAnApprovalOfTheMergeAndWhoEndedIt`).
+(`TestRegisteredProjectMergesAfterTheApprovalAndTouchesNoProductionPath`, включая случай
+«a renamed gate file waits for the approval»), `cmd/kilo-man/exception_test.go`
+(`TestExceptionOfThePolicy`), `web/approval_test.go`
+(`TestCardShowsTheWaitForAnApprovalOfTheMergeAndWhoEndedIt`); совпадение веток — случаи
+«the working branch is the release branch» в `TestLoadRefusesWhatCannotBeUsed`.
