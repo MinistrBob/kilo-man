@@ -30,6 +30,7 @@ Developer указывает новую заметку в описании св�
 - [exception-and-limited-retry.md](exception-and-limited-retry.md) — флаг `human.exception`, ограниченный повтор, смысл `approve` и `reject`, комментарии вызовов ролей.
 - [exec-shared-writer.md](exec-shared-writer.md) — один буфер на Stdout и Stderr теряет вывод.
 - [human-decision-answer-format.md](human-decision-answer-format.md) — строка решения и её разбор.
+- [issue-closing-after-merge.md](issue-closing-after-merge.md) — закрытие issue после мержа: стадия `closing`, событие закрытия после результата, флаг `human.close_issue`, ссылки закрытия в PR.
 - [make-only-shell.md](make-only-shell.md) — в сессии под КМ нет gofmt и rm.
 - [merge-admission-by-policy.md](merge-admission-by-policy.md) — допуск к мержу по политике: `human.pr`, `human.protected`, ключ `gates`, защита от подмены PASS.
 - [panel-entry-and-readonly-store.md](panel-entry-and-readonly-store.md) — панель открывает базу на каждый запрос.

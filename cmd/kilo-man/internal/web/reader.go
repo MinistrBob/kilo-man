@@ -603,6 +603,8 @@ func StageLabel(stage string) string {
 		return "Ожидание решения владельца"
 	case store.StageTargetCI:
 		return "Ожидание CI в целевой ветке"
+	case store.StageClosing:
+		return "Ожидание закрытия issue"
 	case store.StageUnsuccessful:
 		return "Завершена без успеха"
 	case store.StageDone:

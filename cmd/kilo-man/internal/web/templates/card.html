@@ -73,13 +73,17 @@ dd { margin-left: 0; }
 <dt>Версия объекта</dt>
 <dd><span class="sha">{{.Question.Version}}</span></dd>
 <dt>Обсуждение</dt>
-<dd><a href="{{.Question.Discussion}}">ответить в обсуждении GitHub</a></dd>
+<dd><a href="{{.Question.Discussion}}">{{if eq .Question.Kind "close_issue"}}открыть issue в GitHub{{else}}ответить в обсуждении GitHub{{end}}</a></dd>
 {{- if .Question.Refusal}}
 <dt>Ответ не принят</dt>
 <dd>{{.Question.Refusal}}</dd>
 {{- end}}
 </dl>
+{{- if eq .Question.Kind "close_issue"}}
+<p>Ответ — само закрытие issue как выполненной от учётной записи владельца проекта или его администратора; строка решения не нужна.</p>
+{{- else}}
 <p>Ответ — комментарий в обсуждении строкой вида <code>kilo-man decision: {{.Question.ID}} approve &lt;версия объекта&gt;</code>.</p>
+{{- end}}
 {{- end}}
 
 {{- if or .Resolution .Attempts}}
