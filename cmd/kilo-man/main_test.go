@@ -996,11 +996,13 @@ func TestDispatchShowsTheRepeatsOfTheWaitForASlot(t *testing.T) {
 func TestAdmit(t *testing.T) {
 	// GitHub: открытый PR на B с изменением в коде, issue как при подключении, без запусков CI.
 	var remote struct {
-		status int
-		paths  []string
-		files  string
+		status  int
+		paths   []string
+		files   string
+		commits string
 	}
 	remote.files = `[{"filename":"cmd/kilo-man/main.go","status":"modified"}]`
+	remote.commits = `[]`
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		remote.paths = append(remote.paths, r.Method+" "+r.URL.RequestURI())
 		if remote.status != 0 {
@@ -1015,6 +1017,8 @@ func TestAdmit(t *testing.T) {
 			io.WriteString(w, `{"id":1,"node_id":"PR_kwD","number":7,"state":"open","merged":false,"html_url":"https://github.com/example/tp/pull/7","head":{"ref":"feature/11-rework-same-pr","sha":"bbbb0000"},"base":{"ref":"develop","sha":"cccc0000"}}`)
 		case "/repos/example/tp/issues/7/comments", "/repos/example/tp/pulls/7/reviews":
 			io.WriteString(w, `[]`)
+		case "/repos/example/tp/pulls/7/commits":
+			io.WriteString(w, remote.commits)
 		case "/repos/example/tp/pulls/7/files":
 			io.WriteString(w, remote.files)
 		case "/repos/example/tp/issues/11":
@@ -1119,7 +1123,8 @@ func TestAdmit(t *testing.T) {
 		t.Errorf("admit() = %d, %s, stderr = %q; want удержание %+v", code, out, errs, want)
 	}
 	requests := strings.Join(remote.paths, "\n")
-	for _, path := range []string{"GET /repos/example/tp/pulls/7", "GET /repos/example/tp/pulls/7/files?page=1&per_page=100",
+	for _, path := range []string{"GET /repos/example/tp/pulls/7", "GET /repos/example/tp/pulls/7/commits?page=1&per_page=100",
+		"GET /repos/example/tp/pulls/7/files?page=1&per_page=100",
 		"GET /repos/example/tp/issues/11", "GET /repos/example/tp/branches/develop",
 		"GET /repos/example/tp/actions/runs?branch=feature%2F11-rework-same-pr&event=pull_request&head_sha=bbbb0000&page=1&per_page=100"} {
 		if !strings.Contains(requests, path) {
@@ -1146,6 +1151,19 @@ func TestAdmit(t *testing.T) {
 		!strings.Contains(joined, "изменение гейтов — решение владельца: Makefile") {
 		t.Errorf("admit() со вторым --allow = %+v, stderr = %q; want три причины без замечания о пути", decision, errs)
 	}
+
+	// Сообщение коммита PR закрывает issue при мерже: причина добавляется к прежним — GitHub
+	// закрыл бы issue раньше подтверждения результата.
+	remote.files = `[{"filename":"cmd/kilo-man/main.go"}]`
+	remote.commits = `[{"sha":"aaaa0000","commit":{"message":"feat: работа"}},{"sha":"bbbb0000","commit":{"message":"fix: замечание\n\nCloses #11"}}]`
+	_, decision, _, errs = admit(full...)
+	joined = strings.Join(decision.Reasons, "\n")
+	if errs != "" || decision.Admitted || len(decision.Reasons) != 3 ||
+		!strings.Contains(joined, `ссылка закрытия в PR #7`) || !strings.Contains(joined, `в сообщении коммита 2: "Closes #11"`) {
+		t.Errorf("admit() со ссылкой закрытия в коммите = %+v, stderr = %q; want три причины, в том числе ссылка закрытия",
+			decision, errs)
+	}
+	remote.commits = `[]`
 
 	// GitHub отказывает в доступе: решение не выдаётся, ошибка понятная, состояние то же.
 	remote.status = http.StatusForbidden
@@ -1211,6 +1229,8 @@ func TestMergeCommand(t *testing.T) {
 				`,"merge_commit_sha":"`+mergeSHA+`","html_url":"https://github.com/example/tp/pull/7","head":{"ref":"`+
 				branch+`","sha":"`+head+`"},"base":{"ref":"develop","sha":"`+baseHead+`"}}`)
 		case r.URL.Path == "/repos/example/tp/issues/7/comments", r.URL.Path == "/repos/example/tp/pulls/7/reviews":
+			io.WriteString(w, `[]`)
+		case r.URL.Path == "/repos/example/tp/pulls/7/commits":
 			io.WriteString(w, `[]`)
 		case r.URL.Path == "/repos/example/tp/pulls/7/files":
 			io.WriteString(w, `[{"filename":"cmd/kilo-man/main.go","status":"modified"}]`)
@@ -1696,6 +1716,8 @@ func TestRegisteredProjectTakesTheTrustedParametersFromThePolicy(t *testing.T) {
 			io.WriteString(w, `{"id":1,"node_id":"PR_kwD","number":7,"state":"open","merged":false,"html_url":"https://github.com/example/tp/pull/7","head":{"ref":"feature/11-with-policy","sha":"`+head+`"},"base":{"ref":"develop","sha":"cccc0000"}}`)
 		case "/repos/example/tp/issues/7/comments", "/repos/example/tp/pulls/7/reviews":
 			io.WriteString(w, `[]`)
+		case "/repos/example/tp/pulls/7/commits":
+			io.WriteString(w, `[]`)
 		case "/repos/example/tp/pulls/7/files":
 			io.WriteString(w, remote.files)
 		case "/repos/example/tp/issues/11":
@@ -1880,6 +1902,8 @@ func TestRegisteredProjectObservesTheCheckOfAnApplicationFromThePolicy(t *testin
 		case "/repos/example/tp/pulls/7":
 			io.WriteString(w, `{"id":1,"node_id":"PR_kwD","number":7,"state":"open","merged":false,"html_url":"https://github.com/example/tp/pull/7","head":{"ref":"feature/11-with-policy","sha":"`+head+`"},"base":{"ref":"develop","sha":"cccc0000"}}`)
 		case "/repos/example/tp/issues/7/comments", "/repos/example/tp/pulls/7/reviews":
+			io.WriteString(w, `[]`)
+		case "/repos/example/tp/pulls/7/commits":
 			io.WriteString(w, `[]`)
 		case "/repos/example/tp/pulls/7/files":
 			io.WriteString(w, `[{"filename":"cmd/kilo-man/main.go","status":"modified"}]`)

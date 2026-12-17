@@ -125,6 +125,8 @@ func TestRegisteredProjectMergesAfterTheApprovalAndTouchesNoProductionPath(t *te
 			}
 		case r.URL.Path == "/repos/example/tp/pulls/7/reviews":
 			io.WriteString(w, `[]`)
+		case r.URL.Path == "/repos/example/tp/pulls/7/commits":
+			io.WriteString(w, `[]`)
 		case r.URL.Path == "/repos/example/tp/pulls/7/files":
 			io.WriteString(w, remote.files)
 		case r.URL.Path == "/repos/example/tp/branches/develop":

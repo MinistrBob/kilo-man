@@ -36,7 +36,10 @@ func firstMessage(task store.Task, c Config) string {
 		"- базовая ветка PR: " + c.Base + "\n\n" +
 		"Принятая редакция ТЗ: " + c.Spec + "\n\n" +
 		"Критерии приёмки (тело issue):\n" + task.Body + "\n\n" +
-		"Открой PR в " + c.Base + " и укажи в теле Closes #" + number + "."
+		"Открой PR в " + c.Base + " и укажи в теле нейтральную ссылку на задачу строкой «Задача: #" + number +
+		"». Ссылки закрытия в заголовке, описании и сообщениях коммитов PR запрещены: GitHub закрывает " +
+		"issue по ключевому слову (close, fix, resolve и их формы) рядом со ссылкой на issue, как только PR " +
+		"слит, а задача завершается только после подтверждения результата и закрытия issue КМ."
 }
 
 // reviewMessage is what the reviewer gets for one commit of the pull request.

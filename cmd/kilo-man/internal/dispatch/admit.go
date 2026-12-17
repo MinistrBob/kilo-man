@@ -133,7 +133,8 @@ func NewAdmission(st *store.Store, gh GitHub, config AdmissionConfig) (*Admissio
 
 // Admit decides whether the pull request of the task may be merged as it is now. The decision
 // names the HEAD GitHub reports and every condition that is not met; a pull request is
-// admitted only when all conditions of the spec hold for that commit. Nothing is sent to
+// admitted only when all conditions of the spec hold for that commit — among them that none of
+// its texts links an issue for closing at the merge (closingLinks). Nothing is sent to
 // GitHub. The only write is the reconciliation of the discussion: a verdict of the reviewer
 // confirmed by the rules of the dispatcher that has no record yet gets stored with its
 // remarks, as the step of the dispatcher would store it. An unavailable GitHub comes back as
@@ -163,6 +164,15 @@ func (a *Admission) Admit(ctx context.Context, taskID int64) (Decision, error) {
 	}
 	head := current.HeadSHA
 	reasons := a.pullState(current)
+	// A reference that would close an issue at the merge closes it before the result is
+	// confirmed: GitHub reads the title, the description and the messages of the commits.
+	messages, err := a.github.PullRequestCommits(ctx, saved.Repo, saved.Number)
+	if err != nil {
+		return Decision{}, err
+	}
+	if found := closingLinks(current, messages); len(found) > 0 {
+		reasons = append(reasons, closingHold(saved.Number, found))
+	}
 	files, err := a.github.PullRequestFiles(ctx, saved.Repo, saved.Number)
 	if err != nil {
 		return Decision{}, err

@@ -542,10 +542,17 @@ func TestFirstAssignmentMessageNamesIssueSpecAndWorkplace(t *testing.T) {
 		"git rev-parse --show-toplevel",
 		"git branch --show-current",
 		"До первой правки сверь",
+		// Ссылка на задачу нейтральная: строка решения без ключевого слова закрытия, и задание
+		// запрещает такие ссылки — само оно их не несёт.
+		"«Задача: #11»",
+		"Ссылки закрытия в заголовке, описании и сообщениях коммитов PR запрещены",
 	} {
 		if !strings.Contains(got.Message, want) {
 			t.Errorf("сообщение не содержит %q:\n%s", want, got.Message)
 		}
+	}
+	if links := closingLink.FindAllString(got.Message, -1); len(links) != 0 {
+		t.Errorf("задание несёт ссылки закрытия %q; want ни одной: задача завершается после закрытия issue КМ", links)
 	}
 	if !filepath.IsAbs(f.config.Worktree) {
 		t.Errorf("путь worktree %q не абсолютный", f.config.Worktree)
