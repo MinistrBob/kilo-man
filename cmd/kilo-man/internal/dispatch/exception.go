@@ -54,10 +54,15 @@ type Exception struct {
 	Deciders notice.Deciders
 }
 
+// CoordinatorDecision starts the part of a reason that names the source of a decision of the
+// coordinator: a flag of the policy of the project that is turned off, not a human. The panel
+// reads the flag of it.
+const CoordinatorDecision = "решение КМ: human."
+
 // decidedBy names the source of the decision of the coordinator by a flag of the policy of the
 // project that is turned off: not a human.
 func decidedBy(flag, version string) string {
-	return "; решение КМ: human." + flag + " = false (политика " + version + ")"
+	return "; " + CoordinatorDecision + flag + " = false (политика " + version + ")"
 }
 
 // coordinatorDecision names the source of the decision that ends an attempt without success:
