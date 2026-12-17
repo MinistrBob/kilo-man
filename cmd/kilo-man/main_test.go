@@ -2049,7 +2049,8 @@ func TestPolicyThatCannotBeUsedBlocksTheNewActionsOfTheProject(t *testing.T) {
 	}{
 		{"unknown key", withPolicy(`"repo"`, `"label": "status:ready", "repo"`), `неизвестный ключ "label"`},
 		{"wrong type", withPolicy(`"repo"`, `"automation": "no", "repo"`), "ключ automation: ожидается логическое значение"},
-		{"unimplemented function", withPolicy(`"repo"`, `"human": {"pr": false}, "repo"`), "ключ human.pr: собственное решение КМ"},
+		{"unimplemented function", withPolicy(`"repo"`, `"human": {"close_issue": false}, "repo"`),
+			"ключ human.close_issue: собственное решение КМ"},
 		{"check of an application while their observation is off",
 			withPolicy(`"name": "check"}]`, `"name": "check"}, {"source": "github-app", "name": "GitGuardian", "app": "gitguardian"}]`),
 			`ключ app_checks: учёт проверок приложений выключен, а в списке есть проверка "GitGuardian"`},

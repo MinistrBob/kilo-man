@@ -787,10 +787,10 @@ func TestNewAdmissionRejectsInvalidConfig(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(admission.config.Allowed, []string{"cmd/kilo-man"}) {
 		t.Errorf("NewAdmission() = %+v, %v; want путь cmd/kilo-man без слеша", admission, err)
 	}
-	if reasons := admission.paths([]string{"cmd/kilo-man/main.go", "cmd/kilo-man/x.go"}); len(reasons) != 0 {
+	if reasons := admission.paths([]github.File{{Path: "cmd/kilo-man/main.go"}, {Path: "cmd/kilo-man/x.go"}}); len(reasons) != 0 {
 		t.Errorf("paths() внутри разрешённого = %q; want без причин", reasons)
 	}
-	if reasons := admission.paths([]string{"cmd/kilo-man-other/x.go", "docs/dev/note.md"}); len(reasons) != 1 ||
+	if reasons := admission.paths([]github.File{{Path: "cmd/kilo-man-other/x.go"}, {Path: "docs/dev/note.md"}}); len(reasons) != 1 ||
 		reasons[0] != "файлы вне разрешённых путей: cmd/kilo-man-other/x.go, docs/dev/note.md" {
 		t.Errorf("paths() вне разрешённого = %q; want оба файла в одной причине", reasons)
 	}
@@ -799,7 +799,7 @@ func TestNewAdmissionRejectsInvalidConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewAdmission() без разрешённых путей error = %v", err)
 	}
-	if reasons := none.paths([]string{"cmd/kilo-man/main.go"}); len(reasons) != 1 {
+	if reasons := none.paths([]github.File{{Path: "cmd/kilo-man/main.go"}}); len(reasons) != 1 {
 		t.Errorf("paths() без разрешённых путей = %q; want файл вне разрешённых", reasons)
 	}
 }

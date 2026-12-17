@@ -55,6 +55,7 @@ type fakeGitHub struct {
 	mergeSHA  string
 	mergeErr  error
 	files     []string
+	renamed   []github.File
 	filesErr  error
 	issue     github.Issue
 	issueErr  error
@@ -110,11 +111,17 @@ func (f *fakeGitHub) PullRequestByHead(ctx context.Context, repo, head, base str
 	return f.pull, nil
 }
 
-func (f *fakeGitHub) PullRequestFiles(ctx context.Context, repo string, number int) ([]string, error) {
+// PullRequestFiles answers the changed files: files by their paths, then the files the pull
+// request renames (renamed) with their former paths.
+func (f *fakeGitHub) PullRequestFiles(ctx context.Context, repo string, number int) ([]github.File, error) {
 	if f.filesErr != nil {
 		return nil, f.filesErr
 	}
-	return f.files, nil
+	files := make([]github.File, 0, len(f.files)+len(f.renamed))
+	for _, path := range f.files {
+		files = append(files, github.File{Path: path})
+	}
+	return append(files, f.renamed...), nil
 }
 
 func (f *fakeGitHub) BranchHead(ctx context.Context, repo, branch string) (string, error) {

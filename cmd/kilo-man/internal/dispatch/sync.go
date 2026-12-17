@@ -63,8 +63,8 @@ func (g *syncedGitHub) PullRequestByHead(ctx context.Context, repo, head, base s
 }
 
 // PullRequestFiles reads the changed files with the marks of the sync.
-func (g *syncedGitHub) PullRequestFiles(ctx context.Context, repo string, number int) ([]string, error) {
-	var files []string
+func (g *syncedGitHub) PullRequestFiles(ctx context.Context, repo string, number int) ([]github.File, error) {
+	var files []github.File
 	err := g.around(ctx, func() error {
 		var err error
 		files, err = g.GitHub.PullRequestFiles(ctx, repo, number)

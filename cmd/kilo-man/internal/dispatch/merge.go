@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/policy"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
 
@@ -45,7 +46,12 @@ type MergeResult struct {
 
 // Merge performs one merge step of the attempt. An attempt in the reviewed stage is admitted
 // for the current HEAD of its pull request first: a held decision sends nothing and names the
-// reasons, an admitted one asks GitHub to merge the pull request with the expected HEAD. A
+// reasons, an admitted one asks GitHub to merge the pull request with the expected HEAD. By the
+// policy of the project the step also asks for an approval of the owner it lacks — of the HEAD
+// of the pull request (human.pr) or of the changes of its gates (human.protected) —: the attempt
+// then goes to the human with a notice and waits, and Step reads the answer; a change of the
+// gates the coordinator refuses (human.protected = false) ends the attempt without success, and
+// a new commit of the pull request starts the checks of the new cycle instead of the merge. A
 // merged pull request gives the commit of the merge M, an entry of the journal with it and the
 // stage target-ci, and the step goes on with the first observation of the checks of the push
 // to the working branch on M. A refusal keeps the attempt in reviewed with the cause, and the
@@ -103,7 +109,8 @@ type MergeConfig struct {
 
 	// RetryPause is how long the dispatcher waits before it repeats a merge step that failed
 	// because GitHub was unavailable — at once when zero —, and Exception is what the policy of
-	// the registered project says of an exception of the task, nil without a policy.
+	// the registered project says of an exception of the task and of the approvals of the merge
+	// (human.pr, human.protected), nil without a policy.
 	RetryPause time.Duration
 	Exception  *Exception
 }
@@ -122,7 +129,7 @@ func NewMerger(st *store.Store, gh GitHub, config MergeConfig) (*Dispatcher, err
 		return nil, fmt.Errorf("%w: с политикой ТП нужно, кто решает за проект", ErrInvalid)
 	}
 	admit, err := NewAdmission(st, gh, AdmissionConfig{Repo: config.Repo, Base: config.Base,
-		Checks: config.Checks, Allowed: config.Allowed, Reviewer: config.Reviewer})
+		Checks: config.Checks, Allowed: config.Allowed, Reviewer: config.Reviewer, Gates: gateRule(config.Exception)})
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +145,14 @@ func NewMerger(st *store.Store, gh GitHub, config MergeConfig) (*Dispatcher, err
 
 // mergePull is the merge step of an attempt in the reviewed stage. GitHub is read before
 // anything is asked for: a pull request that is merged already — the former request ended
-// without a usable answer, or the coordinator stopped before its record — is not asked again.
+// without a usable answer, or the coordinator stopped before its record — is not asked again. A
+// new commit of the pull request starts the checks of the new cycle: nothing of the commit the
+// reviewer passed covers it. Then the admission decides, and the policy of the project says of
+// what it names: a change of the gates the coordinator refuses by human.protected = false ends
+// the attempt without success; an approval of the owner that is missing — of the gates or of the
+// pull request — is asked for while nothing else holds the merge, otherwise the hold names every
+// reason. A standing approval is checked against the commit and the version of the policy by the
+// admission before the request leaves.
 func (d *Dispatcher) mergePull(ctx context.Context, attempt store.Attempt) (MergeResult, error) {
 	pull, err := d.store.PullRequest(ctx, attempt.ID)
 	if err != nil {
@@ -162,9 +176,27 @@ func (d *Dispatcher) mergePull(ctx context.Context, attempt store.Attempt) (Merg
 		}
 		return d.merged(ctx, attempt, pull, current.MergeSHA, nil)
 	}
+	if current.HeadSHA != attempt.SHA {
+		result, err := d.newCycle(ctx, attempt, current, store.Call{})
+		return MergeResult{Result: result}, err
+	}
 	decision, err := d.Admit(ctx, attempt.TaskID)
 	if err != nil {
 		return MergeResult{}, err
+	}
+	if len(decision.Refused) > 0 {
+		// human.protected = false: the change of the gates is not among the operations the policy
+		// lists, and the coordinator rejects it: the pull request is not merged.
+		done, err := d.unsuccessful(ctx, attempt, store.Call{}, strings.Join(decision.Reasons, "; ")+
+			decidedBy(policy.FlagProtected, d.config.Exception.Version))
+		return MergeResult{Result: done, Admission: &decision}, err
+	}
+	kind, err := d.approvalWaiting(ctx, attempt.ID, decision)
+	if err != nil {
+		return MergeResult{}, err
+	}
+	if kind != "" && !decision.besideTheGates() {
+		return d.askApproval(ctx, attempt, pull, kind, decision)
 	}
 	if !decision.Admitted {
 		return d.mergeHeld(ctx, attempt, decision)

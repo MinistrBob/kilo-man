@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/dispatch"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
@@ -162,11 +163,12 @@ type Attempts struct {
 	Cause   string
 }
 
-// Resolution is who decided — or is deciding — how the exception of the task ends, and where it
-// is written. While the attempt waits for the owner, Source names the wait and Link the
-// discussion the owner answers in. An attempt that ended without success names the owner and the
-// action in the comment Link points to, or the coordinator deciding by the flag human.exception
-// of the policy of the project — then Link is the issue of the task.
+// Resolution is who decided — or is deciding — how the task ends or waits, and where it is
+// written. While the attempt waits for the owner, Source names the wait and Link the discussion
+// the owner answers in. An attempt that ended without success names the owner and the action in
+// the comment Link points to — the refusal to continue the task or the refusal of the approval
+// of the merge —, or the coordinator deciding by the flag of the policy of the project the
+// reason names, human.exception when it names none; then Link is the issue of the task.
 type Resolution struct {
 	Source string
 	Link   string
@@ -389,11 +391,13 @@ func (r *Reader) card(ctx context.Context, st *store.Store, taskID int64) (Card,
 	return card, nil
 }
 
-// resolution names the decision over the exception of the task. An attempt that waits for the
+// resolution names the decision over how the task ended or waits. An attempt that waits for the
 // owner shows the wait and the discussion. An attempt that ended without success shows the owner
-// and the action when a decision of the owner stands — the latest notice of the exception with a
-// decision that was not taken back —, and the coordinator by the flag of the policy otherwise:
-// no notice was ever made, or the wait ended without a decision. Any other attempt has none.
+// and the action when a decision of the owner stands — the latest notice of the exception, or
+// the latest notice of an approval of the merge the owner refused; an approval of the merge
+// alone ended nothing — with a decision that was not taken back —, and the coordinator by the
+// flag of the policy otherwise: no notice was ever made, or the wait ended without a decision.
+// Any other attempt has none.
 func (r *Reader) resolution(ctx context.Context, st *store.Store, attempt store.Attempt, issueURL string,
 	question *Question) (*Resolution, error) {
 	if question != nil {
@@ -408,7 +412,8 @@ func (r *Reader) resolution(ctx context.Context, st *store.Store, attempt store.
 		return nil, err
 	}
 	for i := len(notices) - 1; i >= 0; i-- {
-		if notices[i].Kind != "exception" {
+		kind := notices[i].Kind
+		if kind != dispatch.ExceptionKind && kind != dispatch.PRKind && kind != dispatch.ProtectedKind {
 			continue
 		}
 		decision, err := st.Decision(ctx, notices[i].ID)
@@ -419,12 +424,30 @@ func (r *Reader) resolution(ctx context.Context, st *store.Store, attempt store.
 			return nil, err
 		}
 		if decision.RevokedAt.IsZero() {
+			if kind != dispatch.ExceptionKind && decision.Action != "reject" {
+				continue
+			}
 			return &Resolution{Source: fmt.Sprintf("решение владельца %s: %s", decision.Author, decision.Action),
 				Link: decision.CommentURL}, nil
 		}
 		break
 	}
-	return &Resolution{Source: "решение КМ по правилу human.exception = false политики ТП", Link: issueURL}, nil
+	return &Resolution{Source: "решение КМ по правилу human." + decidedBy(attempt.Reason) + " = false политики ТП",
+		Link: issueURL}, nil
+}
+
+// decidedBy names the flag of the policy the coordinator decided by, as the reason of the
+// attempt names it after the lead the dispatcher writes; the exception when it names none.
+func decidedBy(reason string) string {
+	_, rest, found := strings.Cut(reason, dispatch.CoordinatorDecision)
+	if !found {
+		return dispatch.ExceptionKind
+	}
+	flag, _, off := strings.Cut(rest, " = false")
+	if !off || flag == "" {
+		return dispatch.ExceptionKind
+	}
+	return flag
 }
 
 // sync returns what the store knows about the sync with GitHub. An access that began and was

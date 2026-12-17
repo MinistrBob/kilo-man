@@ -203,8 +203,6 @@ func TestMergeHeldByTheAdmissionSendsNothing(t *testing.T) {
 			"база продвинулась, нужна интеграция и новые проверки"},
 		{"changed gate", func(f *fixture) { f.gh.files = append(f.gh.files, "Makefile") },
 			"изменение гейтов — решение владельца: Makefile"},
-		{"head moved after the review", func(f *fixture) { f.openPull(head(3)) },
-			"текущий HEAD " + head(3)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t, 0)

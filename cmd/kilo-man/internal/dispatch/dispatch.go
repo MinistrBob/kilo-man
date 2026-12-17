@@ -37,7 +37,7 @@ const unconfirmedReview = "вердикт reviewer не подтверждён: 
 type GitHub interface {
 	PullRequest(ctx context.Context, repo string, number int) (github.PullRequest, error)
 	PullRequestByHead(ctx context.Context, repo, head, base string) (github.PullRequest, error)
-	PullRequestFiles(ctx context.Context, repo string, number int) ([]string, error)
+	PullRequestFiles(ctx context.Context, repo string, number int) ([]github.File, error)
 	BranchHead(ctx context.Context, repo string, branch string) (string, error)
 	Issue(ctx context.Context, repo string, number int) (github.Issue, error)
 	RequiredChecks(ctx context.Context, key github.CIKey, required []github.Required) (github.CI, error)
@@ -162,7 +162,7 @@ func New(st *store.Store, gh GitHub, roles Roles, config Config) (*Dispatcher, e
 	}
 	config.MergeMethod = method
 	admit, err := NewAdmission(st, gh, AdmissionConfig{Repo: config.Repo, Base: config.Base,
-		Checks: config.Checks, Allowed: config.Allowed, Reviewer: config.Reviewer})
+		Checks: config.Checks, Allowed: config.Allowed, Reviewer: config.Reviewer, Gates: gateRule(config.Exception)})
 	if err != nil {
 		return nil, err
 	}
