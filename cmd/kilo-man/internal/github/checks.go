@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Events of the workflow runs the coordinator observes.
@@ -80,21 +81,29 @@ func Actions(names ...string) []Required {
 	return required
 }
 
-// Check is the observed state of one required check.
+// Check is the observed state of one required check. CompletedAt is the time GitHub names for
+// the completion of the check — the job or the check run completed, or the commit status set —,
+// nil while the check is missing or not completed; its time is compared with the times of the
+// events of GitHub, never with the clock of the coordinator.
 type Check struct {
-	Source     string `json:"source"`
-	Name       string `json:"name"`
-	State      string `json:"state"`
-	Status     string `json:"status"`     // GitHub status of the job or the check run; a commit status is in_progress while pending and completed otherwise; empty when the check is missing
-	Conclusion string `json:"conclusion"` // GitHub conclusion of the job or the check run, the state of a commit status; empty until it completes
-	URL        string `json:"url"`        // the page of the job or the check run, the target of a commit status; empty when the check is missing
+	Source      string     `json:"source"`
+	Name        string     `json:"name"`
+	State       string     `json:"state"`
+	Status      string     `json:"status"`     // GitHub status of the job or the check run; a commit status is in_progress while pending and completed otherwise; empty when the check is missing
+	Conclusion  string     `json:"conclusion"` // GitHub conclusion of the job or the check run, the state of a commit status; empty until it completes
+	URL         string     `json:"url"`        // the page of the job or the check run, the target of a commit status; empty when the check is missing
+	CompletedAt *time.Time `json:"completed_at,omitempty"`
 }
 
-// CI is the observation of the required checks of one CIKey.
+// CI is the observation of the required checks of one CIKey. CompletedAt is the moment the last
+// of the checks completed once every one passed, the time GitHub names — the moment the result
+// stands, compared with the times of the events of GitHub —, and the zero time while the checks
+// did not all pass or GitHub named no time for one of them.
 type CI struct {
-	Key    CIKey   `json:"key"`
-	State  string  `json:"state"`
-	Checks []Check `json:"checks"`
+	Key         CIKey      `json:"key"`
+	State       string     `json:"state"`
+	Checks      []Check    `json:"checks"`
+	CompletedAt *time.Time `json:"completed_at,omitempty"`
 }
 
 // RequiredChecks matches every required check with GitHub for the key and returns the
@@ -165,6 +174,19 @@ func (c *Client) RequiredChecks(ctx context.Context, key CIKey, required []Requi
 			}
 		}
 	}
+	if ci.State == CISuccess {
+		// The result stands when the last of the checks completed, by the time of GitHub; an
+		// observation with a check whose time GitHub did not name has none.
+		for _, check := range ci.Checks {
+			if check.CompletedAt == nil {
+				ci.CompletedAt = nil
+				break
+			}
+			if ci.CompletedAt == nil || check.CompletedAt.After(*ci.CompletedAt) {
+				ci.CompletedAt = check.CompletedAt
+			}
+		}
+	}
 	return ci, nil
 }
 
@@ -207,10 +229,11 @@ func (c *Client) actionsChecks(ctx context.Context, prefix string, key CIKey, re
 	slices.SortFunc(runs, func(a, b run) int { return cmp.Compare(b.ID, a.ID) })
 
 	type job struct {
-		Name       string `json:"name"`
-		Status     string `json:"status"`
-		Conclusion string `json:"conclusion"`
-		URL        string `json:"html_url"`
+		Name        string     `json:"name"`
+		Status      string     `json:"status"`
+		Conclusion  string     `json:"conclusion"`
+		URL         string     `json:"html_url"`
+		CompletedAt *time.Time `json:"completed_at"`
 	}
 	jobs := make(map[string]job, len(names))
 	for _, r := range runs {
@@ -234,7 +257,7 @@ func (c *Client) actionsChecks(ctx context.Context, prefix string, key CIKey, re
 	for _, name := range names {
 		raw := jobs[name]
 		found[Required{Source: SourceActions, Name: name}] = Check{State: checkState(raw.Status, raw.Conclusion),
-			Status: raw.Status, Conclusion: raw.Conclusion, URL: raw.URL}
+			Status: raw.Status, Conclusion: raw.Conclusion, URL: raw.URL, CompletedAt: raw.CompletedAt}
 	}
 	return nil
 }
@@ -253,13 +276,14 @@ func (c *Client) actionsChecks(ctx context.Context, prefix string, key CIKey, re
 func (c *Client) appChecks(ctx context.Context, prefix string, key CIKey, required []Required, found map[Required]Check) error {
 	commit := prefix + "/commits/" + url.PathEscape(key.SHA)
 	type checkRun struct {
-		ID         int64  `json:"id"`
-		Name       string `json:"name"`
-		HeadSHA    string `json:"head_sha"`
-		Status     string `json:"status"`
-		Conclusion string `json:"conclusion"`
-		URL        string `json:"html_url"`
-		App        struct {
+		ID          int64      `json:"id"`
+		Name        string     `json:"name"`
+		HeadSHA     string     `json:"head_sha"`
+		Status      string     `json:"status"`
+		Conclusion  string     `json:"conclusion"`
+		URL         string     `json:"html_url"`
+		CompletedAt *time.Time `json:"completed_at"`
+		App         struct {
 			Slug string `json:"slug"`
 		} `json:"app"`
 	}
@@ -306,10 +330,10 @@ func (c *Client) appChecks(ctx context.Context, prefix string, key CIKey, requir
 		var reports []Check
 		if raw, ok := runs[binding{wanted.App, wanted.Name}]; ok {
 			reports = append(reports, Check{State: checkState(raw.Status, raw.Conclusion),
-				Status: raw.Status, Conclusion: raw.Conclusion, URL: raw.URL})
+				Status: raw.Status, Conclusion: raw.Conclusion, URL: raw.URL, CompletedAt: raw.CompletedAt})
 		}
 		if raw, ok := statuses[binding{wanted.App, wanted.Name}]; ok {
-			reports = append(reports, commitStatusCheck(raw.State, raw.TargetURL))
+			reports = append(reports, commitStatusCheck(raw.State, raw.TargetURL, raw.CreatedAt))
 		}
 		if len(reports) > 0 {
 			found[wanted] = deciding(reports)
@@ -340,10 +364,11 @@ func checkState(status, conclusion string) string {
 // commit. Creator is the account that set the status: the bot account of an application that
 // set it as itself, <slug>[bot] of the type Bot, or an account of a person, of the type User.
 type commitStatus struct {
-	ID        int64  `json:"id"`
-	State     string `json:"state"`
-	Context   string `json:"context"`
-	TargetURL string `json:"target_url"`
+	ID        int64      `json:"id"`
+	State     string     `json:"state"`
+	Context   string     `json:"context"`
+	TargetURL string     `json:"target_url"`
+	CreatedAt *time.Time `json:"created_at"`
 	Creator   struct {
 		Login string `json:"login"`
 		Type  string `json:"type"`
@@ -380,12 +405,14 @@ func (c *Client) commitStatuses(ctx context.Context, commit string) ([]commitSta
 
 // commitStatusCheck is the check a commit status reports: a pending status is a check in
 // progress, any other is completed with the state as its conclusion, so the dispatcher reads
-// it like a check run. Only an explicit success passes.
-func commitStatusCheck(state, targetURL string) Check {
+// it like a check run. Only an explicit success passes. createdAt is the time the status was
+// set, the completion of the check.
+func commitStatusCheck(state, targetURL string, createdAt *time.Time) Check {
 	if state == "pending" {
 		return Check{State: CIPending, Status: "in_progress", URL: targetURL}
 	}
-	return Check{State: checkState("completed", state), Status: "completed", Conclusion: state, URL: targetURL}
+	return Check{State: checkState("completed", state), Status: "completed", Conclusion: state, URL: targetURL,
+		CompletedAt: createdAt}
 }
 
 // deciding returns the report that decides a check an application made twice, by a check run

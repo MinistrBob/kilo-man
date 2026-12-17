@@ -75,6 +75,15 @@ type fakeGitHub struct {
 	commentReads   int
 	issueLabels    []string
 	issueLabelsErr error
+	// events is the history of the issue of the task and commits the messages of the commits of
+	// the pull request; closes are the requests to close the issue of the task, and closeErr
+	// refuses them — of the kind ErrCloseUnknown it stands for a lost answer, and the issue is
+	// closed all the same. issueReads counts the readings of the issue.
+	events     []github.Event
+	commits    []string
+	closes     []closeAsk
+	closeErr   error
+	issueReads int
 }
 
 // Comments answers the discussion of the issue of the task.
@@ -133,10 +142,37 @@ func (f *fakeGitHub) BranchHead(ctx context.Context, repo, branch string) (strin
 }
 
 func (f *fakeGitHub) Issue(ctx context.Context, repo string, number int) (github.Issue, error) {
+	f.issueReads++
 	if f.issueErr != nil {
 		return github.Issue{}, f.issueErr
 	}
 	return f.issue, nil
+}
+
+// IssueEvents answers the history of the issue of the task.
+func (f *fakeGitHub) IssueEvents(context.Context, string, int) ([]github.Event, error) {
+	return f.events, nil
+}
+
+// PullRequestCommits answers the messages of the commits of the pull request.
+func (f *fakeGitHub) PullRequestCommits(context.Context, string, int) ([]string, error) {
+	return f.commits, nil
+}
+
+// CloseIssue records the request and closes the issue of the task as GitHub does — the state
+// closed as completed and the event of the closing in the history of the issue —, unless
+// closeErr refuses it; a closeErr of the kind ErrCloseUnknown stands for a lost answer, and the
+// issue is closed all the same.
+func (f *fakeGitHub) CloseIssue(ctx context.Context, repo string, number int) error {
+	if f.trace != nil {
+		*f.trace = append(*f.trace, "github: close issue")
+	}
+	f.closes = append(f.closes, closeAsk{repo: repo, number: number})
+	if err := f.closeErr; err != nil && !errors.Is(err, github.ErrCloseUnknown) {
+		return err
+	}
+	f.closed(coordinator, github.IssueCompleted, time.Now())
+	return f.closeErr
 }
 
 func (f *fakeGitHub) RequiredChecks(ctx context.Context, key github.CIKey, required []github.Required) (github.CI, error) {

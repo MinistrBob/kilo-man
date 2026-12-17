@@ -38,10 +38,13 @@ type GitHub interface {
 	PullRequest(ctx context.Context, repo string, number int) (github.PullRequest, error)
 	PullRequestByHead(ctx context.Context, repo, head, base string) (github.PullRequest, error)
 	PullRequestFiles(ctx context.Context, repo string, number int) ([]github.File, error)
+	PullRequestCommits(ctx context.Context, repo string, number int) ([]string, error)
 	BranchHead(ctx context.Context, repo string, branch string) (string, error)
 	Issue(ctx context.Context, repo string, number int) (github.Issue, error)
+	IssueEvents(ctx context.Context, repo string, number int) ([]github.Event, error)
 	RequiredChecks(ctx context.Context, key github.CIKey, required []github.Required) (github.CI, error)
 	Merge(ctx context.Context, repo string, number int, expectedHead, method string) (string, error)
+	CloseIssue(ctx context.Context, repo string, number int) error
 	AddLabels(ctx context.Context, repo string, issue int, labels []string) error
 	RemoveLabels(ctx context.Context, repo string, issue int, labels []string) error
 	Comments(ctx context.Context, repo string, number int) ([]github.Comment, error)

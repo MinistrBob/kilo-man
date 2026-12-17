@@ -14,12 +14,16 @@ import (
 // tag, a release or a written reference. The client has exactly the exported methods listed
 // here — a new one is a new capability towards GitHub and belongs in this list on purpose —,
 // none of them is about a tag or a release, and no source of the package asks GitHub for a path
-// of the references, the tags or the releases. The merge itself stays the only write the
-// admission leads to: its request carries the expected HEAD and the method alone (merge_test).
+// of the references, the tags or the releases. The merge and the closing of an issue as
+// completed are the only writes the dispatcher leads to: the request of the merge carries the
+// expected HEAD and the method alone (merge_test), and the request of the closing carries the
+// closed state with the reason completed alone (close_test). PullRequestCommits reads the
+// messages of the commits of a pull request for the references that would close an issue at
+// the merge; it writes nothing.
 func TestTheAdapterHasNoWayToTagOrToRelease(t *testing.T) {
-	allowed := []string{"AddLabels", "BlockedBy", "BranchHead", "Comments", "Issue", "IssueEvents", "IssueLabels",
-		"LabeledIssues", "Merge", "PullRequest", "PullRequestByHead", "PullRequestFiles", "RemoveLabels",
-		"RequiredChecks", "WithToken"}
+	allowed := []string{"AddLabels", "BlockedBy", "BranchHead", "CloseIssue", "Comments", "Issue", "IssueEvents",
+		"IssueLabels", "LabeledIssues", "Merge", "PullRequest", "PullRequestByHead", "PullRequestCommits",
+		"PullRequestFiles", "RemoveLabels", "RequiredChecks", "WithToken"}
 	typ := reflect.TypeOf(&Client{})
 	var methods []string
 	for i := 0; i < typ.NumMethod(); i++ {

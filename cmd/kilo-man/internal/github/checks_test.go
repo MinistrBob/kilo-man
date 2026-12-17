@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -814,6 +815,105 @@ func TestRequiredChecksInvalidInputMakesNoRequest(t *testing.T) {
 			}
 			if paths != 0 {
 				t.Errorf("made %d requests; want 0", paths)
+			}
+		})
+	}
+}
+
+// TestRequiredChecksNameTheTimeTheResultStands covers the moment the result stands: once every
+// required check passed, the observation carries the time GitHub names for the completion of
+// the last of them — the job or the check run completed last, or the commit status set last —,
+// to be compared with the events of GitHub. Without a success, or when GitHub named no time
+// for one of the checks, the observation carries none.
+func TestRequiredChecksNameTheTimeTheResultStands(t *testing.T) {
+	earlier := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	later := earlier.Add(2 * time.Minute)
+	stamp := func(at time.Time) string { return at.Format(time.RFC3339) }
+	jobAt := func(name string, at string) string {
+		return fmt.Sprintf(`{"id":1,"run_id":1,"name":%q,"status":"completed","conclusion":"success","html_url":%q,"completed_at":%q}`,
+			name, jobURL, at)
+	}
+	runAt := func(name, at string) string {
+		return fmt.Sprintf(`{"id":1,"name":%q,"head_sha":%q,"status":"completed","conclusion":"success","html_url":%q,"completed_at":%q,"app":{"slug":%q}}`,
+			name, shaM, checkURL, at, guardian)
+	}
+	statusAt := func(id int, name, at string) string {
+		return fmt.Sprintf(`{"id":%d,"state":"success","context":%q,"target_url":%q,"created_at":%q,"creator":{"login":%q,"type":%q}}`,
+			id, name, statusURL, at, guardianBot, BotType)
+	}
+	for _, tc := range []struct {
+		name      string
+		required  []Required
+		runs      []workflowRun
+		jobs      string
+		commits   map[string]commitChecks
+		wantState string
+		wantAt    *time.Time
+	}{
+		{name: "the job completed last", required: Actions("check", "lint"), runs: []workflowRun{pushRun(1, shaM)},
+			jobs:      `{"total_count":2,"jobs":[` + jobAt("check", stamp(later)) + `,` + jobAt("lint", stamp(earlier)) + `]}`,
+			wantState: CISuccess, wantAt: &later},
+		{name: "a check that is not required decides nothing", required: Actions("lint"), runs: []workflowRun{pushRun(1, shaM)},
+			jobs:      `{"total_count":2,"jobs":[` + jobAt("check", stamp(later)) + `,` + jobAt("lint", stamp(earlier)) + `]}`,
+			wantState: CISuccess, wantAt: &earlier},
+		{name: "a job without the time of its completion", required: Actions("check"), runs: []workflowRun{pushRun(1, shaM)},
+			jobs: `{"total_count":1,"jobs":[` + job("check", "completed", "success") + `]}`, wantState: CISuccess},
+		{name: "a cancelled run is no result", required: Actions("check"), runs: []workflowRun{pushRun(1, shaM)},
+			jobs: `{"total_count":1,"jobs":[{"id":1,"run_id":1,"name":"check","status":"completed","conclusion":"cancelled","html_url":"` +
+				jobURL + `","completed_at":"` + stamp(later) + `"}]}`, wantState: CIPending},
+		{name: "a failure is no result", required: Actions("check"), runs: []workflowRun{pushRun(1, shaM)},
+			jobs: `{"total_count":1,"jobs":[{"id":1,"run_id":1,"name":"check","status":"completed","conclusion":"failure","html_url":"` +
+				jobURL + `","completed_at":"` + stamp(later) + `"}]}`, wantState: CIFailure},
+		{name: "the check run of an application", required: ofApp("check"), runs: nil,
+			commits:   map[string]commitChecks{shaM: {checkRuns: []string{runAt("check", stamp(later))}}},
+			wantState: CISuccess, wantAt: &later},
+		{name: "the commit status of an application", required: ofApp("check"),
+			commits:   map[string]commitChecks{shaM: {statuses: []string{statusAt(1, "check", stamp(earlier))}}},
+			wantState: CISuccess, wantAt: &earlier},
+		{name: "the check run without its time", required: ofApp("check"),
+			commits: map[string]commitChecks{shaM: {checkRuns: []string{checkRunOf(1, shaM, "check", guardian, "completed",
+				"success")}}}, wantState: CISuccess},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.jobs == "" {
+				tc.jobs = `{"total_count":0,"jobs":[]}`
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == runsPath:
+					items := make([]string, len(tc.runs))
+					for i, run := range tc.runs {
+						items[i] = run.json()
+					}
+					io.WriteString(w, fmt.Sprintf(`{"total_count":%d,"workflow_runs":[%s]}`, len(items), strings.Join(items, ",")))
+				case strings.HasSuffix(r.URL.Path, "/jobs"):
+					io.WriteString(w, tc.jobs)
+				case strings.HasSuffix(r.URL.Path, "/check-runs"):
+					seen := tc.commits[strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, commitsPath+"/"), "/check-runs")]
+					io.WriteString(w, fmt.Sprintf(`{"total_count":%d,"check_runs":[%s]}`, len(seen.checkRuns), strings.Join(seen.checkRuns, ",")))
+				case strings.HasSuffix(r.URL.Path, "/statuses"):
+					seen := tc.commits[strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, commitsPath+"/"), "/statuses")]
+					io.WriteString(w, fmt.Sprintf(`[%s]`, strings.Join(seen.statuses, ",")))
+				default:
+					t.Errorf("unexpected request %s", r.URL.RequestURI())
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			got, err := NewClient(server.URL, server.Client()).RequiredChecks(context.Background(), pushKey, tc.required)
+			if err != nil || got.State != tc.wantState {
+				t.Fatalf("RequiredChecks() = %+v, %v; want состояние %s", got, err, tc.wantState)
+			}
+			if (got.CompletedAt == nil) != (tc.wantAt == nil) || got.CompletedAt != nil && !got.CompletedAt.Equal(*tc.wantAt) {
+				t.Errorf("CompletedAt = %v; want %v: время результата — завершение последней обязательной проверки",
+					got.CompletedAt, tc.wantAt)
+			}
+			for _, check := range got.Checks {
+				// Every check that passed carries its own time; the last of them is the time of the result.
+				if check.State == CISuccess && tc.wantAt != nil && check.CompletedAt == nil {
+					t.Errorf("проверка %+v без времени завершения; want время GitHub", check)
+				}
 			}
 		})
 	}

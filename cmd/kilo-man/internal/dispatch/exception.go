@@ -46,6 +46,13 @@ type Exception struct {
 	// With it off a change of the gates waits for a separate approval of the owner (notice of
 	// the kind protected).
 	AutoGates bool
+	// AutoClose is the flag human.close_issue turned off: once the result of the task is
+	// confirmed in the working branch, the coordinator closes the issue as completed itself —
+	// once — and checks the state in GitHub. With it off the coordinator closes nothing and
+	// waits until the issue is closed by the owner of the project or one of its administrators
+	// (Deciders); without a policy any closing after the result confirms the task, as the
+	// operator closes the issue in M1.
+	AutoClose bool
 	// Gates are the changes of the gates the policy lists for AutoGates.
 	Gates []string
 	// Version is the version of the policy the wait begins under, and Deciders says whose

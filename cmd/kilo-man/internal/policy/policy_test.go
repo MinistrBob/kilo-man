@@ -163,8 +163,8 @@ func TestLoadRefusesWhatCannotBeUsed(t *testing.T) {
 		{"path twice", edit(`"paths": ["cmd/kilo-man/"]`, `"paths": ["cmd/", "cmd"]`), `ключ paths: путь "cmd" повторяется`},
 		{"automation not implemented", edit(`"repo"`, `"automation": true, "repo"`),
 			"ключ automation: фоновая выдача не реализована (M2-06); оставьте false"},
-		{"decision of the coordinator not implemented", edit(`"repo"`, `"human": {"close_issue": false}, "repo"`),
-			"ключ human.close_issue: собственное решение КМ по флагу close_issue не реализовано; оставьте true"},
+		{"decision of the coordinator not implemented", edit(`"repo"`, `"human": {"spec": false}, "repo"`),
+			"ключ human.spec: собственное решение КМ по флагу spec не реализовано; оставьте true"},
 		{"gates of the wrong type", edit(`"repo"`, `"gates": "docs/design/", "repo"`),
 			"ключ gates: ожидается массив, а в файле строка"},
 		{"gate of the wrong type", edit(`"repo"`, `"gates": [7], "repo"`),
@@ -502,6 +502,47 @@ func TestLoadReadsTheFlagsOfTheMergeAndTheGates(t *testing.T) {
 		if loads != (err == nil) {
 			t.Errorf("Load() с gates [%q] error = %v; want loads %t", gate, err, loads)
 		}
+	}
+}
+
+// TestLoadReadsTheFlagOfTheClosingOfTheIssue covers human.close_issue: the policy may turn it
+// off — the coordinator then closes the issue of the task itself —, an omitted value and a
+// value built without the flags wait for the human, and the other flags stand as they are.
+func TestLoadReadsTheFlagOfTheClosingOfTheIssue(t *testing.T) {
+	off, err := Load(write(t, "close-off.json", edit(`"repo"`, `"human": {"close_issue": false}, "repo"`)))
+	if err != nil {
+		t.Fatalf("Load() с human.close_issue = false error = %v; want политика читается", err)
+	}
+	if off.WaitsForTheHuman(FlagCloseIssue) || len(off.Human) != len(HumanFlags) {
+		t.Errorf("Load() с human.close_issue = false: флаги %v; want все флаги, кроме %s, включены",
+			off.Human, FlagCloseIssue)
+	}
+	for _, flag := range HumanFlags {
+		if want := flag != FlagCloseIssue; off.WaitsForTheHuman(flag) != want {
+			t.Errorf("WaitsForTheHuman(%q) = %t; want %t", flag, off.WaitsForTheHuman(flag), want)
+		}
+	}
+	// Флаги независимы: закрытие КМ не отменяет ожидания одобрения мержа.
+	merged, err := Load(write(t, "close-off-pr-on.json", edit(`"repo"`,
+		`"human": {"close_issue": false, "exception": false}, "repo"`)))
+	if err != nil || merged.WaitsForTheHuman(FlagCloseIssue) || merged.WaitsForTheHuman(FlagException) ||
+		!merged.WaitsForTheHuman(FlagPR) || !merged.WaitsForTheHuman(FlagProtected) {
+		t.Errorf("Load() с close_issue = false и exception = false = %+v, %v; want закрытие issue КМ, решение КМ по "+
+			"исключению, мерж и гейты — у владельца", merged.Human, err)
+	}
+	on, err := Load(write(t, "close-on.json", edit(`"repo"`, `"human": {"close_issue": true}, "repo"`)))
+	if err != nil || !on.WaitsForTheHuman(FlagCloseIssue) {
+		t.Errorf("Load() с human.close_issue = true = %+v, %v; want ожидание человека", on.Human, err)
+	}
+	// Опущенное значение — то же, что true: issue закрывает человек.
+	omitted, err := Load(write(t, "omitted-close.json", manual))
+	bare := Policy{}
+	if err != nil || !omitted.WaitsForTheHuman(FlagCloseIssue) || !bare.WaitsForTheHuman(FlagCloseIssue) {
+		t.Errorf("human.close_issue опущен: у файла %t, у значения без флагов %t, %v; want true и true: опущенное значение ждёт человека",
+			omitted.WaitsForTheHuman(FlagCloseIssue), bare.WaitsForTheHuman(FlagCloseIssue), err)
+	}
+	if _, err := Load(write(t, "close-wrong.json", edit(`"repo"`, `"human": {"close_issue": "no"}, "repo"`))); err == nil {
+		t.Errorf("Load() с human.close_issue = \"no\" error = nil; want отказ: значение не логическое")
 	}
 }
 

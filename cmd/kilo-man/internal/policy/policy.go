@@ -34,9 +34,9 @@ var ErrInvalid = errors.New("недействительна")
 var sources = []string{github.SourceActions, github.SourceApp}
 
 // HumanFlags are the flags of the participation of the human in the order of the table of
-// change 001. A flag that is on waits for the human; every one is on by default. exception, pr
-// and protected may be off — the coordinator then decides by its rule —: the decision of the
-// coordinator by any other flag is not implemented yet, and the file refuses it.
+// change 001. A flag that is on waits for the human; every one is on by default. exception, pr,
+// protected and close_issue may be off — the coordinator then decides by its rule —: the
+// decision of the coordinator by any other flag is not implemented yet, and the file refuses it.
 var HumanFlags = []string{
 	"spec", "change", "plan", "pr", "close_issue", "exception", "milestone", "release", "protected",
 	"production", "cleanup",
@@ -53,11 +53,16 @@ const (
 	// wait for a separate approval of the owner; off — the coordinator lets through the changes
 	// the policy lists (Gates) and rejects the others.
 	FlagProtected = "protected"
+	// FlagCloseIssue names the flag of the closing of the issue of a task after its result is
+	// confirmed in the working branch: on — the coordinator waits until the issue is closed by
+	// the owner of the project or one of its administrators; off — the coordinator closes the
+	// issue as completed itself, once, and checks the state in GitHub.
+	FlagCloseIssue = "close_issue"
 )
 
 // decided are the flags whose decision by the coordinator is implemented: the policy may turn
 // them off. By every other flag the file refuses the value off.
-var decided = []string{FlagException, FlagPR, FlagProtected}
+var decided = []string{FlagException, FlagPR, FlagProtected, FlagCloseIssue}
 
 // Protected are the gates of a target project: the paths a pull request may never change on
 // its own — the rules of the checks and the roles, and the requirements. By the flag
@@ -305,8 +310,9 @@ func parse(path string, content []byte) (Policy, error) {
 }
 
 // flagsOf reads the object of the flags of the human into human, which already holds the
-// defaults. A flag that is off turns the decision of the coordinator on; by exception, pr and
-// protected that decision is implemented, and by every other flag it is refused with the cause.
+// defaults. A flag that is off turns the decision of the coordinator on; by exception, pr,
+// protected and close_issue that decision is implemented, and by every other flag it is refused
+// with the cause.
 func flagsOf(path string, raw json.RawMessage, human map[string]bool) error {
 	flags := map[string]json.RawMessage{}
 	if err := value(path, "human", raw, &flags); err != nil {

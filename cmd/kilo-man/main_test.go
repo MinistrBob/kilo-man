@@ -1613,8 +1613,8 @@ func TestConnectRegistersTheProjectWithItsPolicy(t *testing.T) {
 	if project, err := updated.Project(ctx, "R_kgDOB"); err != nil || project != *result.Project {
 		t.Errorf("Project() = %+v, %v; want %+v", project, err, result.Project)
 	}
-	if applied, err := updated.Migrations(ctx); err != nil || len(applied) != 5 {
-		t.Errorf("Migrations() после обновления = %+v, %v; want пять записанных миграций", applied, err)
+	if applied, err := updated.Migrations(ctx); err != nil || len(applied) != 6 {
+		t.Errorf("Migrations() после обновления = %+v, %v; want шесть записанных миграций", applied, err)
 	}
 	if tasks, err := updated.Tasks(ctx); err != nil || len(tasks) != 1 || tasks[0].Number != 3 {
 		t.Errorf("Tasks() = %+v, %v; want прежняя задача M1", tasks, err)
@@ -2049,8 +2049,8 @@ func TestPolicyThatCannotBeUsedBlocksTheNewActionsOfTheProject(t *testing.T) {
 	}{
 		{"unknown key", withPolicy(`"repo"`, `"label": "status:ready", "repo"`), `неизвестный ключ "label"`},
 		{"wrong type", withPolicy(`"repo"`, `"automation": "no", "repo"`), "ключ automation: ожидается логическое значение"},
-		{"unimplemented function", withPolicy(`"repo"`, `"human": {"close_issue": false}, "repo"`),
-			"ключ human.close_issue: собственное решение КМ"},
+		{"unimplemented function", withPolicy(`"repo"`, `"human": {"spec": false}, "repo"`),
+			"ключ human.spec: собственное решение КМ"},
 		{"check of an application while their observation is off",
 			withPolicy(`"name": "check"}]`, `"name": "check"}, {"source": "github-app", "name": "GitGuardian", "app": "gitguardian"}]`),
 			`ключ app_checks: учёт проверок приложений выключен, а в списке есть проверка "GitGuardian"`},

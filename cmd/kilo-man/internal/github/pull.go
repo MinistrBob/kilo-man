@@ -10,7 +10,9 @@ import (
 	"time"
 )
 
-// PullRequest is the observed state of one pull request.
+// PullRequest is the observed state of one pull request. Title and Body are its title and
+// its description as GitHub keeps them — the admission reads them for a reference that would
+// close an issue when the pull request is merged —, and are empty for the items of the lists.
 type PullRequest struct {
 	Number     int       `json:"number"`
 	State      string    `json:"state"` // open or closed
@@ -20,6 +22,8 @@ type PullRequest struct {
 	HeadSHA    string    `json:"head_sha"` // the HEAD the next checks and reviews belong to
 	BaseBranch string    `json:"base_branch"`
 	BaseSHA    string    `json:"base_sha"` // the commit the base branch stood on when the pull request was read
+	Title      string    `json:"title"`
+	Body       string    `json:"body"`
 	URL        string    `json:"url"`
 	Comments   []Comment `json:"comments"`
 	Reviews    []Review  `json:"reviews"`
@@ -63,6 +67,8 @@ func (c *Client) PullRequest(ctx context.Context, repo string, number int) (Pull
 		State   string `json:"state"`
 		Merged  bool   `json:"merged"`
 		Merge   string `json:"merge_commit_sha"`
+		Title   string `json:"title"`
+		Body    string `json:"body"`
 		HTMLURL string `json:"html_url"`
 		Head    struct {
 			Ref string `json:"ref"`
@@ -82,6 +88,7 @@ func (c *Client) PullRequest(ctx context.Context, repo string, number int) (Pull
 	pr := PullRequest{
 		Number: raw.Number, State: raw.State, Merged: raw.Merged, MergeSHA: raw.Merge,
 		HeadBranch: raw.Head.Ref, HeadSHA: raw.Head.SHA, BaseBranch: raw.Base.Ref, BaseSHA: raw.Base.SHA, URL: raw.HTMLURL,
+		Title: raw.Title, Body: raw.Body,
 	}
 
 	if err := c.forEachPage(ctx, prefix+"/issues/"+numberPath+"/comments", nil, "", func(item json.RawMessage) error {
