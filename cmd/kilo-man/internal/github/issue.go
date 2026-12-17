@@ -31,20 +31,22 @@ var ErrUnavailable = errors.New("GitHub недоступен")
 var ErrUnverifiable = errors.New("ответ GitHub не позволяет проверить")
 
 // Issue is one prepared issue with the identity SQLite uses. State is open or closed as
-// GitHub answers it, Author the login of the account that created the issue; both are empty
-// when the answer carries neither. UpdatedAt is the time GitHub names for the last change
-// of the issue, zero when the answer names none; it is not printed by the commands. The
+// GitHub answers it, StateReason the reason GitHub names for the state of a closed issue —
+// completed or not_planned —, and Author the login of the account that created the issue; the
+// three are empty when the answer carries none. UpdatedAt is the time GitHub names for the last
+// change of the issue, zero when the answer names none; it is not printed by the commands. The
 // items of the lists of issues name no repository.
 type Issue struct {
-	RepoID    string    `json:"repo_id"`
-	IssueID   string    `json:"issue_id"`
-	Number    int       `json:"number"`
-	Title     string    `json:"title"`
-	Body      string    `json:"body"`
-	URL       string    `json:"url"`
-	State     string    `json:"state"`
-	Author    string    `json:"author"`
-	UpdatedAt time.Time `json:"-"`
+	RepoID      string    `json:"repo_id"`
+	IssueID     string    `json:"issue_id"`
+	Number      int       `json:"number"`
+	Title       string    `json:"title"`
+	Body        string    `json:"body"`
+	URL         string    `json:"url"`
+	State       string    `json:"state"`
+	StateReason string    `json:"state_reason"`
+	Author      string    `json:"author"`
+	UpdatedAt   time.Time `json:"-"`
 }
 
 // Client calls the GitHub REST API.
@@ -118,6 +120,7 @@ type issueShape struct {
 	Body        string          `json:"body"`
 	URL         string          `json:"html_url"`
 	State       string          `json:"state"`
+	StateReason string          `json:"state_reason"`
 	UpdatedAt   string          `json:"updated_at"`
 	PullRequest json.RawMessage `json:"pull_request"`
 	Repository  struct {
@@ -141,7 +144,7 @@ func readIssue(c *Client, ctx context.Context, path string) (*issueShape, error)
 // names no time, and a time that does not parse makes the answer incomplete.
 func issueOf(raw *issueShape) (Issue, error) {
 	issue := Issue{IssueID: raw.ID, Number: raw.Number, Title: raw.Title, Body: raw.Body, URL: raw.URL,
-		State: raw.State, Author: raw.User.Login}
+		State: raw.State, StateReason: raw.StateReason, Author: raw.User.Login}
 	if raw.UpdatedAt == "" {
 		return issue, nil
 	}

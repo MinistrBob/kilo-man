@@ -209,21 +209,28 @@ func TestUpdateOfTheM1DatabaseKeepsEveryRecord(t *testing.T) {
 		t.Fatalf("Open() базы M1 error = %v", err)
 	}
 	applied, err := updated.Migrations(ctx)
-	if err != nil || len(applied) != 5 || applied[0].Version != 1 || applied[1].Version != 2 ||
-		applied[2].Version != 3 || applied[3].Version != 4 || applied[4].Version != 5 || applied[0].AppliedAt.IsZero() ||
-		applied[1].AppliedAt.IsZero() || applied[2].AppliedAt.IsZero() || applied[3].AppliedAt.IsZero() ||
-		applied[4].AppliedAt.IsZero() {
-		t.Errorf("Migrations() после обновления = %+v, %v; want версии 1, 2, 3, 4 и 5 со временем применения", applied, err)
+	if err != nil || len(applied) != 6 {
+		t.Fatalf("Migrations() после обновления = %+v, %v; want версии с 1 по 6", applied, err)
+	}
+	for i, change := range migrations {
+		if applied[i].Version != change.version || applied[i].AppliedAt.IsZero() {
+			t.Errorf("Migrations()[%d] после обновления = %+v; want версия %d со временем применения", i, applied[i], change.version)
+		}
 	}
 	if !reflect.DeepEqual(dump(t, path, m1Tables), before) {
 		t.Errorf("после обновления записи M1 изменились")
 	}
 	assertTheM1RecordsRead(t, updated)
-	var projects, notices int
+	var projects, notices, closures int
 	if err := updated.db.QueryRowContext(ctx, `SELECT
-		(SELECT count(*) FROM projects), (SELECT count(*) FROM notices)`).Scan(&projects, &notices); err != nil ||
-		projects != 0 || notices != 0 {
-		t.Errorf("проекты после обновления = %d, обращения = %d, %v; want пустые таблицы", projects, notices, err)
+		(SELECT count(*) FROM projects), (SELECT count(*) FROM notices), (SELECT count(*) FROM issue_closures)`).
+		Scan(&projects, &notices, &closures); err != nil || projects != 0 || notices != 0 || closures != 0 {
+		t.Errorf("проекты после обновления = %d, обращения = %d, закрытия = %d, %v; want пустые таблицы",
+			projects, notices, closures, err)
+	}
+	// Миграция 6 даёт обновленной базе запись закрытия issue: попытка M1 в done получает её.
+	if err := updated.ResultConfirmed(ctx, 1, "dddd0000", time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("ResultConfirmed() после обновления error = %v", err)
 	}
 	// Миграция 3 даёт обновленной базе ожидание решения: обращение, событие доставки и решение.
 	wait, created, err := updated.WaitForDecision(ctx, Notice{RepoID: "R_kgDOB", Kind: "exception", Object: "issue 12",
@@ -250,6 +257,11 @@ func TestUpdateOfTheM1DatabaseKeepsEveryRecord(t *testing.T) {
 	repeated, err := again.Migrations(ctx)
 	if err != nil || !reflect.DeepEqual(repeated, applied) {
 		t.Errorf("Migrations() после повторного открытия = %+v, %v; want %+v", repeated, err, applied)
+	}
+	if kept, err := again.Closure(ctx, 1); err != nil || kept.AttemptID != 1 || kept.MergeSHA != "dddd0000" ||
+		kept.ResultAt.IsZero() || !kept.AskedAt.IsZero() || kept.EventID != "" {
+		t.Errorf("Closure(1) после повторного открытия = %+v, %v; want запись результата попытки M1 без запроса и события",
+			kept, err)
 	}
 	if !reflect.DeepEqual(dump(t, path, m1Tables), before) {
 		t.Errorf("после повторного открытия записи M1 изменились")

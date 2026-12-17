@@ -10,7 +10,8 @@ import (
 	"time"
 )
 
-// Kinds of the events of an issue the poll of the ready label reads.
+// Kinds of the events of an issue the poll of the ready label reads, and of the closing of an
+// issue the dispatcher confirms.
 const (
 	// EventLabeled is the event of a label put on the issue.
 	EventLabeled = "labeled"
@@ -20,6 +21,10 @@ const (
 	EventBlockedByAdded = "blocked_by_added"
 	// EventBlockedByRemoved is the event of a predecessor taken off the issue.
 	EventBlockedByRemoved = "blocked_by_removed"
+	// EventClosed is the event of the issue closed.
+	EventClosed = "closed"
+	// EventReopened is the event of a closed issue opened again.
+	EventReopened = "reopened"
 )
 
 // Event is one event of the history of an issue as GitHub keeps it. ID identifies it, Kind

@@ -75,6 +75,18 @@ type fakeGitHub struct {
 	commentReads   int
 	issueLabels    []string
 	issueLabelsErr error
+	// events is the history of the issue of the task and commits the messages of the commits of
+	// the pull request; closes are the requests to close the issue of the task, and closeErr
+	// refuses them — of the kind ErrCloseUnknown it stands for a lost answer, and the issue is
+	// closed all the same. issueReads counts the readings of the issue.
+	events     []github.Event
+	commits    []string
+	closes     []closeAsk
+	closeErr   error
+	issueReads int
+	// closeUnreached makes the request of the closing fail before GitHub gets it: the answer is
+	// unknown and the issue stays open.
+	closeUnreached bool
 }
 
 // Comments answers the discussion of the issue of the task.
@@ -133,10 +145,39 @@ func (f *fakeGitHub) BranchHead(ctx context.Context, repo, branch string) (strin
 }
 
 func (f *fakeGitHub) Issue(ctx context.Context, repo string, number int) (github.Issue, error) {
+	f.issueReads++
 	if f.issueErr != nil {
 		return github.Issue{}, f.issueErr
 	}
 	return f.issue, nil
+}
+
+// IssueEvents answers the history of the issue of the task.
+func (f *fakeGitHub) IssueEvents(context.Context, string, int) ([]github.Event, error) {
+	return f.events, nil
+}
+
+// PullRequestCommits answers the messages of the commits of the pull request.
+func (f *fakeGitHub) PullRequestCommits(context.Context, string, int) ([]string, error) {
+	return f.commits, nil
+}
+
+// CloseIssue records the request and closes the issue of the task as GitHub does — the state
+// closed as completed and the event of the closing in the history of the issue —, unless
+// closeErr refuses it; a closeErr of the kind ErrCloseUnknown stands for a lost answer, and the
+// issue is closed all the same — unless closeUnreached says the request never reached GitHub.
+func (f *fakeGitHub) CloseIssue(ctx context.Context, repo string, number int) error {
+	if f.trace != nil {
+		*f.trace = append(*f.trace, "github: close issue")
+	}
+	f.closes = append(f.closes, closeAsk{repo: repo, number: number})
+	if lost := errors.Is(f.closeErr, github.ErrCloseUnknown); f.closeErr != nil && !lost {
+		return f.closeErr
+	}
+	if !f.closeUnreached {
+		f.closed(coordinator, github.IssueCompleted, time.Now())
+	}
+	return f.closeErr
 }
 
 func (f *fakeGitHub) RequiredChecks(ctx context.Context, key github.CIKey, required []github.Required) (github.CI, error) {
@@ -506,10 +547,17 @@ func TestFirstAssignmentMessageNamesIssueSpecAndWorkplace(t *testing.T) {
 		"git rev-parse --show-toplevel",
 		"git branch --show-current",
 		"До первой правки сверь",
+		// Ссылка на задачу нейтральная: строка решения без ключевого слова закрытия, и задание
+		// запрещает такие ссылки — само оно их не несёт.
+		"«Задача: #11»",
+		"Ссылки закрытия в заголовке, описании и сообщениях коммитов PR запрещены",
 	} {
 		if !strings.Contains(got.Message, want) {
 			t.Errorf("сообщение не содержит %q:\n%s", want, got.Message)
 		}
+	}
+	if links := closingLink.FindAllString(got.Message, -1); len(links) != 0 {
+		t.Errorf("задание несёт ссылки закрытия %q; want ни одной: задача завершается после закрытия issue КМ", links)
 	}
 	if !filepath.IsAbs(f.config.Worktree) {
 		t.Errorf("путь worktree %q не абсолютный", f.config.Worktree)

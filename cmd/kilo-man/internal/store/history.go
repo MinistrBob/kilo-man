@@ -32,8 +32,15 @@ const (
 	// StageTargetCI means the pull request is merged and the required checks of the push to the
 	// working branch are observed on the commit of the merge until they complete.
 	StageTargetCI = "target-ci"
-	// StageDone means the required checks of the push to the working branch passed on the commit
-	// of the merge: the result of the task is confirmed in the working branch.
+	// StageClosing means the required checks of the push to the working branch passed on the
+	// commit of the merge: the result of the task is confirmed in the working branch, and the
+	// attempt waits until the issue of the task is confirmed closed after the result — by the
+	// event of its closing. By the flag human.close_issue of the policy of the project the
+	// coordinator closes the issue itself, once, or closes nothing and waits for a human.
+	StageClosing = "closing"
+	// StageDone means the issue of the task is confirmed closed by an event of GitHub that came
+	// after its result was confirmed in the working branch: the task is complete, and the tasks
+	// that need its result may start.
 	StageDone = "done"
 	// StageNeedsHuman means the task waits for a human decision; nothing is issued.
 	StageNeedsHuman = "needs-human"

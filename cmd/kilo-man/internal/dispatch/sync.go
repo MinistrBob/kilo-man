@@ -73,6 +73,17 @@ func (g *syncedGitHub) PullRequestFiles(ctx context.Context, repo string, number
 	return files, err
 }
 
+// PullRequestCommits reads the messages of the commits with the marks of the sync.
+func (g *syncedGitHub) PullRequestCommits(ctx context.Context, repo string, number int) ([]string, error) {
+	var messages []string
+	err := g.around(ctx, func() error {
+		var err error
+		messages, err = g.GitHub.PullRequestCommits(ctx, repo, number)
+		return err
+	})
+	return messages, err
+}
+
 // BranchHead reads the commit of the branch with the marks of the sync.
 func (g *syncedGitHub) BranchHead(ctx context.Context, repo, branch string) (string, error) {
 	var head string
@@ -95,6 +106,17 @@ func (g *syncedGitHub) Issue(ctx context.Context, repo string, number int) (gith
 	return issue, err
 }
 
+// IssueEvents reads the history of the issue with the marks of the sync.
+func (g *syncedGitHub) IssueEvents(ctx context.Context, repo string, number int) ([]github.Event, error) {
+	var events []github.Event
+	err := g.around(ctx, func() error {
+		var err error
+		events, err = g.GitHub.IssueEvents(ctx, repo, number)
+		return err
+	})
+	return events, err
+}
+
 // RequiredChecks reads the checks with the marks of the sync.
 func (g *syncedGitHub) RequiredChecks(ctx context.Context, key github.CIKey, required []github.Required) (github.CI, error) {
 	var ci github.CI
@@ -115,6 +137,11 @@ func (g *syncedGitHub) Merge(ctx context.Context, repo string, number int, expec
 		return err
 	})
 	return merge, err
+}
+
+// CloseIssue asks for the closing of the issue with the marks of the sync.
+func (g *syncedGitHub) CloseIssue(ctx context.Context, repo string, number int) error {
+	return g.around(ctx, func() error { return g.GitHub.CloseIssue(ctx, repo, number) })
 }
 
 // AddLabels sets the labels with the marks of the sync.

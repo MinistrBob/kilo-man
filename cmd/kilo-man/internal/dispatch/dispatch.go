@@ -38,10 +38,13 @@ type GitHub interface {
 	PullRequest(ctx context.Context, repo string, number int) (github.PullRequest, error)
 	PullRequestByHead(ctx context.Context, repo, head, base string) (github.PullRequest, error)
 	PullRequestFiles(ctx context.Context, repo string, number int) ([]github.File, error)
+	PullRequestCommits(ctx context.Context, repo string, number int) ([]string, error)
 	BranchHead(ctx context.Context, repo string, branch string) (string, error)
 	Issue(ctx context.Context, repo string, number int) (github.Issue, error)
+	IssueEvents(ctx context.Context, repo string, number int) ([]github.Event, error)
 	RequiredChecks(ctx context.Context, key github.CIKey, required []github.Required) (github.CI, error)
 	Merge(ctx context.Context, repo string, number int, expectedHead, method string) (string, error)
+	CloseIssue(ctx context.Context, repo string, number int) error
 	AddLabels(ctx context.Context, repo string, issue int, labels []string) error
 	RemoveLabels(ctx context.Context, repo string, issue int, labels []string) error
 	Comments(ctx context.Context, repo string, number int) ([]github.Comment, error)
@@ -220,6 +223,10 @@ func (d *Dispatcher) step(ctx context.Context, taskID int64) (Result, error) {
 	case store.StageTargetCI:
 		// The wait for the checks of the push to the working branch goes on, as after a restart.
 		result, err := d.targetCI(ctx, attempt, nil)
+		return result.Result, err
+	case store.StageClosing:
+		// The result is confirmed: the closing of the issue is read again, as after a restart.
+		result, err := d.closing(ctx, attempt, nil)
 		return result.Result, err
 	}
 	return Result{}, fmt.Errorf("попытка %d: неизвестная стадия %q", attempt.ID, attempt.Stage)

@@ -87,6 +87,14 @@ func TestPullRequest(t *testing.T) {
 			want: PullRequest{Number: 7, State: "open", HeadBranch: "feature/8-pr-ci-state", HeadSHA: "bbbb0000", BaseBranch: "develop", BaseSHA: "cccc0000", URL: "https://github.com/example/tp/pull/7"},
 		},
 		{
+			// The title and the description come with the pull request: the admission reads
+			// them for a reference that would close an issue at the merge.
+			name: "title and description", pullBody: `{"number":7,"state":"open","html_url":"u","title":"M2-10: закрытие issue","body":"Задача: #11","head":{"ref":"feature/11-close","sha":"bbbb0000"},"base":{"ref":"develop"}}`,
+			commentsBody: `[]`, reviewsBody: `[]`, wantPaths: readAll,
+			want: PullRequest{Number: 7, State: "open", HeadBranch: "feature/11-close", HeadSHA: "bbbb0000", BaseBranch: "develop",
+				URL: "u", Title: "M2-10: закрытие issue", Body: "Задача: #11"},
+		},
+		{
 			name: "merged pull request", pullBody: `{"number":7,"state":"closed","merged":true,"html_url":"u","head":{"ref":"feature/8-pr-ci-state","sha":"bbbb0000"},"base":{"ref":"develop"}}`, commentsBody: `[]`, reviewsBody: `[]`, wantPaths: readAll,
 			want: PullRequest{Number: 7, State: "closed", Merged: true, HeadBranch: "feature/8-pr-ci-state", HeadSHA: "bbbb0000", BaseBranch: "develop", URL: "u"},
 		},

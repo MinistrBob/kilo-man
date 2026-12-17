@@ -1177,19 +1177,21 @@ func policyOf(project store.Project) (policy.Policy, error) {
 const retryPause = time.Minute
 
 // exceptionOf is what the commands of the dispatcher take from the policy of the registered
-// project for an exception of the task and for the approvals of the merge: the flags
-// human.exception, human.pr and human.protected — off means the coordinator decides by its rule
-// instead of waiting for the human —, the changes of the gates the policy lists for the
-// coordinator, the version of the policy and who decides for the project. An installation
-// without a policy gets nil: there the attempt goes to the human as in M1, the merge waits for
-// no approval and every change of the gates holds the merge.
+// project for an exception of the task, for the approvals of the merge and for the closing of
+// the issue: the flags human.exception, human.pr, human.protected and human.close_issue — off
+// means the coordinator decides by its rule instead of waiting for the human —, the changes of
+// the gates the policy lists for the coordinator, the version of the policy and who decides for
+// the project. An installation without a policy gets nil: there the attempt goes to the human
+// as in M1, the merge waits for no approval, every change of the gates holds the merge and the
+// operator closes the issue.
 func exceptionOf(settings *policy.Policy) *dispatch.Exception {
 	if settings == nil {
 		return nil
 	}
 	return &dispatch.Exception{Human: settings.WaitsForTheHuman(policy.FlagException),
 		AutoMerge: !settings.WaitsForTheHuman(policy.FlagPR), AutoGates: !settings.WaitsForTheHuman(policy.FlagProtected),
-		Gates: settings.Gates, Version: settings.Version, Deciders: *settings}
+		AutoClose: !settings.WaitsForTheHuman(policy.FlagCloseIssue), Gates: settings.Gates,
+		Version: settings.Version, Deciders: *settings}
 }
 
 // gateRuleOf is what the admission of the merge takes from the policy of the registered project

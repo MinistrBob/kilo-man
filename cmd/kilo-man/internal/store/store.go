@@ -832,10 +832,11 @@ func scanAttempt(row scanner) (Attempt, error) {
 	return attempt, err
 }
 
-// Confirmed reports whether the result of the task is confirmed in the working branch: its
-// active attempt keeps the commit of the merge and reached the stage done, where the checks of
-// the push to the working branch passed on that commit. Until then the tasks that need the
-// result wait; a task without an active attempt has no confirmed result either.
+// Confirmed reports whether the result of the task is confirmed in the working branch and its
+// issue is confirmed closed: its active attempt keeps the commit of the merge and reached the
+// stage done, where the closing of the issue is confirmed by an event of GitHub that came after
+// the result. Until then the tasks that need the result wait; a task without an active attempt
+// has no confirmed result either.
 func (s *Store) Confirmed(ctx context.Context, taskID int64) (bool, error) {
 	attempt, err := s.ActiveAttempt(ctx, taskID)
 	if errors.Is(err, ErrNotFound) {

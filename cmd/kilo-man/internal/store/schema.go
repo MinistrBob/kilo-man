@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 // the inputs of the poll of the ready label with the decision of the last poll; version 3 keeps
 // the notices of the wait for a human decision, their delivery events and the decisions;
 // version 4 keeps the repeats of an action of an attempt that failed because GitHub was
-// unavailable; version 5 gives a notice the cause of the answer that was not taken.
+// unavailable; version 5 gives a notice the cause of the answer that was not taken; version 6
+// keeps the closing of the issue of an attempt after its result was confirmed.
 var migrations = []struct {
 	version int
 	apply   func(tx *sql.Tx) error
@@ -56,6 +57,10 @@ var migrations = []struct {
 			return nil
 		}
 		_, err := tx.Exec(`ALTER TABLE notices ADD COLUMN refusal TEXT NOT NULL DEFAULT ''`)
+		return err
+	}},
+	{version: 6, apply: func(tx *sql.Tx) error {
+		_, err := tx.Exec(closureSchema)
 		return err
 	}},
 }

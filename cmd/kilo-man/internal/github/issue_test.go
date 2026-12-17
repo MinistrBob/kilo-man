@@ -27,6 +27,20 @@ func TestIssue(t *testing.T) {
 			want: Issue{RepoID: "R_kgDOB", IssueID: "I_kwD", Number: 7, Title: "M1-11", Body: "Подключить issue",
 				URL: "https://github.com/example/tp/issues/7", State: "open", Author: "MinistrBob"},
 		},
+		{
+			// The reason of the state tells a closed issue that was done from one that was
+			// cancelled: the closing of an issue is confirmed by the first alone.
+			name: "closed as completed", repo: "example/tp", issue: 7, repositoryBody: repositoryJSON,
+			issueBody: `{"id":456,"node_id":"I_kwD","number":7,"title":"M1-11","html_url":"https://github.com/example/tp/issues/7","state":"closed","state_reason":"completed","user":{"login":"MinistrBob"}}`,
+			want: Issue{RepoID: "R_kgDOB", IssueID: "I_kwD", Number: 7, Title: "M1-11",
+				URL: "https://github.com/example/tp/issues/7", State: "closed", StateReason: "completed", Author: "MinistrBob"},
+		},
+		{
+			name: "closed as not planned", repo: "example/tp", issue: 7, repositoryBody: repositoryJSON,
+			issueBody: `{"id":456,"node_id":"I_kwD","number":7,"title":"M1-11","html_url":"https://github.com/example/tp/issues/7","state":"closed","state_reason":"not_planned"}`,
+			want: Issue{RepoID: "R_kgDOB", IssueID: "I_kwD", Number: 7, Title: "M1-11",
+				URL: "https://github.com/example/tp/issues/7", State: "closed", StateReason: "not_planned"},
+		},
 		{name: "repository missing", repo: "example/tp", issue: 7, repositoryStatus: http.StatusNotFound, wantErr: ErrNotFound},
 		{name: "issue missing", repo: "example/tp", issue: 7, repositoryBody: repositoryJSON, issueStatus: http.StatusNotFound, wantErr: ErrNotFound},
 		{name: "number is pull request", repo: "example/tp", issue: 7, repositoryBody: repositoryJSON, issueBody: pullJSON, wantErr: ErrNotFound},

@@ -31,6 +31,10 @@ const TargetCIWait = "Ожидание CI в "
 // push to the working branch did not pass on the commit of the merge.
 const TargetCIFailed = "CI целевой ветки на "
 
+// TargetCIClosed is the lead of the reason of the wait for the human when the issue of the task
+// turned out closed before the checks of the push to the working branch passed.
+const TargetCIClosed = "issue закрыта до подтверждения результата"
+
 // ErrNotReviewed means a merge step was asked for an attempt that does not wait for the merge.
 var ErrNotReviewed = errors.New("мерж запрашивается после ревью или в ожидании CI целевой ветки")
 
@@ -58,11 +62,12 @@ type MergeResult struct {
 // next step repeats the admission and the request. An outcome that is not known is journalled
 // as such, and the next step reads the pull request before anything is asked again: a merged
 // one gives M without a second request, an open one is admitted and asked again. An attempt in
-// target-ci only observes the checks: a success completes the task with the stage done, a
-// failure is an exception of the task, a cancelled run keeps the wait. The stages needs-human,
-// unsuccessful and done return the saved state; any other stage is ErrNotReviewed. A step that
-// fails leaves the attempt where it stood; a failure because GitHub is unavailable is repeated
-// with a limit, and at the limit the attempt goes the way of an exception.
+// target-ci only observes the checks: a success confirms the result and goes on with the closing
+// of the issue of the task in the same step (closing), a failure is an exception of the task, a
+// cancelled run keeps the wait. An attempt in closing steps the closing once more. The stages
+// needs-human, unsuccessful and done return the saved state; any other stage is ErrNotReviewed.
+// A step that fails leaves the attempt where it stood; a failure because GitHub is unavailable
+// is repeated with a limit, and at the limit the attempt goes the way of an exception.
 func (d *Dispatcher) Merge(ctx context.Context, taskID int64) (MergeResult, error) {
 	var merged MergeResult
 	result, err := d.retried(ctx, taskID, func() (Result, error) {
@@ -89,6 +94,8 @@ func (d *Dispatcher) merge(ctx context.Context, taskID int64) (MergeResult, erro
 	switch attempt.Stage {
 	case store.StageTargetCI:
 		return d.targetCI(ctx, attempt, nil)
+	case store.StageClosing:
+		return d.closing(ctx, attempt, nil)
 	case store.StageReviewed:
 		return d.mergePull(ctx, attempt)
 	case store.StageNeedsHuman, store.StageUnsuccessful, store.StageDone:
@@ -257,8 +264,10 @@ func (d *Dispatcher) mergeHeld(ctx context.Context, attempt store.Attempt, decis
 
 // targetCI observes the required checks of the push to the working branch on the commit of the
 // merge M. Checks that are missing, queued, running or cancelled keep the wait, since a new
-// run decides; a success completes the task with the stage done; a failure sends the attempt
-// to the human, since the next issue waits for the result of this one in the working branch.
+// run decides; a success confirms the result and goes on with the closing of the issue of the
+// task (resultConfirmed); a failure sends the attempt to the human, since the next issue waits
+// for the result of this one in the working branch. An issue closed while the checks do not
+// pass yet was closed too early, and goes to the human as well.
 func (d *Dispatcher) targetCI(ctx context.Context, attempt store.Attempt, decision *Decision) (MergeResult, error) {
 	pull, err := d.store.PullRequest(ctx, attempt.ID)
 	if err != nil {
@@ -286,12 +295,24 @@ func (d *Dispatcher) targetCI(ctx context.Context, attempt store.Attempt, decisi
 		return done, err
 	}
 	if ci.State == github.CISuccess {
-		reason := fmt.Sprintf("CI целевой ветки в %s на %s успешен: задача выполнена", d.config.Base, attempt.MergeSHA)
-		if _, err := d.setStage(ctx, attempt, store.StageDone, reason, store.Call{}); err != nil {
-			return MergeResult{}, err
-		}
-		done.Result = Result{Stage: store.StageDone, Reason: reason, SHA: attempt.SHA}
-		return done, nil
+		return d.resultConfirmed(ctx, attempt, ci, decision)
+	}
+	task, err := d.store.TaskByID(ctx, attempt.TaskID)
+	if err != nil {
+		return MergeResult{}, err
+	}
+	// An issue closed while the result does not stand yet was closed too early — by a reference
+	// of closing at the merge, or by a human by hand: the task is not complete before the result
+	// is confirmed, so the closing goes to the human now, not when the checks complete.
+	issue, err := d.github.Issue(ctx, d.config.Repo, task.Number)
+	if err != nil {
+		return MergeResult{}, err
+	}
+	if issue.State == github.IssueStateClosed {
+		reason := fmt.Sprintf("%s: issue #%d закрыта, а %s%s на %s ещё не успешен; откройте issue и закройте её после "+
+			"результата либо прекратите задачу", TargetCIClosed, task.Number, TargetCIWait, d.config.Base, attempt.MergeSHA)
+		done.Result, err = d.needsHuman(ctx, attempt, store.Call{}, reason)
+		return done, err
 	}
 	var open []string
 	for _, check := range ci.Checks {

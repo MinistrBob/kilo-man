@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
@@ -428,7 +429,7 @@ func TestTargetChecksCompleteTheTaskOnlyWhenTheyPass(t *testing.T) {
 		}
 	})
 
-	t.Run("success completes the task", func(t *testing.T) {
+	t.Run("success confirms the result and waits for the closing of the issue", func(t *testing.T) {
 		f := newFixture(t, 0)
 		ctx := context.Background()
 		f.merged()
@@ -436,30 +437,64 @@ func TestTargetChecksCompleteTheTaskOnlyWhenTheyPass(t *testing.T) {
 		count := len(events(t, f))
 
 		result := f.merge()
-		const reason = "CI целевой ветки в " + base + " на " + mergeM + " успешен: задача выполнена"
-		if result.Stage != store.StageDone || result.Merge != mergeM || result.SHA != headB || result.Reason != reason {
-			t.Errorf("Merge() = %+v; want %s с причиной %q", result, store.StageDone, reason)
+		const confirmed = ResultConfirmed + "CI целевой ветки в " + base + " на " + mergeM + " успешен"
+		if result.Stage != store.StageClosing || result.Merge != mergeM || result.SHA != headB || result.Reason != confirmed ||
+			!strings.Contains(result.Cause, "issue #11 ещё не закрыта") {
+			t.Errorf("Merge() = %+v; want %s с причиной %q: задача не выполнена, пока issue не закрыта после результата",
+				result, store.StageClosing, confirmed)
 		}
-		f.expectStage(store.StageDone, headB, "успешен")
-		if last := lastEvent(t, f); len(events(t, f)) != count+1 || last.Stage != store.StageDone ||
-			last.Reason != reason || last.CallID != 0 {
-			t.Errorf("журнал = %d записей (было %d), последняя %+v; want одна запись о выполнении",
+		f.expectStage(store.StageClosing, headB, "успешен")
+		if last := lastEvent(t, f); len(events(t, f)) != count+1 || last.Stage != store.StageClosing ||
+			last.Reason != confirmed || last.CallID != 0 {
+			t.Errorf("журнал = %d записей (было %d), последняя %+v; want одна запись о подтверждённом результате",
 				len(events(t, f)), count, last)
 		}
 		if check := checkOn(t, f, mergeM); check.Event != github.EventPush || check.State != github.CISuccess {
 			t.Errorf("наблюдение на %s = %+v; want успешный push", mergeM, check)
 		}
+		// Результат подтверждён, но задача не выполнена: зависимые задачи ждут закрытия issue.
+		if confirmed, err := f.st.Confirmed(ctx, f.task.ID); err != nil || confirmed {
+			t.Errorf("Confirmed() после успеха CI целевой ветки = %v, %v; want false: issue ещё не закрыта",
+				confirmed, err)
+		}
+		// Без политики КМ ничего не закрывает: issue закрывает оператор, как в M1.
+		if len(f.gh.merges) != 1 || len(f.gh.labeled) != 0 || len(f.gh.closes) != 0 {
+			t.Errorf("запросов мержа %d, меток %d, запросов закрытия %d; want один запрос мержа, без меток и без закрытия",
+				len(f.gh.merges), len(f.gh.labeled), len(f.gh.closes))
+		}
+		// Повторный шаг в closing читает GitHub и ждёт дальше.
+		if again := f.merge(); !sameMerge(again, result) || again.Cause == "" || len(events(t, f)) != count+1 ||
+			len(f.gh.closes) != 0 {
+			t.Errorf("повторный Merge() = %+v, записей %d, запросов закрытия %d; want то же ожидание без новой записи",
+				again, len(events(t, f)), len(f.gh.closes))
+		}
+
+		// Оператор закрыл issue после результата: задача выполнена, повторные шаги возвращают
+		// сохранённое состояние.
+		f.gh.closed("MinistrBob", github.IssueCompleted, time.Now().Add(time.Minute))
+		done := f.merge()
+		const closed = "issue #11 закрыта после результата на " + mergeM + ": событие CE_1 в "
+		if done.Stage != store.StageDone || done.Merge != mergeM || done.SHA != headB ||
+			!strings.HasPrefix(done.Reason, closed) || !strings.HasSuffix(done.Reason, "(учётная запись MinistrBob) — задача выполнена") {
+			t.Errorf("Merge() после закрытия issue = %+v; want %s с причиной с %q", done, store.StageDone, closed)
+		}
+		f.expectStage(store.StageDone, headB, "задача выполнена")
+		if last := lastEvent(t, f); len(events(t, f)) != count+2 || last.Stage != store.StageDone || last.CallID != 0 {
+			t.Errorf("журнал = %d записей (было %d), последняя %+v; want одна запись о выполнении",
+				len(events(t, f)), count, last)
+		}
+		if closure, err := f.st.Closure(ctx, f.attempt.ID); err != nil || closure.MergeSHA != mergeM || closure.ResultAt.IsZero() ||
+			closure.EventID != "CE_1" || closure.ClosedBy != "MinistrBob" || !closure.AskedAt.IsZero() {
+			t.Errorf("Closure() = %+v, %v; want результат на %s, событие CE_1 от MinistrBob и ни одного запроса КМ",
+				closure, err, mergeM)
+		}
 		if confirmed, err := f.st.Confirmed(ctx, f.task.ID); err != nil || !confirmed {
-			t.Errorf("Confirmed() после успеха CI целевой ветки = %v, %v; want true", confirmed, err)
+			t.Errorf("Confirmed() после закрытия issue = %v, %v; want true", confirmed, err)
 		}
-		if len(f.gh.merges) != 1 || len(f.gh.labeled) != 0 {
-			t.Errorf("запросов мержа %d, меток %d; want один запрос и без меток", len(f.gh.merges), len(f.gh.labeled))
+		if again := f.merge(); again != done {
+			t.Errorf("повторный Merge() = %+v; want %+v", again, done)
 		}
-		// Повторные шаги в done возвращают сохранённое состояние.
-		if again := f.merge(); again != result {
-			t.Errorf("повторный Merge() = %+v; want %+v", again, result)
-		}
-		if got := f.step(); got.Stage != store.StageDone || got.Reason != reason || len(events(t, f)) != count+1 {
+		if got := f.step(); got.Stage != store.StageDone || got.Reason != done.Reason || len(events(t, f)) != count+2 {
 			t.Errorf("Step() в done = %+v; want сохранённые стадия и причина без новой записи", got)
 		}
 	})
@@ -561,14 +596,35 @@ func TestRestartContinuesTheWaitForTheTargetChecksWithoutASecondRequest(t *testi
 		}
 	}
 
-	// Обязательные проверки push на M прошли: задача выполнена, запроса мержа больше нет.
+	// Обязательные проверки push на M прошли: результат подтверждён, задача ждёт закрытия issue
+	// после результата; запроса мержа больше нет.
 	delete(f.gh.ci, mergeM)
-	if done := f.step(); done.Stage != store.StageDone || done.SHA != headB || len(f.gh.merges) != 1 {
+	if got := f.step(); got.Stage != store.StageClosing || got.SHA != headB || len(f.gh.merges) != 1 {
 		t.Errorf("Step() после успеха CI целевой ветки = %+v, запросов %d; want %s без повторного запроса",
+			got, len(f.gh.merges), store.StageClosing)
+	}
+	if confirmed, err := f.st.Confirmed(context.Background(), f.task.ID); err != nil || confirmed {
+		t.Errorf("Confirmed() до закрытия issue = %v, %v; want false: закрытие ещё не подтверждено", confirmed, err)
+	}
+
+	// Оператор закрыл issue после результата, затем КМ перезапущен: запись результата переживает
+	// перезапуск, и первый же шаг сверяет закрытие с GitHub и завершает задачу.
+	f.gh.closed("MinistrBob", github.IssueCompleted, time.Now().Add(time.Minute))
+	f.restart()
+	f.expectStage(store.StageClosing, headB, "результат подтверждён")
+	done := f.step()
+	if done.Stage != store.StageDone || done.SHA != headB || len(f.gh.merges) != 1 ||
+		len(f.gh.closes) != 0 || !strings.HasPrefix(done.Reason, "issue #11 закрыта после результата на "+mergeM+": событие CE_1") {
+		t.Errorf("Step() после перезапуска = %+v, запросов %d; want %s по событию закрытия без повторного запроса",
 			done, len(f.gh.merges), store.StageDone)
 	}
 	if confirmed, err := f.st.Confirmed(context.Background(), f.task.ID); err != nil || !confirmed {
 		t.Errorf("Confirmed() = %v, %v; want true", confirmed, err)
+	}
+	// Повторный перезапуск в done ничего не читает и не меняет.
+	f.restart()
+	if again := f.step(); again.Stage != store.StageDone || again.Reason != done.Reason || len(f.gh.closes) != 0 {
+		t.Errorf("Step() в done после перезапуска = %+v; want сохранённое состояние", again)
 	}
 }
 
