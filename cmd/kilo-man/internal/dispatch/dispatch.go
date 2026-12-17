@@ -224,6 +224,10 @@ func (d *Dispatcher) step(ctx context.Context, taskID int64) (Result, error) {
 		// The wait for the checks of the push to the working branch goes on, as after a restart.
 		result, err := d.targetCI(ctx, attempt, nil)
 		return result.Result, err
+	case store.StageClosing:
+		// The result is confirmed: the closing of the issue is read again, as after a restart.
+		result, err := d.closing(ctx, attempt, nil)
+		return result.Result, err
 	}
 	return Result{}, fmt.Errorf("попытка %d: неизвестная стадия %q", attempt.ID, attempt.Stage)
 }

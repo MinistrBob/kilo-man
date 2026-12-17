@@ -268,7 +268,8 @@ func (d *Dispatcher) unsuccessful(ctx context.Context, attempt store.Attempt, ca
 // turned off, the pending transition is evaluated anew under the policy that stands now: the
 // coordinator decides by its rule. A notice of an approval of the merge — pr or protected — is
 // read by waitedApproval: the question is about the commit of the pull request, and the answer
-// comes from its discussion.
+// comes from its discussion. A notice of the closing of the issue (close) is read by
+// waitedClosing: the event of the closing in GitHub is the answer.
 func (d *Dispatcher) waited(ctx context.Context, attempt store.Attempt) (Result, error) {
 	saved := Result{Stage: attempt.Stage, Reason: attempt.Reason, SHA: attempt.SHA}
 	if d.config.Exception == nil {
@@ -287,7 +288,12 @@ func (d *Dispatcher) waited(ctx context.Context, attempt store.Attempt) (Result,
 	if latest.ID == 0 {
 		return saved, nil
 	}
-	if latest.Kind != ExceptionKind {
+	switch latest.Kind {
+	case CloseKind:
+		// The closing of the issue is awaited: the event of GitHub answers, not the discussion.
+		return d.waitedClosing(ctx, attempt, latest, saved)
+	case ExceptionKind:
+	default:
 		return d.waitedApproval(ctx, attempt, latest, saved)
 	}
 	switch latest.State {

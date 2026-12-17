@@ -24,7 +24,7 @@ const (
 )
 
 // readKinds are the kinds of the notices the dispatcher reads in the wait for the human.
-var readKinds = []string{ExceptionKind, PRKind, ProtectedKind}
+var readKinds = []string{ExceptionKind, PRKind, ProtectedKind, CloseKind}
 
 // approval reports whether the approval of the owner stands for the commit: the latest notice of
 // the kind about the pull request of the attempt was resolved by approve on this commit, under
@@ -232,6 +232,8 @@ func (d *Dispatcher) coordinatorDecides(kind string) bool {
 		return d.config.Exception.AutoMerge
 	case ProtectedKind:
 		return d.config.Exception.AutoGates
+	case CloseKind:
+		return d.config.Exception.AutoClose
 	}
 	return false
 }

@@ -82,7 +82,10 @@ func reviewedProject(t *testing.T, root string) (string, int64) {
 // next merge step repeats the admission and sends the request with the approved HEAD alone. The
 // eighth criterion of the admission: over the whole flow GitHub gets no request by a path able to
 // start the deployment to production — a reference, a tag or a release —, and the only writes
-// are the label of the wait on and off and the merge of the pull request. A pull request based
+// are the label of the wait on and off and the merge of the pull request. After the merge the
+// checks of the push to the working branch pass, and the task waits for the owner to close its
+// issue (human.close_issue on): the label and the notice again, no request of the closing, and
+// the event of the closing completes the task. A pull request based
 // on the release branch is held and never merged: the merge into main is not the step's to take.
 func TestRegisteredProjectMergesAfterTheApprovalAndTouchesNoProductionPath(t *testing.T) {
 	var remote struct {
@@ -92,6 +95,7 @@ func TestRegisteredProjectMergesAfterTheApprovalAndTouchesNoProductionPath(t *te
 		answer string // the discussion of the pull request; empty while the owner has not answered
 		base   string
 		files  string // the answer about the changed files of the pull request
+		closed bool   // the owner closed the issue of the task after the result
 	}
 	remote.base = "develop"
 	remote.files = plainFiles
@@ -132,8 +136,21 @@ func TestRegisteredProjectMergesAfterTheApprovalAndTouchesNoProductionPath(t *te
 		case r.URL.Path == "/repos/example/tp/branches/develop":
 			io.WriteString(w, `{"name":"develop","commit":{"sha":"`+policyBase+`"}}`)
 		case r.URL.Path == "/repos/example/tp/issues/11":
-			io.WriteString(w, `{"id":456,"node_id":"I_11","number":11,"title":"Мерж","body":"## Критерии приёмки",`+
-				`"html_url":"https://github.com/example/tp/issues/11"}`)
+			// The state of the issue: open, or closed as completed once the owner closed it.
+			state, reason := "open", ""
+			if remote.closed {
+				state, reason = "closed", `,"state_reason":"completed"`
+			}
+			io.WriteString(w, `{"id":456,"node_id":"I_11","number":11,"title":"Мерж","body":"## Критерии приёмки","state":"`+
+				state+`"`+reason+`,"html_url":"https://github.com/example/tp/issues/11"}`)
+		case r.URL.Path == "/repos/example/tp/issues/11/events":
+			// The history of the issue carries the closing of the owner, after the result.
+			if remote.closed {
+				io.WriteString(w, `[{"node_id":"CE_1","event":"closed","actor":{"login":"MinistrBob"},"created_at":"`+
+					time.Now().Add(time.Hour).UTC().Format(time.RFC3339)+`"}]`)
+				return
+			}
+			io.WriteString(w, `[]`)
 		case r.URL.Path == "/repos/example/tp/actions/runs":
 			switch {
 			case r.URL.Query().Get("event") == "pull_request":
@@ -237,21 +254,43 @@ func TestRegisteredProjectMergesAfterTheApprovalAndTouchesNoProductionPath(t *te
 		}
 		remote.paths = nil
 
-		// Шаг мержа повторяет допуск и отправляет один запрос с одобренным HEAD; CI push прошёл.
-		done := merge(db, task)
-		if done.Stage != store.StageDone || done.SHA != policyHead || done.Merge != policyMerge ||
-			done.Admission == nil || !done.Admission.Admitted {
-			t.Errorf("merge() после одобрения = %+v; want %s с коммитом мержа %s", done, store.StageDone, policyMerge)
+		// Шаг мержа повторяет допуск и отправляет один запрос с одобренным HEAD; CI push прошёл:
+		// результат подтверждён, задача ждёт закрытия issue владельцем (human.close_issue включён) —
+		// метка и обращение вида close, без запроса закрытия.
+		waiting := merge(db, task)
+		if waiting.Stage != store.StageNeedsHuman || waiting.SHA != policyHead || waiting.Merge != policyMerge ||
+			waiting.Admission == nil || !waiting.Admission.Admitted ||
+			!strings.Contains(waiting.Reason, "нужно закрытие issue владельцем (human.close_issue = true, политика ") {
+			t.Errorf("merge() после одобрения = %+v; want needs-human: вопрос о закрытии issue после результата на %s",
+				waiting, policyMerge)
 		}
 		if want := []string{`{"sha":"` + policyHead + `","merge_method":"merge"}`}; !reflect.DeepEqual(remote.merges, want) {
 			t.Errorf("запросы мержа = %q; want %q: ожидаемый HEAD и метод, без обхода правил ветки", remote.merges, want)
 		}
-		if got := writes(); !reflect.DeepEqual(got, []string{"PUT /repos/example/tp/pulls/7/merge"}) {
-			t.Errorf("записи в GitHub за шаг мержа = %q; want только запрос мержа PR", got)
+		if got := writes(); !reflect.DeepEqual(got, []string{"PUT /repos/example/tp/pulls/7/merge",
+			"POST /repos/example/tp/issues/11/labels"}) {
+			t.Errorf("записи в GitHub за шаг мержа = %q; want запрос мержа PR и метка ожидания закрытия", got)
+		}
+		if attempt := attemptOf(t, db, task); attempt.Stage != store.StageNeedsHuman || attempt.MergeSHA != policyMerge {
+			t.Errorf("попытка = %+v; want needs-human с коммитом мержа %s", attempt, policyMerge)
+		}
+		remote.paths = nil
+
+		// Владелец закрывает issue после результата: событие закрытия отвечает на обращение, метка
+		// снята, шаг диспетчера завершает задачу.
+		remote.closed = true
+		done := step(db, task, root)
+		if done.Stage != store.StageDone || done.SHA != policyHead ||
+			!strings.HasPrefix(done.Reason, "issue #11 закрыта после результата на "+policyMerge+": событие CE_1 в ") {
+			t.Errorf("dispatch() после закрытия issue = %+v; want done по событию закрытия", done)
+		}
+		if got := writes(); !reflect.DeepEqual(got, []string{"DELETE /repos/example/tp/issues/11/labels/status:needs-human"}) {
+			t.Errorf("записи в GitHub за шаг закрытия = %q; want только снятие метки", got)
 		}
 		if attempt := attemptOf(t, db, task); attempt.Stage != store.StageDone || attempt.MergeSHA != policyMerge {
 			t.Errorf("попытка = %+v; want %s с коммитом мержа %s", attempt, store.StageDone, policyMerge)
 		}
+		remote.closed = false
 	})
 
 	t.Run("a pull request to the release branch is held", func(t *testing.T) {

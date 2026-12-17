@@ -1204,6 +1204,7 @@ func TestMergeCommand(t *testing.T) {
 		merges []string
 		merged bool
 		push   string // "", running или success
+		closed bool   // оператор закрыл issue после результата
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		remote.paths = append(remote.paths, r.Method+" "+r.URL.RequestURI())
@@ -1237,8 +1238,21 @@ func TestMergeCommand(t *testing.T) {
 		case r.URL.Path == "/repos/example/tp/branches/develop":
 			io.WriteString(w, `{"name":"develop","commit":{"sha":"`+baseHead+`"}}`)
 		case r.URL.Path == "/repos/example/tp/issues/11":
+			// State of the issue: open, or closed as completed once the operator closed it.
+			state, reason := "open", ""
+			if remote.closed {
+				state, reason = "closed", `,"state_reason":"completed"`
+			}
 			io.WriteString(w, `{"id":456,"node_id":"I_11","number":11,"title":"Мерж","body":`+strconv.Quote(issueBody)+
-				`,"html_url":"https://github.com/example/tp/issues/11"}`)
+				`,"state":"`+state+`"`+reason+`,"html_url":"https://github.com/example/tp/issues/11"}`)
+		case r.URL.Path == "/repos/example/tp/issues/11/events":
+			// The history of the issue carries the closing of the operator, after the result.
+			if remote.closed {
+				io.WriteString(w, `[{"node_id":"CE_1","event":"closed","actor":{"login":"MinistrBob"},"created_at":"`+
+					time.Now().Add(time.Hour).UTC().Format(time.RFC3339)+`"}]`)
+				return
+			}
+			io.WriteString(w, `[]`)
 		case r.URL.Path == "/repos/example/tp/actions/runs":
 			switch {
 			case r.URL.Query().Get("event") == "pull_request":
@@ -1414,19 +1428,41 @@ func TestMergeCommand(t *testing.T) {
 		t.Errorf("повторный шаг обратился к PR или отправил запрос: %q; want только CI целевой ветки", remote.paths)
 	}
 
-	// CI push идёт — ожидание; прошёл — задача выполнена, M сохранён в базе.
+	// CI push идёт — ожидание; прошёл — результат подтверждён, а задача ждёт закрытия issue после
+	// результата: без политики её закрывает оператор, и M сохранён в базе.
 	remote.push = "running"
 	if _, result, _, errs = merge(full...); errs != "" || result.Stage != store.StageTargetCI ||
 		!strings.Contains(result.Reason, "in_progress") {
 		t.Errorf("merge() при идущем CI = %+v, stderr = %q; want ожидание с причиной о идущих проверках", result, errs)
 	}
 	remote.push = "success"
-	if _, result, _, errs = merge(full...); errs != "" || result.Stage != store.StageDone || result.Merge != mergeSHA ||
-		result.SHA != head {
-		t.Errorf("merge() после успеха CI = %+v, stderr = %q; want %s с коммитом мержа %s", result, errs, store.StageDone, mergeSHA)
+	if _, result, _, errs = merge(full...); errs != "" || result.Stage != store.StageClosing || result.Merge != mergeSHA ||
+		result.SHA != head || !strings.HasPrefix(result.Reason, "результат подтверждён: CI целевой ветки в develop на "+mergeSHA) ||
+		!strings.Contains(result.Cause, "issue #11 ещё не закрыта") {
+		t.Errorf("merge() после успеха CI = %+v, stderr = %q; want %s с коммитом мержа %s: задача не выполнена до закрытия issue",
+			result, errs, store.StageClosing, mergeSHA)
+	}
+	if confirmed, err := st.Confirmed(ctx, reserved.Task.ID); err != nil || confirmed {
+		t.Errorf("Confirmed() после успеха CI = %v, %v; want false: закрытие issue ещё не подтверждено", confirmed, err)
+	}
+
+	if strings.Contains(strings.Join(remote.paths, "\n"), "PATCH") {
+		t.Errorf("без политики КМ закрыл issue сам: %q; want только чтение", remote.paths)
+	}
+
+	// Оператор закрыл issue после результата: событие закрытия завершает задачу.
+	remote.closed = true
+	if _, result, _, errs = merge(full...); errs != "" || result.Stage != store.StageDone ||
+		result.Merge != mergeSHA || result.SHA != head ||
+		!strings.HasPrefix(result.Reason, "issue #11 закрыта после результата на "+mergeSHA+": событие CE_1 в ") {
+		t.Errorf("merge() после закрытия issue = %+v, stderr = %q; want %s по событию закрытия", result, errs, store.StageDone)
 	}
 	if confirmed, err := st.Confirmed(ctx, reserved.Task.ID); err != nil || !confirmed {
-		t.Errorf("Confirmed() после успеха CI = %v, %v; want true", confirmed, err)
+		t.Errorf("Confirmed() после закрытия issue = %v, %v; want true", confirmed, err)
+	}
+	if saved, err := st.Closure(ctx, attempt); err != nil || saved.MergeSHA != mergeSHA || saved.EventID != "CE_1" ||
+		saved.ClosedBy != "MinistrBob" || !saved.AskedAt.IsZero() {
+		t.Errorf("Closure() = %+v, %v; want результат на %s подтверждён событием CE_1 без запроса КМ", saved, err, mergeSHA)
 	}
 
 	// Неизвестный метод мержа отклоняется до обращений к GitHub.

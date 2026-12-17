@@ -84,6 +84,9 @@ type fakeGitHub struct {
 	closes     []closeAsk
 	closeErr   error
 	issueReads int
+	// closeUnreached makes the request of the closing fail before GitHub gets it: the answer is
+	// unknown and the issue stays open.
+	closeUnreached bool
 }
 
 // Comments answers the discussion of the issue of the task.
@@ -162,16 +165,18 @@ func (f *fakeGitHub) PullRequestCommits(context.Context, string, int) ([]string,
 // CloseIssue records the request and closes the issue of the task as GitHub does — the state
 // closed as completed and the event of the closing in the history of the issue —, unless
 // closeErr refuses it; a closeErr of the kind ErrCloseUnknown stands for a lost answer, and the
-// issue is closed all the same.
+// issue is closed all the same — unless closeUnreached says the request never reached GitHub.
 func (f *fakeGitHub) CloseIssue(ctx context.Context, repo string, number int) error {
 	if f.trace != nil {
 		*f.trace = append(*f.trace, "github: close issue")
 	}
 	f.closes = append(f.closes, closeAsk{repo: repo, number: number})
-	if err := f.closeErr; err != nil && !errors.Is(err, github.ErrCloseUnknown) {
-		return err
+	if lost := errors.Is(f.closeErr, github.ErrCloseUnknown); f.closeErr != nil && !lost {
+		return f.closeErr
 	}
-	f.closed(coordinator, github.IssueCompleted, time.Now())
+	if !f.closeUnreached {
+		f.closed(coordinator, github.IssueCompleted, time.Now())
+	}
 	return f.closeErr
 }
 
