@@ -21,7 +21,9 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 // migrations are the versioned changes of the schema after the base tables, applied in order
 // and recorded in schema_migrations. Version 1 registers the target projects; version 2 keeps
 // the inputs of the poll of the ready label with the decision of the last poll; version 3 keeps
-// the notices of the wait for a human decision, their delivery events and the decisions.
+// the notices of the wait for a human decision, their delivery events and the decisions;
+// version 4 keeps the repeats of an action of an attempt that failed because GitHub was
+// unavailable; version 5 gives a notice the cause of the answer that was not taken.
 var migrations = []struct {
 	version int
 	apply   func(tx *sql.Tx) error
@@ -36,6 +38,24 @@ var migrations = []struct {
 	}},
 	{version: 3, apply: func(tx *sql.Tx) error {
 		_, err := tx.Exec(noticeSchema)
+		return err
+	}},
+	{version: 4, apply: func(tx *sql.Tx) error {
+		_, err := tx.Exec(retrySchema)
+		return err
+	}},
+	{version: 5, apply: func(tx *sql.Tx) error {
+		// The column is added only where it is missing: a database may carry it without the
+		// record of the version, and ADD COLUMN refuses a column that exists.
+		var present int
+		if err := tx.QueryRow(`SELECT count(*) FROM pragma_table_info('notices') WHERE name = 'refusal'`).
+			Scan(&present); err != nil {
+			return err
+		}
+		if present > 0 {
+			return nil
+		}
+		_, err := tx.Exec(`ALTER TABLE notices ADD COLUMN refusal TEXT NOT NULL DEFAULT ''`)
 		return err
 	}},
 }

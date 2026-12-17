@@ -896,7 +896,7 @@ func runDispatch(args []string, stdout, stderr io.Writer) int {
 	dispatcher, err := dispatch.New(st, githubClient(),
 		calls, dispatch.Config{Repo: *githubRepo, Base: prBranch(*base), Worktree: *worktree, Branch: *branch,
 			Spec: *spec, Checks: requiredChecks(settings, names), Reviewer: *reviewer, Model: *model, Timeout: *timeout, Reworks: *reworks,
-			Slots: *slots})
+			Slots: *slots, RetryPause: retryPause, Exception: exceptionOf(settings)})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -1059,7 +1059,7 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 	}
 	merger, err := dispatch.NewMerger(st, githubClient(),
 		dispatch.MergeConfig{Repo: *githubRepo, Base: prBranch(*base), Checks: requiredChecks(settings, names), Reviewer: *reviewer,
-			Allowed: allowed, Method: *method})
+			Allowed: allowed, Method: *method, RetryPause: retryPause, Exception: exceptionOf(settings)})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -1170,6 +1170,23 @@ func substitution(pol *policy.Policy, flag, given, wanted string) error {
 // registered repository.
 func policyOf(project store.Project) (policy.Policy, error) {
 	return policy.LoadRegistered(project.PolicyPath, project.Name)
+}
+
+// retryPause is how long the commands of the dispatcher wait before they repeat an action of an
+// attempt that failed because GitHub was unavailable.
+const retryPause = time.Minute
+
+// exceptionOf is what the commands of the dispatcher take from the policy of the registered
+// project for an exception of the task: the flag human.exception — off means the coordinator
+// ends the attempt without success instead of waiting for the human —, the version of the policy
+// and who decides for the project. An installation without a policy gets nil: there the attempt
+// goes to the human as in M1.
+func exceptionOf(settings *policy.Policy) *dispatch.Exception {
+	if settings == nil {
+		return nil
+	}
+	return &dispatch.Exception{Human: settings.WaitsForTheHuman(policy.FlagException), Version: settings.Version,
+		Deciders: *settings}
 }
 
 // projectOf returns the policy of the registered project the task belongs to, or nil for an

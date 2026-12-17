@@ -37,6 +37,11 @@ const (
 	StageDone = "done"
 	// StageNeedsHuman means the task waits for a human decision; nothing is issued.
 	StageNeedsHuman = "needs-human"
+	// StageUnsuccessful means the attempt ended without success by an exception of the task: a
+	// limit, a conflict or the lack of a safe action. Nothing is issued and the result is not
+	// confirmed, so the tasks that need it wait; the attempt stays the active one, so the
+	// label of the ready input does not issue the task again.
+	StageUnsuccessful = "unsuccessful"
 )
 
 // LabelNeedsHuman marks the issue of a task that waits for a human decision.
@@ -52,6 +57,11 @@ const (
 	// EventResume marks the entry about the continuation of an interrupted call: the call it
 	// names continues the work of the former one and is not a new issue.
 	EventResume = "resume"
+	// EventDecision marks the entry about the decision of the owner that lets the work of the
+	// attempt go on after a wait for the human: it names the stage the attempt returns to and
+	// no call. While it is the last entry of the journal, the next step of that stage runs once
+	// past the limit that stopped the attempt.
+	EventDecision = "decision"
 )
 
 const historySchema = `
@@ -244,6 +254,28 @@ func (s *Store) Resume(ctx context.Context, attemptID int64, stage, reason, sha 
 // the call and the cause.
 func (s *Store) Waited(ctx context.Context, attemptID, callID int64, cause string) (Event, error) {
 	return s.journal(ctx, attemptID, "", cause, "", callID, "", EventInterrupt, "")
+}
+
+// Decided appends the entry about the decision of the owner to the journal and moves the
+// attempt to the stage the decision returns it to, in one transaction. The entry names no
+// call: it is no issue of a role and spends no repeat. While it is the last entry of the
+// journal the step of the stage runs once past the limit that stopped the attempt (Granted);
+// every later entry takes that back.
+func (s *Store) Decided(ctx context.Context, attemptID int64, stage, reason, sha string) (Event, error) {
+	return s.journal(ctx, attemptID, stage, reason, sha, 0, "", EventDecision, "")
+}
+
+// Granted reports whether the decision of the owner lets the step of the stage of the attempt
+// run once past the limit that stopped it: the last entry of the journal is the entry about the
+// decision. An attempt without a journal has no such entry: ErrNotFound.
+func (s *Store) Granted(ctx context.Context, attemptID int64) (bool, error) {
+	var kind string
+	err := s.db.QueryRowContext(ctx, `SELECT kind FROM events WHERE attempt_id = ? ORDER BY id DESC LIMIT 1`,
+		attemptID).Scan(&kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("попытка %d: %w", attemptID, ErrNotFound)
+	}
+	return kind == EventDecision, err
 }
 
 // ToHuman moves the attempt to the human because the stop of the call is not confirmed, in one

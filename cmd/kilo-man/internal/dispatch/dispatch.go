@@ -38,12 +38,14 @@ type GitHub interface {
 	PullRequest(ctx context.Context, repo string, number int) (github.PullRequest, error)
 	PullRequestByHead(ctx context.Context, repo, head, base string) (github.PullRequest, error)
 	PullRequestFiles(ctx context.Context, repo string, number int) ([]string, error)
-	BranchHead(ctx context.Context, repo, branch string) (string, error)
+	BranchHead(ctx context.Context, repo string, branch string) (string, error)
 	Issue(ctx context.Context, repo string, number int) (github.Issue, error)
 	RequiredChecks(ctx context.Context, key github.CIKey, required []github.Required) (github.CI, error)
 	Merge(ctx context.Context, repo string, number int, expectedHead, method string) (string, error)
 	AddLabels(ctx context.Context, repo string, issue int, labels []string) error
 	RemoveLabels(ctx context.Context, repo string, issue int, labels []string) error
+	Comments(ctx context.Context, repo string, number int) ([]github.Comment, error)
+	IssueLabels(ctx context.Context, repo string, number int) ([]string, error)
 }
 
 // Roles is what the dispatcher needs from the executor of the roles. Call continues the saved
@@ -81,14 +83,27 @@ type Config struct {
 	Reworks  int               // limit of reworks of the task, DefaultReworks when zero
 	Slots    int               // common limit of simultaneously running agents
 
+	// Retries is the limit of the failures of an action of the attempt because GitHub was
+	// unavailable, DefaultRetries when zero, and RetryPause how long the dispatcher waits before
+	// it repeats the action — at once when zero. At the limit the attempt goes the way of an
+	// exception.
+	Retries    int
+	RetryPause time.Duration
+
+	// Exception is what the policy of the registered project says of an exception of the task;
+	// nil without a policy, where the attempt goes to the human as in M1 and nothing is counted.
+	Exception *Exception
+
 	MergeMethod string // merge, squash or rebase; the merge commit by default
 }
 
-// Result is where the attempt stands after a step.
+// Result is where the attempt stands after a step. Cause says why the step issued nothing while
+// it could have: the wait for a human decision goes on and no valid answer was taken.
 type Result struct {
 	Stage  string `json:"stage"`
 	Reason string `json:"reason"`
 	SHA    string `json:"sha"`
+	Cause  string `json:"cause,omitempty"`
 }
 
 // Dispatcher leads the tasks of one store through their attempts.
@@ -125,9 +140,20 @@ func New(st *store.Store, gh GitHub, roles Roles, config Config) (*Dispatcher, e
 		return nil, fmt.Errorf("%w: предел доработок не может быть отрицательным, получен %d", ErrInvalid, config.Reworks)
 	case config.Slots < 1:
 		return nil, fmt.Errorf("%w: предел слотов должен быть положительным, получен %d", ErrInvalid, config.Slots)
+	case config.Retries < 0:
+		return nil, fmt.Errorf("%w: предел повторов не может быть отрицательным, получен %d", ErrInvalid, config.Retries)
+	case config.RetryPause < 0:
+		return nil, fmt.Errorf("%w: пауза повтора не может быть отрицательной, получен %s", ErrInvalid, config.RetryPause)
+	case config.Exception != nil && config.Exception.Version == "":
+		return nil, fmt.Errorf("%w: с политикой ТП нужна её версия", ErrInvalid)
+	case config.Exception != nil && config.Exception.Deciders == nil:
+		return nil, fmt.Errorf("%w: с политикой ТП нужно, кто решает за проект", ErrInvalid)
 	}
 	if config.Reworks == 0 {
 		config.Reworks = DefaultReworks
+	}
+	if config.Retries == 0 {
+		config.Retries = DefaultRetries
 	}
 	method, err := github.NormalizeMergeMethod(config.MergeMethod)
 	if err != nil {
@@ -147,19 +173,27 @@ func New(st *store.Store, gh GitHub, roles Roles, config Config) (*Dispatcher, e
 
 // Step reads the stage of the active attempt of the task, checks GitHub and performs the next
 // action: a call of a role, a saved observation or a transition. A step that fails leaves the
-// attempt where it stood. The stages reviewed, needs-human and done issue nothing: the merge
+// attempt where it stood. The stages reviewed, unsuccessful and done issue nothing — the merge
 // is asked for by Merge, and after it the step observes the checks of the push to the working
-// branch. A call of the attempt whose stop nobody confirmed is checked first, as after a
-// restart: no role is issued before the check, and the attempt goes to the human only when
-// the check did not confirm the stop.
+// branch —, and needs-human reads the discussion for the decision of the human (waited). A call
+// of the attempt whose stop nobody confirmed is checked first, as after a restart: no role is
+// issued before the check, and the attempt goes to the human only when the check did not
+// confirm the stop. A failure because GitHub is unavailable is repeated with a limit (retried).
 func (d *Dispatcher) Step(ctx context.Context, taskID int64) (Result, error) {
+	return d.retried(ctx, taskID, func() (Result, error) { return d.step(ctx, taskID) })
+}
+
+// step is Step without the repeats of its failure.
+func (d *Dispatcher) step(ctx context.Context, taskID int64) (Result, error) {
 	attempt, err := d.store.ActiveAttempt(ctx, taskID)
 	if err != nil {
 		return Result{}, err
 	}
 	switch attempt.Stage {
-	case store.StageReviewed, store.StageNeedsHuman, store.StageDone:
+	case store.StageReviewed, store.StageUnsuccessful, store.StageDone:
 		return Result{Stage: attempt.Stage, Reason: attempt.Reason, SHA: attempt.SHA}, nil
+	case store.StageNeedsHuman:
+		return d.waited(ctx, attempt)
 	}
 	call, check, err := d.unsettled(ctx, attempt)
 	switch {
@@ -219,11 +253,18 @@ func (d *Dispatcher) develop(ctx context.Context, attempt store.Attempt) (Result
 // before the role started. The step that saw the failure may not have got that far — GitHub
 // refused the label, or the process was cut off after the call ended —, so the settled check
 // that finds the call again comes here too. That check may come to an attempt that waits for the
-// human already because the stop of the call was not confirmed: the label stands then, and only
-// the cause changes, as long as it changed.
+// human already because the stop of the call was not confirmed: without a policy the label
+// stands then, and only the cause changes, as long as it changed. With the policy of a project
+// the exception goes its way again: by the flag human.exception the attempt ends without
+// success, or the notice is stored for the cause and the label stands as it is.
 func (d *Dispatcher) failedFirstCall(ctx context.Context, attempt store.Attempt, r recovery) (Result, error) {
 	cause := "вызов developer первой выдачи завершён с ошибкой: " + r.call.Err
-	if !r.recorded {
+	if d.config.Exception != nil && !d.config.Exception.Human {
+		// The coordinator decides by the rule of the policy; the label of the wait for the stop
+		// leaves the issue inside unsuccessful.
+		return d.unsuccessful(ctx, attempt, r.call, cause+coordinatorDecision(d.config.Exception.Version))
+	}
+	if d.config.Exception != nil || !r.recorded {
 		return d.needsHuman(ctx, attempt, r.call, cause)
 	}
 	waited := Result{Stage: store.StageNeedsHuman, Reason: cause, SHA: attempt.SHA}
@@ -630,9 +671,14 @@ func (d *Dispatcher) verdictOf(ctx context.Context, attempt store.Attempt, pull 
 		return d.applyVerdict(ctx, attempt, pull, call, check, nil)
 	}
 	if entered {
-		if spent >= d.config.Reworks {
-			// The reviewer was called on this HEAD as many times as the reworks allow: another
-			// call would end the same way, and the cause of the last one is the human's to read.
+		granted, err := d.granted(ctx, attempt)
+		if err != nil {
+			return Result{}, err
+		}
+		if spent >= d.config.Reworks && !granted {
+			// The reviewer was called on this HEAD as many times as the reworks allow, and
+			// nobody granted another call by an explicit decision: another call would end the
+			// same way, and the cause of the last one is the human's to read.
 			cause := fmt.Sprintf("исчерпан предел повторов ревью: %d из %d; ", spent, d.config.Reworks) +
 				unconfirmedReview + check.reason
 			return d.needsHuman(ctx, attempt, call, cause)
@@ -773,7 +819,13 @@ func (d *Dispatcher) rework(ctx context.Context, attempt store.Attempt) (Result,
 	if err != nil {
 		return Result{}, err
 	}
-	if !resuming && reworks >= d.config.Reworks {
+	granted, err := d.granted(ctx, attempt)
+	if err != nil {
+		return Result{}, err
+	}
+	if !resuming && reworks >= d.config.Reworks && !granted {
+		// The reworks of the task are spent, and nobody granted another one by an explicit
+		// decision: another step would spend nothing and change nothing.
 		return d.needsHuman(ctx, attempt, store.Call{}, fmt.Sprintf("исчерпан предел доработок: %d из %d",
 			reworks, d.config.Reworks))
 	}
@@ -928,22 +980,6 @@ func (d *Dispatcher) issued(ctx context.Context, attempt store.Attempt, what str
 		return store.Call{}, done, err
 	}
 	return call, Result{}, nil
-}
-
-// needsHuman moves the attempt to the human with the cause. The issue gets its label first:
-// while GitHub refuses, the attempt stays where it stood and the error comes back.
-func (d *Dispatcher) needsHuman(ctx context.Context, attempt store.Attempt, call store.Call, cause string) (Result, error) {
-	task, err := d.store.TaskByID(ctx, attempt.TaskID)
-	if err != nil {
-		return Result{}, err
-	}
-	if err := d.github.AddLabels(ctx, d.config.Repo, task.Number, []string{store.LabelNeedsHuman}); err != nil {
-		return Result{}, fmt.Errorf("переход к ожиданию человека не сохранён, задача %d: %w", task.ID, err)
-	}
-	if _, err := d.setStage(ctx, attempt, store.StageNeedsHuman, cause, call); err != nil {
-		return Result{}, err
-	}
-	return Result{Stage: store.StageNeedsHuman, Reason: cause, SHA: attempt.SHA}, nil
 }
 
 // unverifiedReview returns the call of the reviewer whose verdict the attempt has to check on

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
@@ -94,21 +95,72 @@ type Deciders interface {
 	Decides(login string) bool
 }
 
+// Span is the time one call of a role of the coordinator ran: From its start to To its end. A
+// call whose stop nobody confirmed has no end: it may be running still, and To is zero.
+type Span struct {
+	ID   int64
+	Role string
+	From time.Time
+	To   time.Time
+}
+
+// callMargin leaves room for the clocks of GitHub and of the host of the coordinator: a comment
+// up to a minute before the start of a call and up to a minute after its end counts as written
+// during it.
+const callMargin = time.Minute
+
+// Spans returns the spans of the calls of the store, in their order. Every call that is not
+// stopped — it runs, or its stop is unknown — has no end.
+func Spans(calls []store.Call) []Span {
+	spans := make([]Span, 0, len(calls))
+	for _, call := range calls {
+		span := Span{ID: call.ID, Role: call.Role, From: call.StartedAt}
+		if call.State == store.CallStopped {
+			span.To = call.FinishedAt
+		}
+		spans = append(spans, span)
+	}
+	return spans
+}
+
+// callAt returns the span the moment falls in, and whether it does. Of the calls whose time
+// covers the moment the latest one is named: it is the one that ran.
+func (s Standing) callAt(at time.Time) (Span, bool) {
+	inside, found := Span{}, false
+	for _, span := range s.Calls {
+		if !at.Before(span.From.Add(-callMargin)) && (span.To.IsZero() || !at.After(span.To.Add(callMargin))) {
+			inside, found = span, true
+		}
+	}
+	return inside, found
+}
+
 // Standing is the object as it stands when the discussion is read, read again for the answer:
 // Version is the content version or the commit of the object now, and Labels the labels of the
 // issue of the task — nil when the object is no issue that carries the label of the wait. A
 // label that was taken off is named in the cause when no answer was taken; it keeps a valid
-// answer from being taken no more than the label on does.
+// answer from being taken no more than the label on does. Calls are the spans of the calls of
+// the roles of the coordinator, of every task. The roles work under the account of the owner of
+// the project, so the account of a comment tells a role from the owner; the time does: a comment
+// that carries a line of an answer and was written during a call — or after a call whose stop
+// nobody confirmed — is no answer of the owner whatever its body says. It decides nothing, and
+// the cause names the comment and the call; the owner repeats the answer once no role runs.
+// Without the spans every comment is read.
 type Standing struct {
 	Version string
 	Labels  []string
+	Calls   []Span
 }
 
 // Result is what the discussion gave: Decision is the answer that was taken — the zero value
-// when none was —, and Cause says why none was, for the journal of the attempt.
+// when none was —, and Cause says why none was, for the journal of the attempt. Refused says the
+// discussion or the issue gave something that is no valid answer — a comment with a line of an
+// answer, or the label of the wait taken off —: Cause names it, and the owner has to be told why
+// it decides nothing. Without Refused the discussion simply holds no line of an answer yet.
 type Result struct {
 	Decision store.Decision
 	Cause    string
+	Refused  bool
 }
 
 // Answer reads the discussion of the open notice and takes the first valid answer it carries:
@@ -117,7 +169,9 @@ type Result struct {
 // was opened on — which the object still stands on. The decision is stored with its author, the
 // link to the comment and the version of the policy, and the notice is closed. An answer that
 // is not valid is named in the cause and takes nothing: the notice stays open and nothing is
-// issued. The label of the wait taken off the issue keeps no answer from being read: a valid
+// issued. A comment written during a call of a role of the coordinator (Standing.Calls) is no
+// answer whatever it says. The label of the wait taken off the issue keeps no answer from being
+// read: a valid
 // answer decides as it does with the label on, and without one the cause names the label too,
 // for taking it off resumes nothing by itself. A notice that is not open any more — its decision
 // was taken, or another notice took its place — is store.ErrNoticeClosed: the identifier the
@@ -151,6 +205,20 @@ func Answer(ctx context.Context, st *store.Store, discussion Discussion, noticeI
 			// A common comment is no event: it is passed over in silence.
 			continue
 		}
+		// The line of an answer written while a role of the coordinator ran is the line of the
+		// role: the account is the account of the owner, and no marker of the body would tell
+		// them apart — a role that leaves the marker out writes like the owner. The time of the
+		// call is what the coordinator knows by itself.
+		if call, during := standing.callAt(comment.CreatedAt); during {
+			end := "остановка не подтверждена"
+			if !call.To.IsZero() {
+				end = call.To.Format(time.RFC3339)
+			}
+			causes = append(causes, fmt.Sprintf("комментарий %s: написан во время вызова %d роли %s (%s — %s): "+
+				"комментарий вызова роли КМ ответом владельца не является — повторите ответ, когда ни одна роль "+
+				"КМ не работает", comment.URL, call.ID, call.Role, call.From.Format(time.RFC3339), end))
+			continue
+		}
 		decision, refusal, err := answer(ctx, st, notice, comment, who)
 		if err != nil {
 			return Result{}, err
@@ -168,7 +236,7 @@ func Answer(ctx context.Context, st *store.Store, discussion Discussion, noticeI
 	if len(causes) == 0 {
 		return Result{Cause: fmt.Sprintf("в обсуждении %s#%d нет ответа на обращение %d", repo, notice.Number, notice.ID)}, nil
 	}
-	return Result{Cause: strings.Join(causes, "; ")}, nil
+	return Result{Cause: strings.Join(causes, "; "), Refused: true}, nil
 }
 
 // answer takes the decision of the comment when the comment is a valid answer to the notice,

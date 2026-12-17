@@ -65,6 +65,13 @@ func (s *Store) AttemptCalls(ctx context.Context, attemptID int64) ([]Call, erro
 		FROM calls WHERE attempt_id = ? ORDER BY id`, attemptID)
 }
 
+// AllCalls returns every call of every attempt, oldest first; an empty list means no role was
+// called yet.
+func (s *Store) AllCalls(ctx context.Context) ([]Call, error) {
+	return s.listCalls(ctx, `SELECT id, attempt_id, role, mark, state, session_id, output, error, started_at, finished_at, stop_checked_at, posted_at, reported_at
+		FROM calls ORDER BY id`)
+}
+
 // listCalls reads the calls the query selects with its arguments.
 func (s *Store) listCalls(ctx context.Context, query string, args ...any) ([]Call, error) {
 	rows, err := s.db.QueryContext(ctx, query, args...)
