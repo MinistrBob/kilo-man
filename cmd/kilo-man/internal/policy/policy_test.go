@@ -162,7 +162,7 @@ func TestLoadRefusesWhatCannotBeUsed(t *testing.T) {
 			`путь должен быть относительным путём в проекте, а в файле путь "../other"`},
 		{"path twice", edit(`"paths": ["cmd/kilo-man/"]`, `"paths": ["cmd/", "cmd"]`), `ключ paths: путь "cmd" повторяется`},
 		{"automation not implemented", edit(`"repo"`, `"automation": true, "repo"`),
-			"ключ automation: фоновая выдача не реализована (M2-06); оставьте false"},
+			"ключ automation: фоновая выдача включается ключом agent.automation политики ТП; здесь оставьте false"},
 		{"decision of the coordinator not implemented", edit(`"repo"`, `"human": {"spec": false}, "repo"`),
 			"ключ human.spec: собственное решение КМ по флагу spec не реализовано; оставьте true"},
 		{"gates of the wrong type", edit(`"repo"`, `"gates": "docs/design/", "repo"`),

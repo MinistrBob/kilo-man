@@ -11,8 +11,9 @@ import (
 // updatePolicy adds agent.branch_autoupdate = true to the policy of the service fixture: the
 // coordinator updates the branch of the task by itself when the working branch moved.
 func updatePolicy(content string) string {
-	return strings.Replace(autoPolicy(content), `"human": {"pr": false, "close_issue": false}`,
-		`"agent": {"branch_autoupdate": true}, "human": {"pr": false, "close_issue": false}`, 1)
+	turned := strings.Replace(content, `"agent": {"automation": true}`,
+		`"agent": {"automation": true, "branch_autoupdate": true}`, 1)
+	return autoPolicy(turned)
 }
 
 // movedFixture leads the task to the reviewed commit and moves the working branch, as another

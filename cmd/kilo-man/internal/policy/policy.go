@@ -71,9 +71,16 @@ var decided = []string{FlagException, FlagPR, FlagProtected, FlagCloseIssue}
 var Protected = []string{"Makefile", ".github/", "AGENTS.md", ".kilo/", "docs/spec.md", "docs/changes/", "docs/design/"}
 
 // AgentKeys are the keys of the object agent: what the agents of the coordinator do by
-// themselves. Every one is off by default — the human is asked —; the file refuses an unknown
-// key of the object and a value that is not a boolean.
-var AgentKeys = []string{"branch_autoupdate"}
+// themselves. Every one is off by default — the service leads no task, and the human is asked —;
+// the file refuses an unknown key of the object and a value that is not a boolean.
+var AgentKeys = []string{"automation", "branch_autoupdate"}
+
+// FlagAutomation names the key that turns the leading of the tasks of the project over to the
+// service: on — the service polls the label, reserves the issues and leads the tasks of this
+// project by itself; off — the service leads none of them, and the commands of the command line
+// work as before. A running service is needed beside the key: the key says which projects the
+// service leads, and the service of the stand says whether anything is led at all.
+const FlagAutomation = "automation"
 
 // FlagBranchAutoupdate names the key that turns the update of the branch of the task over to the
 // coordinator when the working branch moved after the PASS: on — the coordinator merges the
@@ -253,7 +260,7 @@ func parse(path string, content []byte) (Policy, error) {
 			return Policy{}, err
 		}
 		if p.Automation {
-			return Policy{}, invalid(path, "ключ automation: фоновая выдача не реализована (M2-06); оставьте false")
+			return Policy{}, invalid(path, "ключ automation: фоновая выдача включается ключом agent.automation политики ТП; здесь оставьте false")
 		}
 	}
 	// The key is off unless it is turned on. A check of an application that is listed while it
@@ -346,6 +353,13 @@ func agentOf(path string, raw json.RawMessage, agent map[string]bool) error {
 		agent[name] = on
 	}
 	return nil
+}
+
+// LeadsByItself reports whether the service leads the tasks of the project by itself
+// (agent.automation). A policy that does not name the key does not: the commands of the command
+// line work as before, and the service passes the project by.
+func (p Policy) LeadsByItself() bool {
+	return p.Agent[FlagAutomation]
 }
 
 // UpdatesTheBranch reports whether the coordinator updates the branch of the task by itself

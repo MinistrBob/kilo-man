@@ -22,7 +22,8 @@ import (
 var labeledAt = time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
 
 // servicePolicy is the policy of the registered project of the service tests, with the two keys
-// of the assignment and the owner who decides for the project.
+// of the assignment, the owner who decides for the project and the key that turns the leading of
+// the tasks over to the service.
 const servicePolicy = `{
 	"repo": "example/tp",
 	"branches": {"working": "origin/develop", "release": "main"},
@@ -30,6 +31,7 @@ const servicePolicy = `{
 	"paths": ["cmd/kilo-man/"],
 	"reviewer": "reviewer-bot",
 	"initiators": ["MinistrBob"],
+	"agent": {"automation": true},
 	"owner": "MinistrBob",
 	"spec": {"repo": "%s", "path": "docs/spec.md", "ref": "accepted", "accepted": "%s"}
 }`

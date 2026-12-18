@@ -37,7 +37,7 @@ const mergeUsage = "kilo-man merge --db <база SQLite> --task <id> [--github 
 const executorUsage = "kilo-man executor --listen <адрес> --logs <каталог> [--kilo <путь>]\n"
 const coordinatorUsage = "kilo-man coordinator --db <база SQLite> [--interval <длительность>] " + executorFlagsUsage + "\n" +
 	"kilo-man coordinator --db <база SQLite> --lead --project <ТП> --worktrees <каталог> --model <модель> [--interval <длительность>] [--label <метка>] [--slots <предел>] [--timeout <длительность>] [--reworks <предел>] [--merge-method <merge|squash|rebase>] [--step-term <длительность>] " + executorFlagsUsage + "\n" +
-	"С --lead служба сама ведёт задачи ТП: опрашивает метку готовых issue, выполняет шаги диспетчера, допуск и мерж; репозиторий, рабочая ветка, проверки, reviewer, разрешённые пути, принятое ТЗ и флаги участия человека — из политики ТП.\n"
+	"С --lead служба ведёт задачи ТП, в политике которого agent.automation = true: опрашивает метку готовых issue, выполняет шаги диспетчера, допуск и мерж; репозиторий, рабочая ветка, проверки, reviewer, разрешённые пути, принятое ТЗ и флаги участия человека — из политики ТП. ТП с выключенным или не указанным agent.automation служба пропускает, ручные команды работают.\n"
 const confirmUsage = "kilo-man confirm --db <база SQLite> --task <id> " + executorFlagsUsage + "\n"
 const webUsage = "kilo-man web --db <база SQLite> --listen <адрес> --user <имя> --password-file <файл> [--slots <предел>]\n"
 
@@ -733,7 +733,10 @@ func serveLead(ctx context.Context, db string, interval time.Duration, executor 
 	}
 	go recheckLoop(ctx, st, calls, checkInterval, stderr)
 	report := func(round dispatch.RoundReport, err error) {
-		if round.PollError != "" {
+		switch {
+		case round.Skipped != "":
+			fmt.Fprintf(stderr, "опрос пропущен: %s\n", round.Skipped)
+		case round.PollError != "":
 			fmt.Fprintf(stderr, "опрос метки не выполнен: %s\n", round.PollError)
 		}
 		for _, step := range round.Steps {

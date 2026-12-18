@@ -60,7 +60,9 @@ type Service struct {
 
 // NewService returns the service for the store, the GitHub adapter, the executor of the roles
 // and the config. The registered project and its policy are read before the service starts: a
-// project that is not registered, or a policy that cannot be read, is the error.
+// project that is not registered, or a policy that cannot be read, is the error. A project
+// whose policy does not turn the leading over to the service (agent.automation off or absent)
+// is no error: the service starts and passes the project by in every round.
 func NewService(st *store.Store, gh ServiceGitHub, roles Roles, config ServiceConfig) (*Service, error) {
 	switch {
 	case st == nil || gh == nil || roles == nil:
@@ -116,22 +118,38 @@ type TaskStep struct {
 }
 
 // RoundReport is the result of one round of the service: what the poll did with the issues of
-// the label, why the poll could not ask GitHub, and what the round did with every task.
+// the label, why the poll could not ask GitHub, why the round passed the project by, and what
+// the round did with every task.
 type RoundReport struct {
 	Poll      *queue.Report `json:"poll,omitempty"`
 	PollError string        `json:"poll_error,omitempty"`
+	Skipped   string        `json:"skipped,omitempty"`
 	Steps     []TaskStep    `json:"steps"`
 }
 
 // Round polls the label of the project and performs one step under every task that has an
-// active attempt. The poll asks GitHub outside any transaction of the storage, and so does
-// every step: the storage is read and written in short transactions, and the right to the step
-// is a record, not an open transaction. A task whose right another process holds is left to
-// that process and reported as held. A step that fails names its cause and changes nothing:
-// the attempt stands where it stood, and the next round asks again. Only a storage that cannot
-// be read ends the round with an error.
+// active attempt — only while the policy of the project turns the leading over to the service
+// (agent.automation): the policy is read anew before every round, and a project whose key is off
+// or absent is passed by with the cause in the report — nothing is polled, reserved or issued,
+// and the commands of the command line work for it as before. A policy that cannot be read keeps
+// the round from acting with its cause, as it keeps every new action of the project. The poll
+// asks GitHub outside any transaction of the storage, and so does every step: the storage is
+// read and written in short transactions, and the right to the step is a record, not an open
+// transaction. A task whose right another process holds is left to that process and reported as
+// held. A step that fails names its cause and changes nothing: the attempt stands where it
+// stood, and the next round asks again. Only a storage that cannot be read ends the round with
+// an error.
 func (s *Service) Round(ctx context.Context) (RoundReport, error) {
 	report := RoundReport{}
+	if err := s.reload(ctx); err != nil {
+		report.PollError = err.Error()
+		return report, nil
+	}
+	if !s.settings.LeadsByItself() {
+		report.Skipped = fmt.Sprintf("agent.automation выключен в политике ТП %s: служба задачи этого ТП не ведёт",
+			s.config.Project)
+		return report, nil
+	}
 	polled, err := queue.Poll(ctx, s.store, s.github, queue.PollInput{Project: s.config.Project, Slots: s.config.Slots,
 		Label: s.config.Label})
 	switch {
@@ -156,6 +174,17 @@ func (s *Service) Round(ctx context.Context) (RoundReport, error) {
 		report.Steps = append(report.Steps, step)
 	}
 	return report, nil
+}
+
+// reload reads the policy of the project anew before a round: the owner may turn the leading of
+// the project off in the file of the policy, and the service stops leading with the next round.
+func (s *Service) reload(ctx context.Context) error {
+	settings, err := policy.LoadRegistered(s.project.PolicyPath, s.project.Name)
+	if err != nil {
+		return err
+	}
+	s.settings = settings
+	return nil
 }
 
 // lead performs one step of the task under the right to it: the dispatcher's step while the

@@ -9,9 +9,9 @@
 # x-executor-volumes должны совпадать. Сервис executor — тот же шаблон для ручных
 # проверок (docker compose --profile manual run --rm executor ...); сам он не запускается.
 # Сервисы web и entry — панель владельца и её точка входа (docs/deploy.md, «Панель владельца»).
-# Сервис leader — служба, которая сама ведёт задачи одного зарегистрированного ТП от метки
-# готовых issue до подтверждения мержа: та же команда coordinator с флагом --lead, запуск только
-# с профилем lead (docs/dev/service-leading-the-task.md).
+# Сервис leader — служба, которая сама ведёт задачи ТП от метки готовых issue до подтверждения
+# мержа, только ТП с agent.automation = true в политике: та же команда coordinator с флагом
+# --lead, запуск только с профилем lead (docs/dev/service-leading-the-task.md).
 
 name: kilo-man
 
@@ -86,14 +86,16 @@ services:
       - ${KILO_MAN_SECRETS_DIR:?}/executor.env:/run/kilo-man/executor.env:ro
     networks: [internal]
 
-  # Служба, которая сама ведёт задачи одного зарегистрированного ТП: опрашивает метку готовых
-  # issue, выполняет шаги диспетчера, допуск и мерж — та же команда coordinator с флагом --lead
+  # Служба, которая сама ведёт задачи зарегистрированных ТП: опрашивает метку готовых issue,
+  # выполняет шаги диспетчера, допуск и мерж — та же команда coordinator с флагом --lead
   # (docs/dev/service-leading-the-task.md). Запускается только с профилем lead:
-  # `docker compose --profile lead up -d leader`. Параметры — KILO_MAN_LEAD_* в .env; ТП должен
-  # быть зарегистрирован в базе командой connect. Монтирования и параметры исполнителя те же,
-  # что у сервиса coordinator: оба списка --executor-binds, --executor-* и x-executor-volumes
-  # должны совпадать. Каталог worktree задач — внутри контейнера исполнителя, поэтому по
-  # умолчанию это /work, смонтированный из KILO_MAN_EXECUTOR_DATA/work.
+  # `docker compose --profile lead up -d leader`. Для автономной работы нужны и запущенный сервис,
+  # и agent.automation = true в политике ТП: ТП с выключенным или не указанным ключом служба
+  # пропускает с причиной в журнале, ручные команды работают. Параметры — KILO_MAN_LEAD_* в .env;
+  # ТП должен быть зарегистрирован в базе командой connect. Монтирования и параметры исполнителя
+  # те же, что у сервиса coordinator: оба списка --executor-binds, --executor-* и
+  # x-executor-volumes должны совпадать. Каталог worktree задач — внутри контейнера исполнителя,
+  # поэтому по умолчанию это /work, смонтированный из KILO_MAN_EXECUTOR_DATA/work.
   leader:
     image: ${KILO_MAN_COORDINATOR_IMAGE:?}
     user: ${KILO_MAN_UID:-1000}:${KILO_MAN_GID:-1000}

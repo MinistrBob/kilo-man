@@ -1758,7 +1758,7 @@ func TestConnectRegistersTheProjectWithItsPolicy(t *testing.T) {
 		{"another project", withPolicy(`"repo": "example/tp"`, `"repo": "example/other"`), "относится к ТП example/other"},
 		{"unknown key", withPolicy(`"repo"`, `"label": "status:ready", "repo"`), `неизвестный ключ "label"`},
 		{"wrong type", withPolicy(`"repo"`, `"automation": "no", "repo"`), "ключ automation: ожидается логическое значение"},
-		{"unimplemented function", withPolicy(`"repo"`, `"automation": true, "repo"`), "фоновая выдача не реализована"},
+		{"unimplemented function", withPolicy(`"repo"`, `"automation": true, "repo"`), "фоновая выдача включается ключом agent.automation"},
 		{"check of an application while their observation is off",
 			withPolicy(`"name": "check"}]`, `"name": "check"}, {"source": "github-app", "name": "GitGuardian", "app": "gitguardian"}]`),
 			"ключ app_checks: учёт проверок приложений выключен"},
