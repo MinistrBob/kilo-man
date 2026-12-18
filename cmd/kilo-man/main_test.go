@@ -1398,8 +1398,9 @@ func TestMergeCommand(t *testing.T) {
 	}
 
 	// PR задачи проверен: HEAD B, база сохранена, CI PR прошёл, PASS привязан к остановленному вызову reviewer.
+	// Слот попытки уже свободен: конец шага команды вернул его, раз ни один вызов не идёт.
 	attempt := reserved.Attempt.ID
-	if err := st.ReleaseSlot(ctx, attempt); err != nil {
+	if err := st.ReleaseSlot(ctx, attempt); err != nil && !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("ReleaseSlot() error = %v", err)
 	}
 	if err := st.SavePullRequest(ctx, store.PullRequest{AttemptID: attempt, Number: 7, Repo: "example/tp",

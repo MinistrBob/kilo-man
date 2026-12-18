@@ -45,7 +45,8 @@ const releaseTimeout = 5 * time.Second
 // and the step checks the result of that step before it repeats anything. The right is freed
 // when the step ends, however it ends; when another process took it over in the meantime the
 // step is cut off and its result is dropped with ErrStepLost. A failure of the storage before
-// the step names its cause and performs nothing.
+// the step names its cause and performs nothing. When the step is over, the slot of the attempt
+// is given back if no call of the attempt runs any more (freeTheSlot).
 func Hold(ctx context.Context, st *store.Store, taskID int64, lease StepLease,
 	step func(ctx context.Context, takenOver bool) (Result, error)) (Result, error) {
 	attempt, err := st.ActiveAttempt(ctx, taskID)
@@ -80,6 +81,7 @@ func keepRight(ctx context.Context, st *store.Store, attemptID int64, lease Step
 		select {
 		case out := <-done:
 			release(ctx, st, attemptID, lease.Owner)
+			freeTheSlot(ctx, st, attemptID)
 			return out.result, out.err
 		case <-renew.C:
 			if _, _, err := st.TakeStep(ctx, attemptID, lease.Owner, lease.Term); errors.Is(err, store.ErrStepTaken) {
@@ -99,4 +101,29 @@ func release(ctx context.Context, st *store.Store, attemptID int64, owner string
 	freed, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
 	defer cancel()
 	_ = st.ReleaseStep(freed, attemptID, owner)
+}
+
+// freeTheSlot gives back the slot of the attempt at the end of a step when no call of the attempt
+// runs any more. A slot belongs to a call of a role: the reserve takes it for the first call,
+// and every wait — for the pull request, for the checks, for the human, for the checks of the
+// merge — holds none, so another task can start meanwhile. A call whose stop nobody confirmed
+// keeps the slot: ReleaseSlot refuses it with ErrCallActive, and the slot stays until the check
+// of the next holder confirms the stop. A slot that is not held gets ErrNotFound and nothing
+// happens. A failure of the storage here leaves the slot held: the end of the next step frees it.
+func freeTheSlot(ctx context.Context, st *store.Store, attemptID int64) {
+	freed, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+	defer cancel()
+	_ = st.ReleaseSlot(freed, attemptID)
+}
+
+// slotFree reports whether the attempt can start its next call: the slot it holds itself since
+// its reserve or its last call serves it, and without one there must be a free slot of the limit.
+// The call itself reserves what is free; the check takes nothing.
+func (d *Dispatcher) slotFree(ctx context.Context, attemptID int64) (bool, error) {
+	if _, err := d.store.Slot(ctx, attemptID); err == nil {
+		return true, nil
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return false, err
+	}
+	return d.store.FreeSlot(ctx, d.config.Slots)
 }

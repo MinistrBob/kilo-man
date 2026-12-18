@@ -232,11 +232,34 @@ func (a *Admission) Admit(ctx context.Context, taskID int64) (Decision, error) {
 	}
 	reasons = append(reasons, remarkOutcomes(remarks, head)...)
 	reasons = append(reasons, baseMoved(saved, a.config.Base, branch)...)
+	// The working branch takes one ordinary merge at a time: until the checks of the push on
+	// the commit of an earlier merge pass, the next merge waits.
+	waits, err := a.store.BranchWaits(ctx, saved.Repo, a.config.Base)
+	if err != nil {
+		return Decision{}, err
+	}
+	reasons = append(reasons, branchHold(a.config.Base, waits)...)
 	if len(reasons) == 0 {
 		reasons = []string{}
 	}
 	return Decision{Admitted: len(reasons) == 0, Expected: head, Reasons: reasons, Gates: gate.waiting,
 		Refused: gate.refused}, nil
+}
+
+// BranchBarrier is the lead of the reason of the hold the working branch makes: an earlier merge
+// is confirmed by GitHub, and the checks of the push to the branch on its commit did not pass
+// yet. It is the wait for an external check, not for a human: nothing is asked of the owner,
+// and the next admission asks GitHub for the checks again.
+const BranchBarrier = "целевая ветка ждёт подтверждения CI мержа"
+
+// branchHold names the merges the working branch base waits for, one reason each.
+func branchHold(base string, waits []store.BranchWait) []string {
+	var reasons []string
+	for _, wait := range waits {
+		reasons = append(reasons, fmt.Sprintf("%s %s (PR #%d, попытка %d): следующий обычный мерж в %s не выполняется",
+			BranchBarrier, wait.Merge, wait.Number, wait.AttemptID, base))
+	}
+	return reasons
 }
 
 // held is the decision that keeps the merge away from the HEAD with the reasons.

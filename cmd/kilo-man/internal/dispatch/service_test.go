@@ -419,6 +419,11 @@ func TestTheServiceAndACommandDoNotPerformOneStepTwice(t *testing.T) {
 		return
 	}
 	task, _ := s.taskOf()
+	// The slot of the task belongs to the call the service is running: it is held, and the round
+	// gives it back when the step ends in a wait.
+	if !slotHeld(t, s, task.ID) {
+		t.Error("слот свободен во время вызова роли; want принадлежит вызову службы")
+	}
 	var performed bool
 	_, err := Hold(ctx, s.st, task.ID, StepLease{Owner: "cli", Term: time.Minute},
 		func(context.Context, bool) (Result, error) {
@@ -441,6 +446,9 @@ func TestTheServiceAndACommandDoNotPerformOneStepTwice(t *testing.T) {
 	}
 	if len(f.roles.commands) != 1 {
 		t.Errorf("вызовов %d; want 1", len(f.roles.commands))
+	}
+	if slotHeld(t, s, task.ID) {
+		t.Error("слот занят после раунда; want свободен: ожидание PR его не держит")
 	}
 	// The round freed the right: the command of the command line gets it and performs its step.
 	performed = false
