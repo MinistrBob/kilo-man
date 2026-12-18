@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 // the notices of the wait for a human decision, their delivery events and the decisions;
 // version 4 keeps the repeats of an action of an attempt that failed because GitHub was
 // unavailable; version 5 gives a notice the cause of the answer that was not taken; version 6
-// keeps the closing of the issue of an attempt after its result was confirmed.
+// keeps the closing of the issue of an attempt after its result was confirmed; version 7 keeps
+// the exclusive right of one process of the coordinator to act on an attempt.
 var migrations = []struct {
 	version int
 	apply   func(tx *sql.Tx) error
@@ -61,6 +62,10 @@ var migrations = []struct {
 	}},
 	{version: 6, apply: func(tx *sql.Tx) error {
 		_, err := tx.Exec(closureSchema)
+		return err
+	}},
+	{version: 7, apply: func(tx *sql.Tx) error {
+		_, err := tx.Exec(stepSchema)
 		return err
 	}},
 }

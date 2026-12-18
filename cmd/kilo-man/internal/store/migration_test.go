@@ -209,8 +209,8 @@ func TestUpdateOfTheM1DatabaseKeepsEveryRecord(t *testing.T) {
 		t.Fatalf("Open() базы M1 error = %v", err)
 	}
 	applied, err := updated.Migrations(ctx)
-	if err != nil || len(applied) != 6 {
-		t.Fatalf("Migrations() после обновления = %+v, %v; want версии с 1 по 6", applied, err)
+	if err != nil || len(applied) != 7 {
+		t.Fatalf("Migrations() после обновления = %+v, %v; want версии с 1 по 7", applied, err)
 	}
 	for i, change := range migrations {
 		if applied[i].Version != change.version || applied[i].AppliedAt.IsZero() {
