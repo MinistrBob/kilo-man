@@ -24,6 +24,20 @@ type branchFixture struct {
 
 func newBranchFixture(t *testing.T) branchFixture {
 	t.Helper()
+	// A clean machine: Git has no configuration of its own — no global and no system file, no
+	// home directory to read one from, no configuration through the environment and no identity
+	// in it —, so the step cannot take the identity of whoever runs the tests.
+	empty := t.TempDir()
+	for name, value := range map[string]string{"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+		"GIT_CONFIG_SYSTEM": "/dev/null", "GIT_CONFIG_COUNT": "0", "GIT_CONFIG": "/dev/null",
+		"HOME": empty, "XDG_CONFIG_HOME": empty, "XDG_CONFIG_DIRS": empty} {
+		t.Setenv(name, value)
+	}
+	for _, name := range []string{"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+		"EMAIL"} {
+		t.Setenv(name, "")
+		_ = os.Unsetenv(name)
+	}
 	origin, repo := project(t)
 	seed := filepath.Join(filepath.Dir(repo), "seed")
 	worktree := filepath.Join(t.TempDir(), "issue-9")
@@ -97,6 +111,11 @@ func TestUpdateBranchMergesTheBaseAndPushes(t *testing.T) {
 	}
 	if !gitFileGone(t, f.task.Path, "MERGE_HEAD") {
 		t.Error("после обновления MERGE_HEAD на месте: слияние не завершено")
+	}
+	// The merge commit is made under the identity of the coordinator, whatever Git is configured
+	// with on the machine.
+	if author := gitFixture(t, f.task.Path, "log", "-1", "--format=%an <%ae>"); author != "kilo-man <kilo-man@localhost>" {
+		t.Errorf("автор коммита слияния = %q; want удостоверение КМ kilo-man <kilo-man@localhost>", author)
 	}
 	// A branch that already holds the base is left as it stands: the commit does not change.
 	if again, err := f.calls.UpdateBranch(ctx, f.task, "origin/develop"); err != nil || again != head {

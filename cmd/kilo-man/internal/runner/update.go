@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -25,9 +26,11 @@ var ErrDirtyWorktree = errors.New("в рабочей копии задачи е�
 // it stood on before. A worktree that was removed is made anew from the branch of the task. A
 // worktree with uncommitted changes is refused with ErrDirtyWorktree, and a conflict with
 // ErrBranchConflict: nothing is solved, the merge is taken back and the worktree stays as it
-// was. The push goes through Git, with the credentials the fetch of Prepare runs under; the
-// adapter of GitHub is not asked, so nothing here can start a deploy. In the container mode the
-// worktree lives in the container of the call and the answer is ErrNoWorktree.
+// was. The merge commit is made and the push is done under the identity of the coordinator,
+// named for the commands of this step alone. The push goes through Git, with the credentials the
+// fetch of Prepare runs under; the adapter of GitHub is not asked, so nothing here can start a
+// deploy. In the container mode the worktree lives in the container of the call and the answer
+// is ErrNoWorktree.
 func (c *Calls) UpdateBranch(ctx context.Context, workspace store.Workspace, base string) (string, error) {
 	if c.containers != nil {
 		return "", fmt.Errorf("%w: в контейнерном режиме worktree задачи лежит в контейнере вызова", ErrNoWorktree)
@@ -57,7 +60,7 @@ func (c *Calls) UpdateBranch(ctx context.Context, workspace store.Workspace, bas
 	if _, err := git(ctx, c.workspace.Repo, "fetch", "origin"); err != nil {
 		return "", fmt.Errorf("fetch в %s: %w", c.workspace.Repo, err)
 	}
-	if _, err := git(ctx, path, "merge", "--no-edit", base); err != nil {
+	if _, err := gitOfTheCoordinator(ctx, path, "merge", "--no-edit", base); err != nil {
 		// git names its output in the error; a conflict says so in it.
 		if !conflicted(err.Error()) {
 			return "", fmt.Errorf("git merge %s в %s: %w", base, path, err)
@@ -73,10 +76,31 @@ func (c *Calls) UpdateBranch(ctx context.Context, workspace store.Workspace, bas
 	if err != nil {
 		return "", fmt.Errorf("коммит worktree %s: %w", path, err)
 	}
-	if _, err := git(ctx, path, "push", "--quiet", "origin", branch); err != nil {
+	if _, err := gitOfTheCoordinator(ctx, path, "push", "--quiet", "origin", branch); err != nil {
 		return "", fmt.Errorf("push ветки %s: %w", branch, err)
 	}
 	return head, nil
+}
+
+// The identity of the coordinator for the commits the update of the branch of the task makes. The
+// step names it for its own commands alone: it must not depend on the Git configuration of
+// whoever runs the coordinator — a clean machine has none —, and neither the configuration of the
+// repository of the project nor the global one is touched.
+const (
+	coordinatorName  = "kilo-man"
+	coordinatorEmail = "kilo-man@localhost"
+)
+
+// gitOfTheCoordinator runs git in dir under the identity of the coordinator and returns its
+// trimmed output; a failed command names its output in the error.
+func gitOfTheCoordinator(ctx context.Context, dir string, args ...string) (string, error) {
+	command := append([]string{"-C", dir, "-c", "user.name=" + coordinatorName, "-c", "user.email=" + coordinatorEmail},
+		args...)
+	out, err := exec.CommandContext(ctx, "git", command...).CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 // conflicted reports whether the output of a failed merge names a conflict.
