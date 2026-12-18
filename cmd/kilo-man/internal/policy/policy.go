@@ -70,12 +70,31 @@ var decided = []string{FlagException, FlagPR, FlagProtected, FlagCloseIssue}
 // changes the policy lists under the key gates; the admission of the merge reads them.
 var Protected = []string{"Makefile", ".github/", "AGENTS.md", ".kilo/", "docs/spec.md", "docs/changes/", "docs/design/"}
 
+// AgentKeys are the keys of the object agent: what the agents of the coordinator do by
+// themselves. Every one is off by default — the service leads no task, and the human is asked —;
+// the file refuses an unknown key of the object and a value that is not a boolean.
+var AgentKeys = []string{"automation", "branch_autoupdate"}
+
+// FlagAutomation names the key that turns the leading of the tasks of the project over to the
+// service: on — the service polls the label, reserves the issues and leads the tasks of this
+// project by itself; off — the service leads none of them, and the commands of the command line
+// work as before. A running service is needed beside the key: the key says which projects the
+// service leads, and the service of the stand says whether anything is led at all.
+const FlagAutomation = "automation"
+
+// FlagBranchAutoupdate names the key that turns the update of the branch of the task over to the
+// coordinator when the working branch moved after the PASS: on — the coordinator merges the
+// working branch into the branch of the task and pushes, and the new commit passes the checks
+// and the review anew by itself; off — the coordinator asks the human, whose answer makes the
+// coordinator do the same or ends the attempt.
+const FlagBranchAutoupdate = "branch_autoupdate"
+
 // keys are the keys of the file of the policy. initiators, spec, owner, admins and gates are
 // optional: without them the commands of M1 work as before, the assignment of an issue refuses
 // with the cause, no answer of the discussion decides a wait for the human, and the coordinator
 // lets through no change of the gates.
-var keys = []string{"admins", "automation", "app_checks", "gates", "human", "initiators", "owner", "repo", "branches",
-	"checks", "paths", "reviewer", "spec"}
+var keys = []string{"admins", "agent", "automation", "app_checks", "gates", "human", "initiators", "owner", "repo",
+	"branches", "checks", "paths", "reviewer", "spec"}
 
 // Check is one required check of the target project with its source and, for a check of an
 // application, the application it is bound to. It is what the adapter of GitHub matches,
@@ -107,6 +126,7 @@ type Policy struct {
 	Automation bool            `json:"automation"`
 	AppChecks  bool            `json:"app_checks"`
 	Human      map[string]bool `json:"human"`
+	Agent      map[string]bool `json:"agent"`
 	Initiators []string        `json:"initiators,omitempty"`
 	Spec       *Spec           `json:"spec,omitempty"`
 	Owner      string          `json:"owner,omitempty"`
@@ -240,7 +260,7 @@ func parse(path string, content []byte) (Policy, error) {
 			return Policy{}, err
 		}
 		if p.Automation {
-			return Policy{}, invalid(path, "ключ automation: фоновая выдача не реализована (M2-06); оставьте false")
+			return Policy{}, invalid(path, "ключ automation: фоновая выдача включается ключом agent.automation политики ТП; здесь оставьте false")
 		}
 	}
 	// The key is off unless it is turned on. A check of an application that is listed while it
@@ -279,6 +299,12 @@ func parse(path string, content []byte) (Policy, error) {
 			return Policy{}, err
 		}
 	}
+	p.Agent = map[string]bool{}
+	if raw, ok := file["agent"]; ok {
+		if err := agentOf(path, raw, p.Agent); err != nil {
+			return Policy{}, err
+		}
+	}
 	if err := required(path, file, "repo", &p.Repo); err != nil {
 		return Policy{}, err
 	}
@@ -307,6 +333,40 @@ func parse(path string, content []byte) (Policy, error) {
 		return Policy{}, invalid(path, "ключ reviewer: укажите учётную запись GitHub роли reviewer")
 	}
 	return p, nil
+}
+
+// agentOf reads the object agent into agent: every key of AgentKeys is a boolean there. An
+// unknown key of the object and a value of the wrong type are refused with the cause.
+func agentOf(path string, raw json.RawMessage, agent map[string]bool) error {
+	object := map[string]json.RawMessage{}
+	if err := value(path, "agent", raw, &object); err != nil {
+		return err
+	}
+	for _, name := range sortedKeys(object) {
+		if !slices.Contains(AgentKeys, name) {
+			return invalid(path, "неизвестный ключ %q", "agent."+name)
+		}
+		var on bool
+		if err := value(path, "agent."+name, object[name], &on); err != nil {
+			return err
+		}
+		agent[name] = on
+	}
+	return nil
+}
+
+// LeadsByItself reports whether the service leads the tasks of the project by itself
+// (agent.automation). A policy that does not name the key does not: the commands of the command
+// line work as before, and the service passes the project by.
+func (p Policy) LeadsByItself() bool {
+	return p.Agent[FlagAutomation]
+}
+
+// UpdatesTheBranch reports whether the coordinator updates the branch of the task by itself
+// when the working branch moved after the PASS (agent.branch_autoupdate). A policy that does not
+// name the key does not: the human is asked.
+func (p Policy) UpdatesTheBranch() bool {
+	return p.Agent[FlagBranchAutoupdate]
 }
 
 // flagsOf reads the object of the flags of the human into human, which already holds the

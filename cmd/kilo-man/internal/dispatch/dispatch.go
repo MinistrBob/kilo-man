@@ -545,7 +545,7 @@ func (d *Dispatcher) waitCI(ctx context.Context, attempt store.Attempt) (Result,
 		}
 		// The stage reviewing follows the start of the call: without a free slot the attempt
 		// waits for one, and no rework is issued.
-		free, err := d.store.FreeSlot(ctx, d.config.Slots)
+		free, err := d.slotFree(ctx, attempt.ID)
 		if err != nil {
 			return Result{}, err
 		}
@@ -628,7 +628,7 @@ func (d *Dispatcher) review(ctx context.Context, attempt store.Attempt) (Result,
 func (d *Dispatcher) callReviewer(ctx context.Context, attempt store.Attempt, pull store.PullRequest,
 	spent int) (Result, error) {
 	if spent > 0 {
-		free, err := d.store.FreeSlot(ctx, d.config.Slots)
+		free, err := d.slotFree(ctx, attempt.ID)
 		if err != nil {
 			return Result{}, err
 		}

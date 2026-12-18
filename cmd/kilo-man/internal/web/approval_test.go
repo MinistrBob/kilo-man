@@ -42,15 +42,17 @@ func approvalStore(t *testing.T, kind string) (*store.Store, string) {
 
 // TestCardShowsTheWaitForAnApprovalOfTheMergeAndWhoEndedIt covers the card of the task that
 // waits for an approval of the merge — of the pull request by human.pr or of the changes of its
-// gates by human.protected: the question names the kind, the commit and the discussion of the
-// pull request where the owner answers, and the source of the resolution is the wait with the
-// link to that discussion. An attempt that ended without success names the owner and the refusal
-// when the refusal of such an approval ended it; when the approval stood and the coordinator
-// ended the attempt by a flag of the policy, the panel names that flag — human.protected — and
-// not the exception.
+// gates by human.protected —, and for a hold of the admission that asks the owner — the working
+// branch moved (base-moved) or the body of the issue changed (criteria-edited): the question
+// names the kind, the commit and the discussion of the pull request where the owner answers, and
+// the source of the resolution is the wait with the link to that discussion. An attempt that
+// ended without success names the owner and the refusal when the refusal of such an approval or
+// of such a hold ended it; when the approval stood and the coordinator ended the attempt by a
+// flag of the policy, the panel names that flag — human.protected — and not the exception.
 func TestCardShowsTheWaitForAnApprovalOfTheMergeAndWhoEndedIt(t *testing.T) {
 	ctx := context.Background()
-	for _, kind := range []string{dispatch.PRKind, dispatch.ProtectedKind} {
+	for _, kind := range []string{dispatch.PRKind, dispatch.ProtectedKind, dispatch.BaseMovedKind,
+		dispatch.CriteriaEditedKind} {
 		st, path := approvalStore(t, kind)
 		waiting, err := readerOf(path).Card(ctx, 3)
 		if err != nil || waiting.Stage != store.StageNeedsHuman || waiting.Question == nil || waiting.Question.Kind != kind ||

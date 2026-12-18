@@ -1,0 +1,355 @@
+package dispatch
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/policy"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/queue"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
+)
+
+// ServiceGitHub is what the service asks of GitHub: everything the dispatcher asks and
+// everything the poll of the ready label asks. The adapter of GitHub is a ServiceGitHub.
+type ServiceGitHub interface {
+	GitHub
+	queue.Source
+}
+
+// ServiceConfig is how the service leads the tasks of one registered project without a
+// command of the operator. The trusted parameters — the repository, the working branch, the
+// required checks, the reviewer, the allowed paths, the accepted revision of the spec and the
+// flags of the human — come from the policy of the project; the config names what the policy
+// does not keep: where the worktrees of the tasks are made, the model of the roles and the
+// parameters of the dispatcher, as the command dispatch takes them.
+type ServiceConfig struct {
+	Project     string        // registered project in the form owner/name
+	Slots       int           // common limit of simultaneously running agents
+	Label       string        // label of the background path, queue.DefaultLabel when empty
+	Worktrees   string        // absolute directory the worktrees of the tasks are made in
+	Model       string        // model of the roles in the form provider/model
+	Timeout     time.Duration // time limit of one call
+	Reworks     int           // limit of reworks of the task, DefaultReworks when zero
+	MergeMethod string        // merge, squash or rebase; the merge commit by default
+
+	// RetryPause is how long the steps wait before they repeat an action that failed because
+	// GitHub was unavailable, and Lease names the process of the service for the right to the
+	// step of every task it leads.
+	RetryPause time.Duration
+	Lease      StepLease
+}
+
+// Service leads the tasks of one registered project from the poll of the label to the confirmed
+// result: it issues the ready issues, performs the steps of the dispatcher, admits the pull
+// requests and merges them, and reads the answer of the human where the policy waits for one.
+// Every action on a task goes through Hold: the service and the commands of the command line
+// share the right to the step, so they never act on one attempt at the same time.
+type Service struct {
+	store    *store.Store
+	github   ServiceGitHub
+	roles    Roles
+	config   ServiceConfig
+	project  store.Project
+	settings policy.Policy
+}
+
+// NewService returns the service for the store, the GitHub adapter, the executor of the roles
+// and the config. The registered project and its policy are read before the service starts: a
+// project that is not registered, or a policy that cannot be read, is the error. A project
+// whose policy does not turn the leading over to the service (agent.automation off or absent)
+// is no error: the service starts and passes the project by in every round.
+func NewService(st *store.Store, gh ServiceGitHub, roles Roles, config ServiceConfig) (*Service, error) {
+	switch {
+	case st == nil || gh == nil || roles == nil:
+		return nil, fmt.Errorf("%w: хранилище, GitHub и исполнитель должны быть заданы", ErrInvalid)
+	case config.Project == "":
+		return nil, fmt.Errorf("%w: ТП службы должен быть назван", ErrInvalid)
+	case !filepath.IsAbs(config.Worktrees):
+		return nil, fmt.Errorf("%w: каталог worktree службы должен быть абсолютным, получен %q", ErrInvalid, config.Worktrees)
+	case config.Model == "":
+		return nil, fmt.Errorf("%w: модель ролей службы должна быть заполнена", ErrInvalid)
+	case config.Timeout <= 0:
+		return nil, fmt.Errorf("%w: таймаут должен быть положительным, получен %s", ErrInvalid, config.Timeout)
+	case config.Slots < 1:
+		return nil, fmt.Errorf("%w: предел слотов должен быть положительным, получен %d", ErrInvalid, config.Slots)
+	case config.Reworks < 0:
+		return nil, fmt.Errorf("%w: предел доработок не может быть отрицательным, получен %d", ErrInvalid, config.Reworks)
+	case config.RetryPause < 0:
+		return nil, fmt.Errorf("%w: пауза повтора не может быть отрицательной, получен %s", ErrInvalid, config.RetryPause)
+	case config.Lease.Owner == "" || config.Lease.Term <= 0:
+		return nil, fmt.Errorf("%w: служба должна назвать себя владельцем права на шаг и срок права", ErrInvalid)
+	}
+	ctx := context.Background()
+	project, err := st.ProjectByName(ctx, config.Project)
+	if err != nil {
+		return nil, err
+	}
+	settings, err := policy.LoadRegistered(project.PolicyPath, project.Name)
+	if err != nil {
+		return nil, err
+	}
+	if config.Reworks == 0 {
+		config.Reworks = DefaultReworks
+	}
+	method, err := github.NormalizeMergeMethod(config.MergeMethod)
+	if err != nil {
+		return nil, fmt.Errorf("%w: метод мержа должен быть одним из %s, %s или %s",
+			ErrInvalid, github.MergeCommit, github.MergeSquash, github.MergeRebase)
+	}
+	config.MergeMethod = method
+	return &Service{store: st, github: gh, roles: roles, config: config, project: project, settings: settings}, nil
+}
+
+// TaskStep is what one round did with one task: where its attempt stands, or why the round
+// performed nothing. Held means another process of the coordinator holds the right to the step;
+// Error is the cause of a step that failed and left the attempt where it stood.
+type TaskStep struct {
+	Task   int64  `json:"task"`
+	Stage  string `json:"stage,omitempty"`
+	Reason string `json:"reason,omitempty"`
+	SHA    string `json:"sha,omitempty"`
+	Held   bool   `json:"held"`
+	Error  string `json:"error,omitempty"`
+}
+
+// RoundReport is the result of one round of the service: what the poll did with the issues of
+// the label, why the poll could not ask GitHub, why the round passed the project by, and what
+// the round did with every task.
+type RoundReport struct {
+	Poll      *queue.Report `json:"poll,omitempty"`
+	PollError string        `json:"poll_error,omitempty"`
+	Skipped   string        `json:"skipped,omitempty"`
+	Steps     []TaskStep    `json:"steps"`
+}
+
+// Round polls the label of the project and performs one step under every task that has an
+// active attempt — only while the policy of the project turns the leading over to the service
+// (agent.automation): the policy is read anew before every round, and a project whose key is off
+// or absent is passed by with the cause in the report — nothing is polled, reserved or issued,
+// and the commands of the command line work for it as before. A policy that cannot be read keeps
+// the round from acting with its cause, as it keeps every new action of the project. The poll
+// asks GitHub outside any transaction of the storage, and so does every step: the storage is
+// read and written in short transactions, and the right to the step is a record, not an open
+// transaction. A task whose right another process holds is left to that process and reported as
+// held. A step that fails names its cause and changes nothing: the attempt stands where it
+// stood, and the next round asks again. Only a storage that cannot be read ends the round with
+// an error.
+func (s *Service) Round(ctx context.Context) (RoundReport, error) {
+	report := RoundReport{}
+	if err := s.reload(ctx); err != nil {
+		report.PollError = err.Error()
+		return report, nil
+	}
+	if !s.settings.LeadsByItself() {
+		report.Skipped = fmt.Sprintf("agent.automation выключен в политике ТП %s: служба задачи этого ТП не ведёт",
+			s.config.Project)
+		return report, nil
+	}
+	polled, err := queue.Poll(ctx, s.store, s.github, queue.PollInput{Project: s.config.Project, Slots: s.config.Slots,
+		Label: s.config.Label})
+	switch {
+	case err != nil:
+		// GitHub could not be asked, or the project cannot issue: the tasks already reserved go on.
+		report.PollError = err.Error()
+	default:
+		report.Poll = &polled
+	}
+	tasks, err := s.store.Tasks(ctx)
+	if err != nil {
+		return report, err
+	}
+	for _, task := range tasks {
+		if ctx.Err() != nil {
+			return report, ctx.Err()
+		}
+		step, err := s.lead(ctx, task)
+		if err != nil && !errors.Is(err, ErrStepTaken) && ctx.Err() == nil {
+			step.Error = err.Error()
+		}
+		report.Steps = append(report.Steps, step)
+	}
+	return report, nil
+}
+
+// reload reads the policy of the project anew before a round: the owner may turn the leading of
+// the project off in the file of the policy, and the service stops leading with the next round.
+func (s *Service) reload(ctx context.Context) error {
+	settings, err := policy.LoadRegistered(s.project.PolicyPath, s.project.Name)
+	if err != nil {
+		return err
+	}
+	s.settings = settings
+	return nil
+}
+
+// lead performs one step of the task under the right to it: the dispatcher's step while the
+// attempt develops, is reviewed or waits for the human, and the merge step — the admission, the
+// request and the checks of the push to the working branch — once the review passed. A task
+// without an active attempt, and an attempt that ended — done or without success —, gets no
+// step. A step that follows a step of a process that died with its right not freed begins with
+// the check of the dispatcher: what the former step left behind — a call, a pull request, a
+// merge request or an answer — is read from GitHub before anything is repeated.
+func (s *Service) lead(ctx context.Context, task store.Task) (TaskStep, error) {
+	attempt, err := s.store.ActiveAttempt(ctx, task.ID)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return TaskStep{Task: task.ID}, nil
+	case err != nil:
+		return TaskStep{Task: task.ID}, err
+	case attempt.Stage == store.StageDone || attempt.Stage == store.StageUnsuccessful:
+		return s.stepOf(task.ID, attempt.Stage, attempt.Reason, attempt.SHA), nil
+	}
+	result, err := Hold(ctx, s.store, task.ID, s.config.Lease, s.underRight(task))
+	if errors.Is(err, ErrStepTaken) {
+		return TaskStep{Task: task.ID, Held: true}, err
+	}
+	return s.stepOf(task.ID, result.Stage, result.Reason, result.SHA), err
+}
+
+func (s *Service) stepOf(task int64, stage, reason, sha string) TaskStep {
+	return TaskStep{Task: task, Stage: stage, Reason: reason, SHA: sha}
+}
+
+// underRight is the step the service performs while it holds the right to the attempt of the
+// task. takenOver says the right came from a process whose term ran out: the check of the
+// dispatcher runs first, and only then the step.
+func (s *Service) underRight(task store.Task) func(context.Context, bool) (Result, error) {
+	return func(ctx context.Context, takenOver bool) (Result, error) {
+		lead, merger, err := s.dispatchers(ctx, task)
+		if err != nil {
+			return Result{}, err
+		}
+		if takenOver {
+			if _, err := lead.Recover(ctx, task.ID); err != nil {
+				return Result{}, err
+			}
+		}
+		attempt, err := s.store.ActiveAttempt(ctx, task.ID)
+		if err != nil {
+			return Result{}, err
+		}
+		if mergeStep(attempt.Stage) {
+			return s.merge(ctx, merger, task.ID)
+		}
+		result, err := lead.Step(ctx, task.ID)
+		if err != nil || result.Stage != store.StageReviewed {
+			return result, err
+		}
+		// The review passed in this very step: the admission and the merge follow without waiting
+		// for another round.
+		return s.merge(ctx, merger, task.ID)
+	}
+}
+
+// mergeStep reports whether the attempt stands where the merge step acts: the review passed, the
+// checks of the push to the working branch are waited for, or the issue is being closed.
+func mergeStep(stage string) bool {
+	return stage == store.StageReviewed || stage == store.StageTargetCI || stage == store.StageClosing
+}
+
+func (s *Service) merge(ctx context.Context, merger *Dispatcher, taskID int64) (Result, error) {
+	merged, err := merger.Merge(ctx, taskID)
+	return merged.Result, err
+}
+
+// dispatchers builds the dispatcher of the steps of the task and the dispatcher of its merge
+// steps, as the commands dispatch and merge do, from the policy of the project and the config
+// of the service. The worktree and the branch are the task's own once the task has them; before
+// the first assignment they are made from the number of the issue.
+func (s *Service) dispatchers(ctx context.Context, task store.Task) (*Dispatcher, *Dispatcher, error) {
+	worktree := filepath.Join(s.config.Worktrees, fmt.Sprintf("issue-%d", task.Number))
+	branch := fmt.Sprintf("feature/%d-issue", task.Number)
+	if own, err := s.store.Workspace(ctx, task.ID); err == nil {
+		worktree, branch = own.Path, own.Branch
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return nil, nil, err
+	}
+	exception := ExceptionOf(&s.settings)
+	base := workingBranch(s.settings.Working)
+	lead, err := New(s.store, s.github, s.roles, Config{Repo: s.settings.Repo, Base: base, Worktree: worktree,
+		Branch: branch, Spec: specLink(s.settings), Checks: s.settings.Checks, Allowed: s.settings.Paths,
+		Reviewer: s.settings.Reviewer, Model: s.config.Model, Timeout: s.config.Timeout, Reworks: s.config.Reworks,
+		Slots: s.config.Slots, RetryPause: s.config.RetryPause, Exception: exception, MergeMethod: s.config.MergeMethod})
+	if err != nil {
+		return nil, nil, err
+	}
+	merger, err := NewMerger(s.store, s.github, MergeConfig{Repo: s.settings.Repo, Base: base, Checks: s.settings.Checks,
+		Reviewer: s.settings.Reviewer, Allowed: s.settings.Paths, Method: s.config.MergeMethod,
+		RetryPause: s.config.RetryPause, Exception: exception})
+	if err != nil {
+		return nil, nil, err
+	}
+	// The merge step updates the branch of the task through the executor when the working branch
+	// moved, by itself under agent.branch_autoupdate or by the answer of the owner.
+	merger = merger.WithExecutor(s.roles)
+	return lead, merger, nil
+}
+
+// workingBranch names the base branch of the pull request for the working branch of the policy:
+// the name of the branch without the name of its remote, as origin/develop gives develop.
+func workingBranch(base string) string {
+	if _, name, found := strings.Cut(base, "/"); found {
+		return name
+	}
+	return base
+}
+
+// specLink is the link to the accepted revision of the spec the assignment of the task names:
+// the spec of the policy at the commit the owner accepted.
+func specLink(settings policy.Policy) string {
+	if settings.Spec == nil {
+		return ""
+	}
+	return fmt.Sprintf("https://github.com/%s/blob/%s/%s", settings.Repo, settings.Spec.Accepted, settings.Spec.Path)
+}
+
+// Serve runs rounds of the service with a pause between them until ctx ends, and hands every
+// round to report. A round that fails because the storage cannot be read ends the service with
+// the cause; a step that fails or a right another process holds is part of the report and does
+// not end the service. A service stopped in the middle of a round ends with nil: the step it did
+// not finish is read anew by the next holder of the right.
+func (s *Service) Serve(ctx context.Context, interval time.Duration, report func(RoundReport, error)) error {
+	if interval <= 0 {
+		return fmt.Errorf("%w: интервал службы должен быть положительным, получен %s", ErrInvalid, interval)
+	}
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		round, err := s.Round(ctx)
+		if report != nil {
+			report(round, err)
+		}
+		if err != nil && ctx.Err() == nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(interval):
+		}
+	}
+}
+
+// ExceptionOf is what the commands of the dispatcher and the service take from the policy of
+// the registered project for an exception of the task, for the approvals of the merge and for
+// the closing of the issue: the flags human.exception, human.pr, human.protected and
+// human.close_issue — off means the coordinator decides by its rule instead of waiting for the
+// human —, the changes of the gates the policy lists for the coordinator, the version of the
+// policy and who decides for the project. An installation without a policy gets nil: there the
+// attempt goes to the human as in M1, the merge waits for no approval, every change of the
+// gates holds the merge and the operator closes the issue.
+func ExceptionOf(settings *policy.Policy) *Exception {
+	if settings == nil {
+		return nil
+	}
+	return &Exception{Human: settings.WaitsForTheHuman(policy.FlagException),
+		AutoMerge: !settings.WaitsForTheHuman(policy.FlagPR), AutoGates: !settings.WaitsForTheHuman(policy.FlagProtected),
+		AutoClose: !settings.WaitsForTheHuman(policy.FlagCloseIssue), AutoUpdate: settings.UpdatesTheBranch(),
+		Gates: settings.Gates, Version: settings.Version, Deciders: *settings}
+}

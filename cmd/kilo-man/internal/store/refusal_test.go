@@ -92,8 +92,8 @@ func TestTheVersionOfTheColumnThatIsAlreadyThereIsOnlyRecorded(t *testing.T) {
 		t.Fatalf("Open() базы без записей версий error = %v; want миграции применены повторно без отказа", err)
 	}
 	t.Cleanup(func() { again.Close() })
-	if applied, err := again.Migrations(context.Background()); err != nil || len(applied) != 6 {
-		t.Errorf("Migrations() = %+v, %v; want шесть записанных версий", applied, err)
+	if applied, err := again.Migrations(context.Background()); err != nil || len(applied) != 7 {
+		t.Errorf("Migrations() = %+v, %v; want семь записанных версий", applied, err)
 	}
 }
 
@@ -128,8 +128,8 @@ func TestUpdateOfTheM1DatabaseGetsTheRefusal(t *testing.T) {
 	if stored, err := last.Notice(ctx, opened.ID); err != nil || stored.Refusal != "комментарий: автор не владелец ТП" {
 		t.Errorf("Notice() после повторного открытия = отказ %q, %v; want причина сохранена", stored.Refusal, err)
 	}
-	if applied, err := last.Migrations(ctx); err != nil || len(applied) != 6 || applied[4].Version != 5 || applied[5].Version != 6 {
-		t.Errorf("Migrations() = %+v, %v; want версии 1, 2, 3, 4, 5 и 6", applied, err)
+	if applied, err := last.Migrations(ctx); err != nil || len(applied) != 7 || applied[4].Version != 5 || applied[5].Version != 6 {
+		t.Errorf("Migrations() = %+v, %v; want версии с 1 по 7", applied, err)
 	}
 	live, err := OpenReadonly(path)
 	if err != nil {

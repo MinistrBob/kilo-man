@@ -473,7 +473,7 @@ func (r recovery) cutOffByRestart() bool {
 // names the repeats of the review spent on the HEAD before the interrupted call, which spends
 // none: its entry is of the kind of the interruption.
 func (d *Dispatcher) reviewWait(ctx context.Context, attempt store.Attempt, lead string) (Result, error) {
-	free, err := d.store.FreeSlot(ctx, d.config.Slots)
+	free, err := d.slotFree(ctx, attempt.ID)
 	if err != nil {
 		return Result{}, err
 	}

@@ -100,6 +100,8 @@ func TestAClosedPredecessorWhoseIssueIsNotConfirmedClosedStandsInTheWay(t *testi
 			want: "предшественник #59 закрыт, но результат не подтверждён: попытка в стадии needs-human"},
 		{name: "cancelled closing ends without success", state: "closed", stage: store.StageUnsuccessful,
 			want: "предшественник #59 закрыт, но результат не подтверждён: попытка в стадии unsuccessful"},
+		{name: "checks of the merge awaited, predecessor closed", state: "closed", stage: store.StageTargetCI,
+			want: "предшественник #59 закрыт, но результат не подтверждён: попытка в стадии target-ci"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, gh, _ := pollFixture(t)
