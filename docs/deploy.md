@@ -18,12 +18,13 @@
 
 ## Каркас тестового стенда
 
-Каркас собирается из одного исходника в два образа (`Dockerfile`): `coordinator` — Go-сервис с базой и журналом, `executor` — Kilo CLI со стеком тестового ТП. `compose.yml` запускает сервис `coordinator` и описывает шаблон `executor` для ручных проверок (профиль `manual`); контейнер каждого вызова создаёт координатор через Docker Engine API. [Карта компонента](design/deployment.md)
+Каркас собирается из одного исходника в два образа (`Dockerfile`): `coordinator` — Go-сервис с базой и журналом, `executor` — Kilo CLI со стеком тестового ТП. `compose.yml` запускает сервис `coordinator`, описывает шаблон `executor` для ручных проверок (профиль `manual`) и сервис `leader` — службу, которая сама ведёт задачи (профиль `lead`); контейнер каждого вызова создаёт координатор через Docker Engine API. [Карта компонента](design/deployment.md)
 
 Контракт образов и Compose:
 
 - **Исполнитель.** `ENTRYPOINT ["kilo-man", "executor"]`, `CMD ["--listen", ":8080", "--logs", "/var/log/kilo-man"]`, пользователь uid 1000, `HOME=/home/kilo`, рабочий каталог `/work`. Внутри контейнера `/work` — рабочие копии Git, `/home/kilo/.config/kilo` — роли и настройки Kilo, `/home/kilo/.local/share/kilo` — сессии Kilo, `/var/log/kilo-man` — полные логи вызовов `call-<id>.log`.
 - **Координатор.** `restart: unless-stopped`, данные в `/data/km` (`km.sqlite`), сокет Docker, внутренняя сеть `kilo-man_internal` без опубликованных портов. Команда сервиса: `kilo-man coordinator --db /data/km/km.sqlite --docker /var/run/docker.sock --executor-image <образ> --executor-network kilo-man_internal --executor-user uid:gid --executor-binds <спецификация>… --executor-env-file /run/kilo-man/executor.env`. Список `--executor-binds` повторяет монтирования шаблона `x-executor` из `compose.yml` (якорь `&executor-volumes`).
+- **Служба ведения задач.** Тот же образ, те же монтирования и параметры исполнителя, `restart: unless-stopped`. Команда сервиса — команда координатора с флагом `--lead` и параметрами `KILO_MAN_LEAD_*` из `.env`: `kilo-man coordinator --db /data/km/km.sqlite --lead --project <ТП> --worktrees /work --model <модель> …`. Запускается только с профилем `lead` и работает с той же базой, что координатор: право на шаг в SQLite не даёт двум процессам выполнить один шаг. Как служба ведёт задачу — [service-leading-the-task](dev/service-leading-the-task.md).
 - **Контейнер вызова.** Имя `kilo-man-call-<id>`, метки `kilo-man.call`, `kilo-man.mark`, `kilo-man.attempt`, `RestartPolicy no`, без capabilities (`CapDrop ALL`) и с `no-new-privileges` — как у шаблона `executor`. Координатор обращается к исполнителю по имени в сети Compose: `http://kilo-man-call-<id>:8080`. Клиент Docker обращается к Engine API без версии в пути — проверено на Docker 29.9.2 (API 1.56); при смене демона версию зафиксировать в путях.
 
 ### 1. Сборка образов
@@ -85,6 +86,8 @@ docker compose logs --tail=50 coordinator
 ```
 
 Сервис проверяет хранилище при старте: при недоступной базе он пишет причину и завершается с ненулевым кодом. Затем каждые 10 секунд (`--interval`) он сверяет каждый вызов без подтверждённой остановки и пишет по одной строке на результат в stderr.
+
+Служба, которая сама ведёт задачи, запускается отдельно и только для зарегистрированного ТП: заполни `KILO_MAN_LEAD_PROJECT` и `KILO_MAN_LEAD_MODEL` в `.env`, зарегистрируй ТП командой `connect`, затем `docker compose --profile lead up -d leader`. Без проекта или модели служба откажет запускаться со справкой. Каждый раунд она пишет по строке на задачу: стадия с причиной, «шаг выполняет другой процесс КМ» или причина невыполненного шага. Оба сервиса — `coordinator` и `leader` — могут работать на одной базе вместе: сверку остановок они выполняют одинаково, а шаги задач ведёт только `leader`.
 
 ### 6. Проверки критериев стенда
 
