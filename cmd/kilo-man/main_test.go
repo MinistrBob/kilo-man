@@ -67,6 +67,66 @@ func TestUnknownArgument(t *testing.T) {
 	}
 }
 
+// TestCommandsRefuseTheStepAnotherProcessHolds covers the commands of the dispatcher against the
+// service that leads the tasks: while another process of the coordinator holds the right to the
+// step of the attempt, admit and merge refuse before GitHub is asked, change nothing and free
+// no right; once the right is released the command takes it and goes its own way.
+func TestCommandsRefuseTheStepAnotherProcessHolds(t *testing.T) {
+	var asked int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked++
+		w.WriteHeader(http.StatusNotFound)
+		io.WriteString(w, `{"message":"Not Found"}`)
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	db := filepath.Join(t.TempDir(), "kilo-man.db")
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	ctx := context.Background()
+	reserved, err := st.Reserve(ctx, github.Issue{RepoID: "R", IssueID: "I_12", Number: 12, Title: "Один шаг",
+		Body: "Тело", URL: "https://github.com/example/tp/issues/12"}, 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	// Служба держит право на шаг попытки, как во время своего раунда.
+	if _, _, err := st.TakeStep(ctx, reserved.Attempt.ID, "service", time.Minute); err != nil {
+		t.Fatalf("TakeStep() error = %v", err)
+	}
+	full := []string{"--db", db, "--task", strconv.Itoa(int(reserved.Task.ID)), "--github", "example/tp",
+		"--checks", "check", "--reviewer", "reviewer-bot"}
+	for _, command := range []string{"admit", "merge"} {
+		var stdout, stderr bytes.Buffer
+		code := run(append([]string{command}, full...), &stdout, &stderr)
+		if code != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "право на шаг попытки принадлежит другому процессу КМ") {
+			t.Errorf("%s при занятом праве = %d, stdout = %q, stderr = %q; want 1 и отказ правом на шаг", command, code, stdout.String(), stderr.String())
+		}
+	}
+	if asked != 0 {
+		t.Errorf("обращений к GitHub %d; want 0: команда отказывает до запроса", asked)
+	}
+	if hold, err := st.StepHold(ctx, reserved.Attempt.ID); err != nil || hold.Owner != "service" {
+		t.Errorf("StepHold() после отказов = %+v, %v; want право службы на месте", hold, err)
+	}
+
+	// Право свободно: команда берёт его и идёт своим путём — здесь отказывает стадия, а не право.
+	if err := st.ReleaseStep(ctx, reserved.Attempt.ID, "service"); err != nil {
+		t.Fatalf("ReleaseStep() error = %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := run(append([]string{"merge"}, full...), &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "мерж запрашивается после ревью") ||
+		strings.Contains(stderr.String(), "право на шаг") {
+		t.Errorf("merge после освобождения = %d, stderr = %q; want отказ стадии, а не права", code, stderr.String())
+	}
+	if _, err := st.StepHold(ctx, reserved.Attempt.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("StepHold() после команды error = %v; want %v: команда освободила право", err, store.ErrNotFound)
+	}
+}
+
 func TestCheckSpec(t *testing.T) {
 	t.Setenv("GIT_ALLOW_PROTOCOL", "")
 	repo := t.TempDir()

@@ -35,7 +35,9 @@ const dispatchUsage = "kilo-man dispatch --db <база SQLite> --task <id> [--g
 const admitUsage = "kilo-man admit --db <база SQLite> --task <id> [--github <owner/name>] [--checks <имена через запятую>] [--reviewer <учётная запись>] [--allow <путь>] [--base <ветка ТП>] " + executorFlagsUsage + "\n"
 const mergeUsage = "kilo-man merge --db <база SQLite> --task <id> [--github <owner/name>] [--checks <имена через запятую>] [--reviewer <учётная запись>] [--allow <путь>] [--base <ветка ТП>] [--merge-method <merge|squash|rebase>] " + executorFlagsUsage + "\n"
 const executorUsage = "kilo-man executor --listen <адрес> --logs <каталог> [--kilo <путь>]\n"
-const coordinatorUsage = "kilo-man coordinator --db <база SQLite> [--interval <длительность>] " + executorFlagsUsage + "\n"
+const coordinatorUsage = "kilo-man coordinator --db <база SQLite> [--interval <длительность>] " + executorFlagsUsage + "\n" +
+	"kilo-man coordinator --db <база SQLite> --lead --project <ТП> --worktrees <каталог> --model <модель> [--interval <длительность>] [--label <метка>] [--slots <предел>] [--timeout <длительность>] [--reworks <предел>] [--merge-method <merge|squash|rebase>] [--step-term <длительность>] " + executorFlagsUsage + "\n" +
+	"С --lead служба сама ведёт задачи ТП: опрашивает метку готовых issue, выполняет шаги диспетчера, допуск и мерж; репозиторий, рабочая ветка, проверки, reviewer, разрешённые пути, принятое ТЗ и флаги участия человека — из политики ТП.\n"
 const confirmUsage = "kilo-man confirm --db <база SQLite> --task <id> " + executorFlagsUsage + "\n"
 const webUsage = "kilo-man web --db <база SQLite> --listen <адрес> --user <имя> --password-file <файл> [--slots <предел>]\n"
 
@@ -60,8 +62,23 @@ const githubTokenEnv = runner.CoordinatorTokenEnv
 // roleTimeout is the time limit of one call when the role does not set its own.
 const roleTimeout = 30 * time.Minute
 
-// checkInterval is the pause between two rechecks of the coordinator service.
+// checkInterval is the pause between two rechecks of the coordinator service, and between two
+// rounds of the service that leads the tasks.
 const checkInterval = 10 * time.Second
+
+// stepTerm is how long the right of a process of the coordinator to the step of an attempt lives
+// without a renewal. It is counted in minutes, not in the time a step takes: the renewal is a
+// write to the storage, and a term comparable to a write that waits for a busy storage lets the
+// right run out under load (dispatch.StepLease).
+const stepTerm = time.Minute
+
+// processOwner names this process of the coordinator among the holders of the right to the step
+// of an attempt: every process gets its own name, so the commands of the command line and the
+// service tell each other apart.
+var processOwner = fmt.Sprintf("kilo-man:%d:%d", os.Getpid(), time.Now().UnixNano())
+
+// cliLease is the right a command of the command line takes for the step of an attempt.
+var cliLease = dispatch.StepLease{Owner: processOwner, Term: stepTerm}
 
 // dockerSocket is the socket of the Docker daemon on the host.
 const dockerSocket = "/var/run/docker.sock"
@@ -535,13 +552,26 @@ func serveExecutor(ctx context.Context, args []string, stdout, stderr io.Writer)
 	return 0
 }
 
-// runCoordinator serves the coordinator until SIGINT or SIGTERM ends it.
+// runCoordinator serves the coordinator until SIGINT or SIGTERM ends it: without --lead it
+// rechecks the calls whose stop is not confirmed; with --lead it also leads the tasks of one
+// registered project from the poll of the label to the confirmed result.
 func runCoordinator(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("coordinator", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.Usage = func() { fmt.Fprint(stderr, coordinatorUsage) }
 	db := flags.String("db", "", "база SQLite КМ")
 	interval := flags.Duration("interval", checkInterval, "пауза между повторными сверками")
+	lead := flags.Bool("lead", false, "вести задачи ТП без команд оператора: опрос метки, шаги диспетчера, допуск и мерж")
+	leading := leadFlags{}
+	flags.StringVar(&leading.project, "project", "", "зарегистрированный ТП в виде owner/name; с --lead")
+	flags.StringVar(&leading.worktrees, "worktrees", "", "абсолютный каталог worktree задач; с --lead")
+	flags.StringVar(&leading.model, "model", "", "модель ролей в виде provider/model; с --lead")
+	flags.StringVar(&leading.label, "label", "", "метка готовых issue, по умолчанию status:ready; с --lead")
+	flags.IntVar(&leading.slots, "slots", 1, "общий предел одновременно работающих агентов; с --lead")
+	flags.DurationVar(&leading.timeout, "timeout", roleTimeout, "предел времени вызова; с --lead")
+	flags.IntVar(&leading.reworks, "reworks", 0, "предел доработок задачи, по умолчанию 3; с --lead")
+	flags.StringVar(&leading.method, "merge-method", github.MergeCommit, "метод мержа: merge, squash или rebase; с --lead")
+	flags.DurationVar(&leading.term, "step-term", stepTerm, "срок права на шаг без продления; с --lead")
 	executor := parseExecutorFlags(flags)
 	if err := flags.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -554,9 +584,26 @@ func runCoordinator(args []string, stdout, stderr io.Writer) int {
 		flags.Usage()
 		return 2
 	}
+	if *lead && (leading.project == "" || leading.worktrees == "" || leading.model == "" ||
+		leading.slots < 1 || leading.timeout <= 0 || leading.reworks < 0 || leading.term <= 0) {
+		fmt.Fprintln(stderr, "С --lead укажите --project, --worktrees и --model, положительные --slots, --timeout и --step-term и неотрицательный --reworks.")
+		flags.Usage()
+		return 2
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *lead {
+		return serveLead(ctx, *db, *interval, executor, leading, stderr)
+	}
 	return serveCoordinator(ctx, *db, *interval, executor, stderr)
+}
+
+// leadFlags are the parameters of the service that leads the tasks of a project; the policy of
+// the project keeps the trusted ones.
+type leadFlags struct {
+	project, worktrees, model, label, method string
+	slots, reworks                           int
+	timeout, term                            time.Duration
 }
 
 // serveCoordinator checks the storage first and then rechecks every call whose stop is not
@@ -594,6 +641,15 @@ func serveCoordinator(ctx context.Context, db string, interval time.Duration, ex
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+	return recheckLoop(ctx, st, calls, interval, stderr)
+}
+
+// recheckLoop rechecks every call whose stop is not confirmed, with a pause between the rounds,
+// until ctx ends. Every result goes to stderr as one line. A failure of one call is such a line
+// and does not end the loop; only a storage that cannot be read does. A loop stopped in the
+// middle of a round ends with 0: the calls it did not report are checked again by the next
+// start.
+func recheckLoop(ctx context.Context, st *store.Store, calls dispatch.Roles, interval time.Duration, stderr io.Writer) int {
 	for {
 		pending, err := st.UnconfirmedCalls(ctx)
 		if err != nil {
@@ -616,6 +672,85 @@ func serveCoordinator(ctx context.Context, db string, interval time.Duration, ex
 		case <-time.After(interval):
 		}
 	}
+}
+
+// serveLead serves the coordinator that leads the tasks of one registered project until SIGINT
+// or SIGTERM ends it. The storage and the configuration are checked as serveCoordinator checks
+// them, then the rounds of the service go with a pause between them: the poll of the label and
+// one step under every task with an active attempt, each under the right to the step. The calls
+// whose stop is not confirmed keep being rechecked by their own loop, as by the coordinator
+// without --lead: the wait because of an unconfirmed stop is checked by that loop alone. Every
+// round goes to stderr as one line per task. A step that fails or a right another process holds
+// is such a line and does not end the service; only a storage that cannot be read does. A
+// service stopped in the middle of a round ends with 0: the right to the step it held is freed
+// and the next holder reads the attempt anew.
+func serveLead(ctx context.Context, db string, interval time.Duration, executor *executorFlags, lead leadFlags, stderr io.Writer) int {
+	st, err := store.Open(db)
+	if err != nil {
+		return storageFailed(ctx, stderr, err)
+	}
+	defer st.Close()
+	if _, err := st.UnconfirmedCalls(ctx); err != nil {
+		return storageFailed(ctx, stderr, err)
+	}
+	policies, err := configuration(ctx, st)
+	if err != nil {
+		return configurationFailed(ctx, stderr, err)
+	}
+	// The clone of the project and its working branch come from the policy: the calls of the
+	// roles are made in that clone, as the command dispatch makes them in --repo.
+	var settings *policy.Policy
+	for i := range policies {
+		if strings.EqualFold(policies[i].Repo, lead.project) {
+			settings = &policies[i]
+		}
+	}
+	if settings == nil || settings.Spec == nil {
+		fmt.Fprintf(stderr, "Служба не запущена: ТП %s не зарегистрирован в этой базе или его политика не называет принятое ТЗ.\n", lead.project)
+		return 1
+	}
+	if err := st.CoordinatorStarted(ctx); err != nil {
+		return storageFailed(ctx, stderr, err)
+	}
+	containers, spec, err := executor.boundary()
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	calls, err := buildCalls(st, containers, spec, runner.Workspace{Repo: settings.Spec.Repo, Base: settings.Working},
+		kiloPath(), lead.slots, filepath.Join(filepath.Dir(db), "logs"))
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	service, err := dispatch.NewService(st, githubClient(), calls, dispatch.ServiceConfig{Project: lead.project,
+		Slots: lead.slots, Label: lead.label, Worktrees: lead.worktrees, Model: lead.model, Timeout: lead.timeout,
+		Reworks: lead.reworks, MergeMethod: lead.method, RetryPause: retryPause,
+		Lease: dispatch.StepLease{Owner: processOwner, Term: lead.term}})
+	if err != nil {
+		fmt.Fprintf(stderr, "Служба не запущена: %v.\n", err)
+		return 1
+	}
+	go recheckLoop(ctx, st, calls, checkInterval, stderr)
+	report := func(round dispatch.RoundReport, err error) {
+		if round.PollError != "" {
+			fmt.Fprintf(stderr, "опрос метки не выполнен: %s\n", round.PollError)
+		}
+		for _, step := range round.Steps {
+			switch {
+			case step.Held:
+				fmt.Fprintf(stderr, "задача %d: шаг выполняет другой процесс КМ\n", step.Task)
+			case step.Error != "":
+				fmt.Fprintf(stderr, "задача %d: шаг не выполнен, прежнее состояние сохранено: %s\n", step.Task, step.Error)
+			default:
+				fmt.Fprintf(stderr, "задача %d: %s %s\n", step.Task, step.Stage, step.Reason)
+			}
+		}
+	}
+	if err := service.Serve(ctx, interval, report); err != nil {
+		return storageFailed(ctx, stderr, err)
+	}
+	return 0
 }
 
 // storageFailed reports why the storage could not be read. A service that was stopped while
@@ -908,7 +1043,13 @@ func runDispatch(args []string, stdout, stderr io.Writer) int {
 			lead = dispatcher.Recover
 		}
 	}
-	result, err := lead(context.Background(), *task)
+	// The step goes under the right to it: the service that leads the tasks and another command
+	// of the command line take the same right, so no step is performed twice.
+	var result dispatch.Result
+	_, err = dispatch.Hold(context.Background(), st, *task, cliLease, func(ctx context.Context, _ bool) (dispatch.Result, error) {
+		result, err = lead(ctx, *task)
+		return result, err
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "%s диспетчера %s, прежнее состояние сохранено: %v.\n", what, undone, err)
 		return 1
@@ -986,7 +1127,11 @@ func runAdmit(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	decision, err := admission.Admit(context.Background(), *task)
+	var decision dispatch.Decision
+	_, err = dispatch.Hold(context.Background(), st, *task, cliLease, func(ctx context.Context, _ bool) (dispatch.Result, error) {
+		decision, err = admission.Admit(ctx, *task)
+		return dispatch.Result{}, err
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "Допуск к мержу не проверен, прежнее состояние сохранено: %v.\n", err)
 		return 1
@@ -1064,12 +1209,16 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	result, err := merger.Merge(context.Background(), *task)
+	var merged dispatch.MergeResult
+	_, err = dispatch.Hold(context.Background(), st, *task, cliLease, func(ctx context.Context, _ bool) (dispatch.Result, error) {
+		merged, err = merger.Merge(ctx, *task)
+		return merged.Result, err
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "Шаг мержа диспетчера не выполнен, прежнее состояние сохранено: %v.\n", err)
 		return 1
 	}
-	if err := json.NewEncoder(stdout).Encode(result); err != nil {
+	if err := json.NewEncoder(stdout).Encode(merged); err != nil {
 		fmt.Fprintf(stderr, "Задача %d: не удалось вывести результат: %v\n", *task, err)
 		return 1
 	}
@@ -1177,21 +1326,9 @@ func policyOf(project store.Project) (policy.Policy, error) {
 const retryPause = time.Minute
 
 // exceptionOf is what the commands of the dispatcher take from the policy of the registered
-// project for an exception of the task, for the approvals of the merge and for the closing of
-// the issue: the flags human.exception, human.pr, human.protected and human.close_issue — off
-// means the coordinator decides by its rule instead of waiting for the human —, the changes of
-// the gates the policy lists for the coordinator, the version of the policy and who decides for
-// the project. An installation without a policy gets nil: there the attempt goes to the human
-// as in M1, the merge waits for no approval, every change of the gates holds the merge and the
-// operator closes the issue.
+// project: dispatch.ExceptionOf.
 func exceptionOf(settings *policy.Policy) *dispatch.Exception {
-	if settings == nil {
-		return nil
-	}
-	return &dispatch.Exception{Human: settings.WaitsForTheHuman(policy.FlagException),
-		AutoMerge: !settings.WaitsForTheHuman(policy.FlagPR), AutoGates: !settings.WaitsForTheHuman(policy.FlagProtected),
-		AutoClose: !settings.WaitsForTheHuman(policy.FlagCloseIssue), Gates: settings.Gates,
-		Version: settings.Version, Deciders: *settings}
+	return dispatch.ExceptionOf(settings)
 }
 
 // gateRuleOf is what the admission of the merge takes from the policy of the registered project
