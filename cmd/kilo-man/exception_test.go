@@ -27,15 +27,21 @@ func TestExceptionOfThePolicy(t *testing.T) {
 	}
 	// Опущенные human.pr, human.protected и human.close_issue ждут владельца: мерж, изменение
 	// гейтов и закрытие issue — не КМ.
-	if got := exceptionOf(&omitted); got.AutoMerge || got.AutoGates || got.AutoClose || len(got.Gates) != 0 {
-		t.Errorf("exceptionOf() без ключа = %+v; want ожидание одобрения мержа и гейтов и закрытия человеком, без списка", got)
+	if got := exceptionOf(&omitted); got.AutoMerge || got.AutoGates || got.AutoClose || got.AutoUpdate || len(got.Gates) != 0 {
+		t.Errorf("exceptionOf() без ключа = %+v; want ожидание одобрения мержа и гейтов и закрытия человеком, вопрос об "+
+			"обновлении ветки, без списка", got)
 	}
 	off := policy.Policy{Version: "version-2", Human: map[string]bool{policy.FlagException: false, policy.FlagPR: false,
 		policy.FlagProtected: false, policy.FlagCloseIssue: false}, Gates: []string{"Makefile", "docs/design"}}
 	if got := exceptionOf(&off); got == nil || got.Human || got.Version != "version-2" || !got.AutoMerge || !got.AutoGates ||
-		!got.AutoClose || len(got.Gates) != 2 || got.Gates[1] != "docs/design" {
+		!got.AutoClose || got.AutoUpdate || len(got.Gates) != 2 || got.Gates[1] != "docs/design" {
 		t.Errorf("exceptionOf() с выключенными exception, pr, protected и close_issue = %+v; want решение КМ по правилу "+
-			"со списком гейтов и закрытием issue КМ", got)
+			"со списком гейтов и закрытием issue КМ, обновление ветки — по вопросу", got)
+	}
+	// agent.branch_autoupdate = true: ушедшая база обновляется КМ без вопроса.
+	auto := policy.Policy{Version: "version-3", Agent: map[string]bool{policy.FlagBranchAutoupdate: true}}
+	if got := exceptionOf(&auto); got == nil || !got.AutoUpdate {
+		t.Errorf("exceptionOf() с agent.branch_autoupdate = true = %+v; want обновление ветки КМ", got)
 	}
 	if got := gateRuleOf(&off); got == nil || !got.Auto || len(got.Allowed) != 2 || got.Version != "version-2" {
 		t.Errorf("gateRuleOf() с human.protected = false = %+v; want правило по списку с версией политики", got)

@@ -258,6 +258,12 @@ type fakeRoles struct {
 	unknown       bool
 	nextOutput    string
 	afterCall     func(call store.Call)
+	// updates collects the updates of the branch of the task the dispatcher asked for, as
+	// "<branch>&lt;-<base>"; updateErr refuses one; afterUpdate answers the commit the branch
+	// stands on after it, as the push left it.
+	updates     []string
+	updateErr   error
+	afterUpdate func() string
 	// failed ends the next call stopped with this error; bare also takes its session away, as a
 	// failure before the role started does; posted hands the call to its executor first, as the
 	// run in the container mode does once the executor takes the call; lost leaves that executor

@@ -136,8 +136,8 @@ func TestUpdateOfTheM1DatabaseGetsTheInputs(t *testing.T) {
 		got.AttemptID != 1 || got.EventID != "LE_9" || !got.EventAt.Equal(inputAt) {
 		t.Errorf("Input() после повторного открытия = %+v, %v; want %+v", got, err, in)
 	}
-	if applied, err := last.Migrations(ctx); err != nil || len(applied) != 6 || applied[1].Version != 2 {
-		t.Errorf("Migrations() = %+v, %v; want версии 1, 2, 3, 4, 5 и 6", applied, err)
+	if applied, err := last.Migrations(ctx); err != nil || len(applied) != 7 || applied[1].Version != 2 {
+		t.Errorf("Migrations() = %+v, %v; want версии с 1 по 7", applied, err)
 	}
 	live, err := OpenReadonly(path)
 	if err != nil {

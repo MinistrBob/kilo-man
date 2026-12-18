@@ -1,4 +1,4 @@
-# kilo-man, каркас первой вехи: координатор и исполнитель в отдельных контейнерах.
+# kilo-man: координатор, исполнитель и служба, которая сама ведёт задачу, — в отдельных контейнерах.
 #
 # Параметры стенда — в .env рядом с этим файлом (образец — .env.example). Секреты в Git
 # не попадают: учётные данные роли лежат в файле executor.env, токен координатора для
@@ -9,6 +9,9 @@
 # x-executor-volumes должны совпадать. Сервис executor — тот же шаблон для ручных
 # проверок (docker compose --profile manual run --rm executor ...); сам он не запускается.
 # Сервисы web и entry — панель владельца и её точка входа (docs/deploy.md, «Панель владельца»).
+# Сервис leader — служба, которая сама ведёт задачи ТП от метки готовых issue до подтверждения
+# мержа, только ТП с agent.automation = true в политике: та же команда coordinator с флагом
+# --lead, запуск только с профилем lead (docs/dev/service-leading-the-task.md).
 
 name: kilo-man
 
@@ -82,6 +85,73 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${KILO_MAN_SECRETS_DIR:?}/executor.env:/run/kilo-man/executor.env:ro
     networks: [internal]
+
+  # Служба, которая сама ведёт задачи зарегистрированных ТП: опрашивает метку готовых issue,
+  # выполняет шаги диспетчера, допуск и мерж — та же команда coordinator с флагом --lead
+  # (docs/dev/service-leading-the-task.md). Запускается только с профилем lead:
+  # `docker compose --profile lead up -d leader`. Для автономной работы нужны и запущенный сервис,
+  # и agent.automation = true в политике ТП: ТП с выключенным или не указанным ключом служба
+  # пропускает с причиной в журнале, ручные команды работают. Параметры — KILO_MAN_LEAD_* в .env;
+  # ТП должен быть зарегистрирован в базе командой connect. Монтирования и параметры исполнителя
+  # те же, что у сервиса coordinator: оба списка --executor-binds, --executor-* и
+  # x-executor-volumes должны совпадать. Каталог worktree задач — внутри контейнера исполнителя,
+  # поэтому по умолчанию это /work, смонтированный из KILO_MAN_EXECUTOR_DATA/work.
+  leader:
+    image: ${KILO_MAN_COORDINATOR_IMAGE:?}
+    user: ${KILO_MAN_UID:-1000}:${KILO_MAN_GID:-1000}
+    group_add: ["${DOCKER_GID:?}"]
+    restart: unless-stopped
+    env_file:
+      - ${KILO_MAN_SECRETS_DIR:?}/coordinator.env
+    command:
+      - coordinator
+      - --db
+      - /data/km/km.sqlite
+      - --lead
+      - --project
+      - ${KILO_MAN_LEAD_PROJECT:-}
+      - --worktrees
+      - ${KILO_MAN_LEAD_WORKTREES:-/work}
+      - --model
+      - ${KILO_MAN_LEAD_MODEL:-}
+      - --interval
+      - ${KILO_MAN_LEAD_INTERVAL:-30s}
+      - --label
+      - ${KILO_MAN_LEAD_LABEL:-status:ready}
+      - --slots
+      - ${KILO_MAN_SLOTS:-1}
+      - --merge-method
+      - ${KILO_MAN_LEAD_MERGE_METHOD:-merge}
+      - --docker
+      - /var/run/docker.sock
+      - --executor-image
+      - ${KILO_MAN_EXECUTOR_IMAGE:?}
+      - --executor-network
+      - kilo-man_internal
+      - --executor-user
+      - ${KILO_MAN_UID:-1000}:${KILO_MAN_GID:-1000}
+      - --executor-binds
+      - ${KILO_MAN_EXECUTOR_DATA:?}/work:/work
+      - --executor-binds
+      - ${KILO_MAN_EXECUTOR_DATA:?}/kilo-config:/home/kilo/.config/kilo
+      - --executor-binds
+      - ${KILO_MAN_EXECUTOR_DATA:?}/kilo-data:/home/kilo/.local/share/kilo
+      - --executor-binds
+      - ${KILO_MAN_EXECUTOR_DATA:?}/kilo-state:/home/kilo/.local/state/kilo
+      - --executor-binds
+      - ${KILO_MAN_EXECUTOR_DATA:?}/logs:/var/log/kilo-man
+      - --executor-binds
+      - ${KILO_MAN_EXECUTOR_DATA:?}/go:/home/kilo/go
+      - --executor-binds
+      - ${KILO_MAN_EXECUTOR_DATA:?}/go-build:/home/kilo/.cache
+      - --executor-env-file
+      - /run/kilo-man/executor.env
+    volumes:
+      - ${KILO_MAN_COORDINATOR_DATA:?}:/data/km
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${KILO_MAN_SECRETS_DIR:?}/executor.env:/run/kilo-man/executor.env:ro
+    networks: [internal]
+    profiles: [lead]
 
   executor:
     <<: *executor
