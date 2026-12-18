@@ -75,6 +75,12 @@ type Decision struct {
 	// dispatcher ends the attempt without success. Both are named in Reasons.
 	Gates   []string `json:"gates,omitempty"`
 	Refused []string `json:"refused,omitempty"`
+
+	// Hold is the kind of the notice the owner gets when the hold alone keeps the merge:
+	// base-moved — the working branch moved since the pull request was last saved —, or
+	// criteria-edited — the body of the issue changed since the task was issued. Empty when
+	// neither holds or when something else holds beside them.
+	Hold string `json:"hold,omitempty"`
 }
 
 // besideTheGates reports whether the commit is held by anything but its gates. The gates take
@@ -189,7 +195,8 @@ func (a *Admission) Admit(ctx context.Context, taskID int64) (Decision, error) {
 	if err != nil {
 		return Decision{}, err
 	}
-	reasons = append(reasons, criteria(task, attempt, issue)...)
+	edited := criteria(task, attempt, issue)
+	reasons = append(reasons, edited...)
 	ci, err := a.github.RequiredChecks(ctx, github.CIKey{Repo: saved.Repo, Branch: current.HeadBranch,
 		Event: github.EventPullRequest, SHA: head}, a.config.Checks)
 	if err != nil {
@@ -231,7 +238,19 @@ func (a *Admission) Admit(ctx context.Context, taskID int64) (Decision, error) {
 		reasons = append(reasons, verdict)
 	}
 	reasons = append(reasons, remarkOutcomes(remarks, head)...)
-	reasons = append(reasons, baseMoved(saved, a.config.Base, branch)...)
+	moved := baseMoved(saved, a.config.Base, branch)
+	reasons = append(reasons, moved...)
+	// The two holds that wait for nobody by themselves — the working branch moved, the body of
+	// the issue changed — name the notice the merge step asks the owner for. The edited criteria
+	// come first: looked through anew, the plan ends in a new commit, which starts the checks
+	// against the current base anyway.
+	hold := ""
+	switch {
+	case len(edited) > 0:
+		hold = CriteriaEditedKind
+	case len(moved) > 0 && saved.BaseSHA != "":
+		hold = BaseMovedKind
+	}
 	// The working branch takes one ordinary merge at a time: until the checks of the push on
 	// the commit of an earlier merge pass, the next merge waits.
 	waits, err := a.store.BranchWaits(ctx, saved.Repo, a.config.Base)
@@ -243,7 +262,7 @@ func (a *Admission) Admit(ctx context.Context, taskID int64) (Decision, error) {
 		reasons = []string{}
 	}
 	return Decision{Admitted: len(reasons) == 0, Expected: head, Reasons: reasons, Gates: gate.waiting,
-		Refused: gate.refused}, nil
+		Refused: gate.refused, Hold: hold}, nil
 }
 
 // BranchBarrier is the lead of the reason of the hold the working branch makes: an earlier merge

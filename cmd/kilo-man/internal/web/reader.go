@@ -413,7 +413,8 @@ func (r *Reader) resolution(ctx context.Context, st *store.Store, attempt store.
 	}
 	for i := len(notices) - 1; i >= 0; i-- {
 		kind := notices[i].Kind
-		if kind != dispatch.ExceptionKind && kind != dispatch.PRKind && kind != dispatch.ProtectedKind {
+		if kind != dispatch.ExceptionKind && kind != dispatch.PRKind && kind != dispatch.ProtectedKind &&
+			kind != dispatch.BaseMovedKind && kind != dispatch.CriteriaEditedKind {
 			continue
 		}
 		decision, err := st.Decision(ctx, notices[i].ID)

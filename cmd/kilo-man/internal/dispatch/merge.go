@@ -206,6 +206,13 @@ func (d *Dispatcher) mergePull(ctx context.Context, attempt store.Attempt) (Merg
 		return d.askApproval(ctx, attempt, pull, kind, decision)
 	}
 	if !decision.Admitted {
+		if d.config.Exception != nil && decision.Hold != "" && len(decision.Reasons) == 1 &&
+			len(decision.Gates)+len(decision.Refused) == 0 {
+			// Nothing but a hold that waits for nobody by itself keeps the merge — the working
+			// branch moved, the body of the issue changed —: the owner is asked, with the label
+			// and the notice, in the manual and in the automatic mode alike.
+			return d.askApproval(ctx, attempt, pull, decision.Hold, decision)
+		}
 		return d.mergeHeld(ctx, attempt, decision)
 	}
 	merge, err := d.github.Merge(ctx, pull.Repo, pull.Number, decision.Expected, d.config.MergeMethod)

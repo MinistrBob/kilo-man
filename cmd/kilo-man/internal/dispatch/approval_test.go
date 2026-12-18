@@ -365,9 +365,9 @@ func TestAnApprovalOfAnotherCommitGivesNoAdmission(t *testing.T) {
 
 // TestAnApprovalDoesNotCoverChangedCriteria covers the first example of the contract with the
 // second change: the approval on B stands, but the body of the issue — the acceptance criteria
-// — changed since the task was given. The old decision gives no admission: the merge is held
-// with the cause and nothing is sent, and the plan and the verdict are to be looked through
-// anew.
+// — changed since the task was given. The old decision gives no admission: the merge is held,
+// nothing is sent, and the owner is asked about the hold — the label and one notice of the kind
+// criteria-edited.
 func TestAnApprovalDoesNotCoverChangedCriteria(t *testing.T) {
 	f := newFixture(t, 0)
 	f.approvalPolicy(false, false)
@@ -378,14 +378,19 @@ func TestAnApprovalDoesNotCoverChangedCriteria(t *testing.T) {
 		t.Fatalf("Step() с одобрением = %+v; want reviewed", decided)
 	}
 	f.gh.issue.Body += "\n- [ ] новый критерий"
-	got := f.merge()
-	if got.Stage != store.StageReviewed || got.SHA != headB ||
-		!strings.HasPrefix(got.Reason, MergeHeld+": тело issue #11 изменилось с момента выдачи задачи") ||
-		got.Admission == nil || len(got.Admission.Reasons) != 1 || len(f.gh.merges) != 0 || len(f.gh.labeled) != 1 {
-		t.Errorf("Merge() после правки критериев = %+v, метки %+v; want удержан по критериям без запроса и без нового обращения",
-			got, f.gh.labeled)
+	// The edited criteria hold the merge, and the hold asks the owner: the label, one notice of
+	// the kind criteria-edited, no request of the merge. What the answer does is covered by
+	// TestTheEditedCriteriaAreLookedThroughAfterTheAnswerOfTheOwner.
+	f.gh.labeled = nil
+	if got := f.merge(); got.Stage != store.StageNeedsHuman || got.SHA != headB || len(f.gh.merges) != 0 ||
+		len(f.gh.labeled) != 1 {
+		t.Fatalf("Merge() после правки критериев = %+v, метки %+v; want needs-human без запроса мержа", got, f.gh.labeled)
 	}
-	f.expectStage(store.StageReviewed, headB, MergeHeld)
+	held := openNoticeOf(t, f, CriteriaEditedKind)
+	if !strings.HasPrefix(held.Reason, "тело issue #11 изменилось с момента выдачи задачи") {
+		t.Errorf("причина обращения = %q; want правка критериев после выдачи", held.Reason)
+	}
+	f.expectStage(store.StageNeedsHuman, headB, held.Reason)
 }
 
 // TestMergeWaitsForASeparateApprovalOfTheGatesByTheFlagHumanProtected covers the fourth criterion
