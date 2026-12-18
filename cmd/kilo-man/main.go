@@ -33,7 +33,7 @@ const executorFlagsUsage = "[--executor-image <образ> --executor-network <�
 const runUsage = "kilo-man run --db <база SQLite> --task <id> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --role <роль> --model <модель> --timeout <длительность> --message <текст> [--base <ветка ТП>] " + executorFlagsUsage + "\n"
 const dispatchUsage = "kilo-man dispatch --db <база SQLite> --task <id> [--github <owner/name>] --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --spec <ссылка> --model <модель> [--checks <имена через запятую>] [--reviewer <учётная запись>] [--base <ветка ТП>] [--timeout <длительность>] [--reworks <предел>] [--kilo <путь>] [--slots <предел>] [--recover | --recheck] " + executorFlagsUsage + "\n"
 const admitUsage = "kilo-man admit --db <база SQLite> --task <id> [--github <owner/name>] [--checks <имена через запятую>] [--reviewer <учётная запись>] [--allow <путь>] [--base <ветка ТП>] " + executorFlagsUsage + "\n"
-const mergeUsage = "kilo-man merge --db <база SQLite> --task <id> [--github <owner/name>] [--checks <имена через запятую>] [--reviewer <учётная запись>] [--allow <путь>] [--base <ветка ТП>] [--merge-method <merge|squash|rebase>] " + executorFlagsUsage + "\n"
+const mergeUsage = "kilo-man merge --db <база SQLite> --task <id> [--github <owner/name>] [--checks <имена через запятую>] [--reviewer <учётная запись>] [--allow <путь>] [--base <ветка ТП>] [--merge-method <merge|squash|rebase>] [--repo <репозиторий ТП>] " + executorFlagsUsage + "\n"
 const executorUsage = "kilo-man executor --listen <адрес> --logs <каталог> [--kilo <путь>]\n"
 const coordinatorUsage = "kilo-man coordinator --db <база SQLite> [--interval <длительность>] " + executorFlagsUsage + "\n" +
 	"kilo-man coordinator --db <база SQLite> --lead --project <ТП> --worktrees <каталог> --model <модель> [--interval <длительность>] [--label <метка>] [--slots <предел>] [--timeout <длительность>] [--reworks <предел>] [--merge-method <merge|squash|rebase>] [--step-term <длительность>] " + executorFlagsUsage + "\n" +
@@ -1164,9 +1164,12 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 		allowed = append(allowed, path)
 		return nil
 	})
-	// The merge step issues no role and needs no executor: the flags are only accepted, so that
-	// one set of them serves every command of the dispatcher.
-	parseExecutorFlags(flags)
+	// The merge step issues no role: the flags of the executor are only accepted, so that one set
+	// of them serves every command of the dispatcher. The clone of the project is needed for one
+	// thing — the update of the branch of the task when the working branch moved after the PASS
+	// and the policy or the owner says to update it.
+	repo := flags.String("repo", "", "локальный клон ТП, чтобы КМ обновил ветку задачи, когда рабочая ветка ушла после PASS; для зарегистрированного ТП — из политики")
+	executor := parseExecutorFlags(flags)
 	if err := flags.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
@@ -1209,6 +1212,21 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+	clone := *repo
+	if settings != nil && settings.Spec != nil {
+		clone = settings.Spec.Repo
+	}
+	containers, spec, err := executor.boundary()
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	calls, err := buildCalls(st, containers, spec, runner.Workspace{Repo: clone, Base: *base}, kiloPath(), 1, "")
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	merger = merger.WithExecutor(calls)
 	var merged dispatch.MergeResult
 	_, err = dispatch.Hold(context.Background(), st, *task, cliLease, func(ctx context.Context, _ bool) (dispatch.Result, error) {
 		merged, err = merger.Merge(ctx, *task)

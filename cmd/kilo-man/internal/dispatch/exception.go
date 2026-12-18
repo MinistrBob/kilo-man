@@ -53,6 +53,12 @@ type Exception struct {
 	// (Deciders); without a policy any closing after the result confirms the task, as the
 	// operator closes the issue in M1.
 	AutoClose bool
+	// AutoUpdate is the key agent.branch_autoupdate turned on: when the working branch moved
+	// after the PASS, the coordinator merges the working branch into the branch of the task and
+	// pushes by itself, and the new commit passes the checks and the review anew. With it off the
+	// coordinator asks the human (notice of the kind base-moved); the answer «update» makes the
+	// coordinator do the same, and a refusal ends the attempt without success.
+	AutoUpdate bool
 	// Gates are the changes of the gates the policy lists for AutoGates.
 	Gates []string
 	// Version is the version of the policy the wait begins under, and Deciders says whose

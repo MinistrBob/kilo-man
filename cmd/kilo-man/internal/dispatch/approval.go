@@ -214,7 +214,7 @@ func (d *Dispatcher) waitedApproval(ctx context.Context, attempt store.Attempt, 
 			// anew under what stands now.
 			return d.backToReview(ctx, attempt, latest, "решение отозвано: "+decision.RevokedBecause)
 		}
-		return d.decidedApproval(ctx, attempt, latest, decision)
+		return d.decidedApproval(ctx, attempt, pull, latest, decision)
 	case store.NoticeOpen:
 	default:
 		return saved, nil
@@ -240,7 +240,7 @@ func (d *Dispatcher) waitedApproval(ctx context.Context, attempt store.Attempt, 
 		}
 		return Result{Stage: saved.Stage, Reason: saved.Reason, SHA: saved.SHA, Cause: got.Cause}, nil
 	}
-	return d.decidedApproval(ctx, attempt, latest, got.Decision)
+	return d.decidedApproval(ctx, attempt, pull, latest, got.Decision)
 }
 
 // coordinatorDecides reports whether the coordinator decides the approval of the kind by the rule
@@ -291,8 +291,8 @@ func (d *Dispatcher) backToReview(ctx context.Context, attempt store.Attempt, la
 // takes the label off the issue and returns the attempt to the reviewed stage, where the merge
 // step repeats the admission before it asks GitHub for the merge. The record of the decision
 // (store.Decided) is the entry of the journal.
-func (d *Dispatcher) decidedApproval(ctx context.Context, attempt store.Attempt, latest store.Notice,
-	decision store.Decision) (Result, error) {
+func (d *Dispatcher) decidedApproval(ctx context.Context, attempt store.Attempt, pull store.PullRequest,
+	latest store.Notice, decision store.Decision) (Result, error) {
 	stands, err := notice.Recheck(ctx, d.store, decision, d.config.Exception.Version, attempt.SHA)
 	if err != nil {
 		return Result{}, err
@@ -311,7 +311,16 @@ func (d *Dispatcher) decidedApproval(ctx context.Context, attempt store.Attempt,
 	}
 	switch latest.Kind {
 	case BaseMovedKind:
-		return d.baseAccepted(ctx, attempt, latest, decision)
+		// The approval makes the coordinator update the branch of the task, as it does by itself
+		// under agent.branch_autoupdate; the label leaves before, and the journal gets the decision.
+		if err := d.unlabel(ctx, attempt); err != nil {
+			return Result{}, err
+		}
+		if _, err := d.store.Decided(ctx, attempt.ID, store.StageReviewed, fmt.Sprintf("решение %s: обновить ветку PR #%d (%s)",
+			decision.Author, latest.Number, decision.CommentURL), attempt.SHA); err != nil {
+			return Result{}, err
+		}
+		return d.updateBranch(ctx, attempt, pull)
 	case CriteriaEditedKind:
 		return d.criteriaAccepted(ctx, attempt, latest, decision)
 	}
@@ -334,9 +343,9 @@ func (d *Dispatcher) decidedApproval(ctx context.Context, attempt store.Attempt,
 // working branch moved (base-moved) or the body of the issue changed (criteria-edited). The
 // cause is the reason of the admission, so every step that comes to the same hold finds the
 // same open notice instead of replacing it; the answer is read in the discussion of the pull
-// request and names the commit of the attempt. The approval means what the kind asks: to check
-// the HEAD against the current base, or to look the plan and the verdict through by the edited
-// criteria.
+// request and names the commit of the attempt. The approval means what the kind asks: to update
+// the branch of the task — the coordinator merges the working branch into it and pushes —, or to
+// look the plan and the verdict through by the edited criteria.
 func (d *Dispatcher) holdNotice(task store.Task, attempt store.Attempt, pull store.PullRequest, kind string,
 	decision Decision) store.Notice {
 	n := store.Notice{RepoID: task.RepoID, AttemptID: attempt.ID, Kind: kind,
@@ -344,11 +353,11 @@ func (d *Dispatcher) holdNotice(task store.Task, attempt store.Attempt, pull sto
 		Discussion: pull.URL, PolicyVersion: d.config.Exception.Version,
 		Reason: strings.Join(decision.Reasons, "; ")}
 	if kind == BaseMovedKind {
-		n.Question = fmt.Sprintf("Перепроверить PR #%d с HEAD %s на текущей базе %s?", pull.Number, attempt.SHA, d.config.Base)
+		n.Question = fmt.Sprintf("Обновить ветку PR #%d, слив %s в %s?", pull.Number, d.config.Base, pull.HeadBranch)
 		n.Options = []store.Option{
-			{Action: notice.ActionApprove, Title: "Перепроверить на новой базе: КМ повторит допуск на этом HEAD без " +
-				"обновления ветки"},
-			{Action: notice.ActionReject, Title: "Не перепроверять: попытка завершится без успеха, PR останется открытым"},
+			{Action: notice.ActionApprove, Title: "Обновить ветку: КМ сольёт рабочую ветку в ветку задачи и отправит её; " +
+				"новый HEAD пройдёт CI и ревью заново"},
+			{Action: notice.ActionReject, Title: "Не обновлять: попытка завершится без успеха, PR останется открытым"},
 		}
 		return n
 	}
@@ -395,36 +404,6 @@ func (d *Dispatcher) holdGone(ctx context.Context, attempt store.Attempt, pull s
 		}
 	}
 	return "", nil
-}
-
-// baseAccepted applies the approval of the owner to the hold because the working branch moved:
-// the current commit of the branch becomes the base the HEAD is checked against, the label
-// leaves the issue, and the attempt returns to the reviewed stage, where the merge step repeats
-// the admission on the same HEAD. The checks and the verdict of the HEAD stand — the HEAD did
-// not move —; a branch that moved again holds the merge anew, with a new notice.
-func (d *Dispatcher) baseAccepted(ctx context.Context, attempt store.Attempt, latest store.Notice,
-	decision store.Decision) (Result, error) {
-	pull, err := d.store.PullRequest(ctx, attempt.ID)
-	if err != nil {
-		return Result{}, err
-	}
-	current, err := d.github.BranchHead(ctx, d.config.Repo, d.config.Base)
-	if err != nil {
-		return Result{}, err
-	}
-	pull.BaseSHA = current
-	if err := d.store.SavePullRequest(ctx, pull); err != nil {
-		return Result{}, err
-	}
-	if err := d.unlabel(ctx, attempt); err != nil {
-		return Result{}, err
-	}
-	reason := fmt.Sprintf("решение %s: база %s принята на %s; допуск повторяется на HEAD %s без обновления ветки (%s)",
-		decision.Author, d.config.Base, current, attempt.SHA, decision.CommentURL)
-	if _, err := d.store.Decided(ctx, attempt.ID, store.StageReviewed, reason, attempt.SHA); err != nil {
-		return Result{}, err
-	}
-	return Result{Stage: store.StageReviewed, Reason: reason, SHA: attempt.SHA}, nil
 }
 
 // criteriaAccepted applies the approval of the owner to the hold because the body of the issue

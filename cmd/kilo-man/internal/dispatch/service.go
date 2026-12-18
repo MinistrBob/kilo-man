@@ -255,6 +255,9 @@ func (s *Service) dispatchers(ctx context.Context, task store.Task) (*Dispatcher
 	if err != nil {
 		return nil, nil, err
 	}
+	// The merge step updates the branch of the task through the executor when the working branch
+	// moved, by itself under agent.branch_autoupdate or by the answer of the owner.
+	merger = merger.WithExecutor(s.roles)
 	return lead, merger, nil
 }
 
@@ -318,6 +321,6 @@ func ExceptionOf(settings *policy.Policy) *Exception {
 	}
 	return &Exception{Human: settings.WaitsForTheHuman(policy.FlagException),
 		AutoMerge: !settings.WaitsForTheHuman(policy.FlagPR), AutoGates: !settings.WaitsForTheHuman(policy.FlagProtected),
-		AutoClose: !settings.WaitsForTheHuman(policy.FlagCloseIssue), Gates: settings.Gates,
-		Version: settings.Version, Deciders: *settings}
+		AutoClose: !settings.WaitsForTheHuman(policy.FlagCloseIssue), AutoUpdate: settings.UpdatesTheBranch(),
+		Gates: settings.Gates, Version: settings.Version, Deciders: *settings}
 }

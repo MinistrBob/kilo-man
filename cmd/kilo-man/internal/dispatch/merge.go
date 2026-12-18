@@ -150,6 +150,16 @@ func NewMerger(st *store.Store, gh GitHub, config MergeConfig) (*Dispatcher, err
 			Retries: DefaultRetries, RetryPause: config.RetryPause, Exception: config.Exception}}, nil
 }
 
+// WithExecutor gives the dispatcher of the merge steps the executor of the roles: with it the
+// dispatcher updates the branch of the task when the working branch moved — by itself under
+// agent.branch_autoupdate or by the answer of the owner —, and without it such an update cannot
+// be made, and the attempt waits for the human with the cause. No call of a role is asked of the
+// executor here.
+func (d *Dispatcher) WithExecutor(roles Roles) *Dispatcher {
+	d.roles = roles
+	return d
+}
+
 // mergePull is the merge step of an attempt in the reviewed stage. GitHub is read before
 // anything is asked for: a pull request that is merged already — the former request ended
 // without a usable answer, or the coordinator stopped before its record — is not asked again. A
@@ -208,6 +218,13 @@ func (d *Dispatcher) mergePull(ctx context.Context, attempt store.Attempt) (Merg
 	if !decision.Admitted {
 		if d.config.Exception != nil && decision.Hold != "" && len(decision.Reasons) == 1 &&
 			len(decision.Gates)+len(decision.Refused) == 0 {
+			if decision.Hold == BaseMovedKind && d.config.Exception.AutoUpdate {
+				// agent.branch_autoupdate = true: the coordinator merges the working branch into
+				// the branch of the task and pushes it by itself; the new commit passes the checks
+				// and the review anew. When it cannot, the attempt goes to the human with the cause.
+				updated, err := d.updateBranch(ctx, attempt, pull)
+				return MergeResult{Result: updated, Admission: &decision}, err
+			}
 			// Nothing but a hold that waits for nobody by itself keeps the merge — the working
 			// branch moved, the body of the issue changed —: the owner is asked, with the label
 			// and the notice, in the manual and in the automatic mode alike.

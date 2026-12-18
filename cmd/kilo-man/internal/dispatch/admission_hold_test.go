@@ -38,57 +38,63 @@ func mergedOrClosing(got MergeResult) bool {
 		got.Stage == store.StageNeedsHuman || got.Stage == store.StageDone)
 }
 
-// TestAMovedBaseAsksTheOwnerAndTheAnswerChecksTheHeadAgainstTheNewBase covers the hold because
-// the working branch moved after the PASS, in the automatic mode: the merge step asks the owner —
-// the label, one notice of the kind base-moved naming both commits, no request of the merge —,
-// and no step passes the hold by itself. The approval takes the label off, makes the current
-// commit the base of the pull request and returns the attempt to the reviewed stage; the next
-// merge step repeats the admission on the same HEAD, with the checks and the verdict that stand,
-// and asks GitHub for the merge.
-func TestAMovedBaseAsksTheOwnerAndTheAnswerChecksTheHeadAgainstTheNewBase(t *testing.T) {
-	f := newFixture(t, 0)
-	f.approvalPolicy(true, false)
-	ctx := context.Background()
-	f.reviewedOn(headB, commentB, fixedOnB)
-	calls := len(f.roles.commands)
-	f.gh.branch = newBase
-	if got := f.merge(); got.Stage != store.StageNeedsHuman || got.SHA != headB || len(f.gh.merges) != 0 ||
-		len(f.gh.labeled) != 1 {
-		t.Fatalf("Merge() = %+v, запросы %+v, метки %+v; want needs-human на %s без запроса мержа", got, f.gh.merges, f.gh.labeled, headB)
-	}
-	open := openNoticeOf(t, f, BaseMovedKind)
-	if !strings.HasPrefix(open.Reason, "база продвинулась, нужна интеграция и новые проверки: сохранён "+baseHead+
-		", текущий HEAD develop "+newBase) ||
-		open.Question != "Перепроверить PR #7 с HEAD "+headB+" на текущей базе develop?" ||
-		open.Object != "PR #7" || open.Discussion != prURL || open.Version != headB {
-		t.Fatalf("обращение = %+v; want вопрос о перепроверке HEAD %s на новой базе %s", open, headB, newBase)
-	}
-	// No step passes the hold by itself: the attempt stands at the human, nothing is asked.
-	if again := f.merge(); again.Stage != store.StageNeedsHuman || len(f.gh.merges) != 0 || len(f.gh.labeled) != 1 ||
-		len(noticesOf(t, f)) != 1 {
-		t.Errorf("Merge() в ожидании = %+v, запросы %+v, метки %+v; want то же ожидание без повтора", again, f.gh.merges, f.gh.labeled)
-	}
-	if !slices.Contains(f.gh.labels, store.LabelNeedsHuman) {
-		t.Errorf("метки issue = %q; want %s", f.gh.labels, store.LabelNeedsHuman)
-	}
-
-	// The approval of the owner: the label leaves, the base is the current one, the attempt is
-	// reviewed again — the HEAD, its checks and its verdict stand.
-	f.answered(open, notice.ActionApprove, headB, "MinistrBob")
-	if decided := f.step(); decided.Stage != store.StageReviewed ||
-		!strings.Contains(decided.Reason, "база develop принята на "+newBase) || decided.SHA != headB {
-		t.Fatalf("Step() с одобрением = %+v; want reviewed с принятой базой", decided)
-	}
-	if len(f.gh.labels) != 0 || len(f.gh.unlabeled) != 1 {
-		t.Errorf("метки после ответа = %q, снятий %+v; want метка снята", f.gh.labels, f.gh.unlabeled)
-	}
-	if pull, err := f.st.PullRequest(ctx, f.attempt.ID); err != nil || pull.BaseSHA != newBase || pull.HeadSHA != headB {
-		t.Errorf("PullRequest() = %+v, %v; want база %s при HEAD %s", pull, err, newBase, headB)
-	}
-	if got := f.merge(); !mergedOrClosing(got) || len(f.gh.merges) != 1 || f.gh.merges[0].head != headB ||
-		len(f.roles.commands) != calls {
-		t.Errorf("Merge() после ответа = %+v, запросы %+v, вызовы %d; want один запрос на %s без новых вызовов ролей",
-			got, f.gh.merges, len(f.roles.commands), headB)
+// TestAMovedBranchWaitsForTheOwnerAndTheAnswerUpdatesItOrEndsTheAttempt covers the hold because
+// the working branch moved after the PASS while agent.branch_autoupdate is off — the default:
+// the merge step asks the owner — the label, one notice of the kind base-moved with the question
+// about the update of the branch, no request of the merge —, and no step updates the branch or
+// passes the hold by itself. The approval takes the label off and makes the coordinator update
+// the branch: the checks of the new commit start. The refusal ends the attempt without success,
+// and the branch is not touched.
+func TestAMovedBranchWaitsForTheOwnerAndTheAnswerUpdatesItOrEndsTheAttempt(t *testing.T) {
+	for _, answer := range []struct {
+		name   string
+		action string
+	}{
+		{name: "update", action: notice.ActionApprove},
+		{name: "refuse", action: notice.ActionReject},
+	} {
+		t.Run(answer.name, func(t *testing.T) {
+			f := newFixture(t, 0)
+			f.approvalPolicy(true, false)
+			f.reviewedOn(headB, commentB, fixedOnB)
+			f.gh.branch = newBase
+			f.updateTo(head(3))
+			if got := f.merge(); got.Stage != store.StageNeedsHuman || got.SHA != headB || len(f.gh.merges) != 0 ||
+				len(f.gh.labeled) != 1 || len(f.roles.updates) != 0 {
+				t.Fatalf("Merge() = %+v, запросы %+v, метки %+v, обновления %+v; want needs-human на %s без запроса мержа и без "+
+					"обновления ветки", got, f.gh.merges, f.gh.labeled, f.roles.updates, headB)
+			}
+			open := openNoticeOf(t, f, BaseMovedKind)
+			if !strings.HasPrefix(open.Reason, "база продвинулась, нужна интеграция и новые проверки: сохранён "+baseHead+
+				", текущий HEAD develop "+newBase) ||
+				open.Question != "Обновить ветку PR #7, слив develop в "+branch+"?" ||
+				open.Object != "PR #7" || open.Discussion != prURL || open.Version != headB {
+				t.Fatalf("обращение = %+v; want вопрос об обновлении ветки PR #7", open)
+			}
+			// No step passes the hold by itself: the attempt stands at the human, nothing is asked.
+			if again := f.merge(); again.Stage != store.StageNeedsHuman || len(f.gh.merges) != 0 || len(f.gh.labeled) != 1 ||
+				openNoticeOf(t, f, BaseMovedKind).ID != open.ID || len(f.roles.updates) != 0 {
+				t.Fatalf("Merge() в ожидании = %+v, запросы %+v; want то же ожидание без повтора и без обновления", again, f.gh.merges)
+			}
+			if !slices.Contains(f.gh.labels, store.LabelNeedsHuman) {
+				t.Errorf("метки issue = %q; want %s", f.gh.labels, store.LabelNeedsHuman)
+			}
+			f.answered(open, answer.action, headB, "MinistrBob")
+			if answer.action == notice.ActionReject {
+				if ended := f.step(); ended.Stage != store.StageUnsuccessful || len(f.roles.updates) != 0 ||
+					len(f.gh.merges) != 0 {
+					t.Fatalf("Step() с отказом = %+v, обновления %+v; want %s без обновления ветки и без мержа", ended,
+						f.roles.updates, store.StageUnsuccessful)
+				}
+			} else if updated := f.step(); updated.Stage != store.StageWaitingPRCI || updated.SHA != head(3) ||
+				!reflect.DeepEqual(f.roles.updates, []string{branch + "<-origin/develop"}) {
+				t.Fatalf("Step() с ответом = %+v, обновления %+v; want %s на новом коммите %s после одного обновления ветки",
+					updated, f.roles.updates, store.StageWaitingPRCI, head(3))
+			}
+			if len(f.gh.labels) != 0 {
+				t.Errorf("метки после ответа = %q; want метка снята шагом, который применил ответ", f.gh.labels)
+			}
+		})
 	}
 }
 
@@ -247,6 +253,15 @@ func TestTheServiceAsksAboutAHoldAndGoesOnAfterTheAnswer(t *testing.T) {
 					t.Fatalf("раунд после ответа = %+v; want %s: пересмотр начинается с проверок HEAD",
 						back, store.StageWaitingPRCI)
 				}
+			}
+			if tc.kind == BaseMovedKind {
+				// The answer «update» makes the coordinator update the branch: the checks of the new
+				// commit start, and the reviewer passes it before the merge.
+				f.updateTo(head(3))
+				if updated := stepOf(t, s.round()); updated.Stage != store.StageWaitingPRCI || updated.SHA != head(3) {
+					t.Fatalf("раунд после ответа = %+v; want %s на новом коммите %s", updated, store.StageWaitingPRCI, head(3))
+				}
+				passedOn(f, head(3), prURL+"#issuecomment-98")
 			}
 			if decided := stepOf(t, s.round()); decided.Stage != store.StageTargetCI && decided.Stage != store.StageClosing &&
 				decided.Stage != store.StageDone || len(f.gh.merges) != 1 {
