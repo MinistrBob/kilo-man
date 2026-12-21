@@ -197,11 +197,17 @@ func TestTheRightIsProlongedWhileTheStepRuns(t *testing.T) {
 // TestTheNextHolderIsToldThatTheFormerOneDied covers the recovery after a failure: the former
 // holder died with its right not freed. While its term stands the next process is refused; when
 // the term runs out the next process gets the right and its step learns that it was taken over,
-// so it checks the result of the former step before it repeats anything.
+// so it checks the result of the former step before it repeats anything. The clock of the store
+// stands still and the test moves it: the term runs out at a known moment, whatever the pace of
+// the runner.
 func TestTheNextHolderIsToldThatTheFormerOneDied(t *testing.T) {
 	f := newFixture(t, 0)
 	ctx := context.Background()
-	if _, _, err := f.st.TakeStep(ctx, f.attempt.ID, "dead-service", 5*time.Millisecond); err != nil {
+	clock := time.Date(2026, time.January, 1, 12, 0, 0, 0, time.UTC)
+	f.st.Now = func() time.Time { return clock }
+	const term = time.Minute
+	former, _, err := f.st.TakeStep(ctx, f.attempt.ID, "dead-service", term)
+	if err != nil {
 		t.Fatalf("TakeStep() умершего процесса error = %v", err)
 	}
 	var told atomic.Bool
@@ -209,21 +215,21 @@ func TestTheNextHolderIsToldThatTheFormerOneDied(t *testing.T) {
 		told.Store(takenOver)
 		return Result{Stage: store.StageDeveloping}, nil
 	}
-	if _, err := Hold(ctx, f.st, f.task.ID, StepLease{Owner: "next-service", Term: time.Minute}, next); !errors.Is(err, ErrStepTaken) {
+	if _, err := Hold(ctx, f.st, f.task.ID, StepLease{Owner: "next-service", Term: term}, next); !errors.Is(err, ErrStepTaken) {
 		t.Fatalf("Hold() до истечения срока error = %v; want %v", err, ErrStepTaken)
 	}
 	if told.Load() {
 		t.Fatal("отказанный процесс получил шаг")
 	}
-	time.Sleep(10 * time.Millisecond)
-	if _, err := Hold(ctx, f.st, f.task.ID, StepLease{Owner: "next-service", Term: time.Minute}, next); err != nil {
+	clock = former.ExpiresAt // the term has run out
+	if _, err := Hold(ctx, f.st, f.task.ID, StepLease{Owner: "next-service", Term: term}, next); err != nil {
 		t.Fatalf("Hold() после истечения срока error = %v; want nil", err)
 	}
 	if !told.Load() {
 		t.Error("шаг следующего процесса не узнал о переходе права: сверка результата прежнего шага не последует")
 	}
 	// Свежее право не выдаёт себя за переход: тот же владелец продлевает его своим именем.
-	if _, err := Hold(ctx, f.st, f.task.ID, StepLease{Owner: "next-service", Term: time.Minute}, next); err != nil || told.Load() {
+	if _, err := Hold(ctx, f.st, f.task.ID, StepLease{Owner: "next-service", Term: term}, next); err != nil || told.Load() {
 		t.Errorf("Hold() после освобождения = %v, переход %t; want nil, false", err, told.Load())
 	}
 }

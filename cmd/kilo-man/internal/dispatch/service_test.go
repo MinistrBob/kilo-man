@@ -380,10 +380,14 @@ func TestTheServiceStartsOnWhatItDidNotFinish(t *testing.T) {
 			t.Fatalf("FinishCall() error = %v", err)
 		}
 		// The former process died with its right not freed; its term runs out before the next one.
-		if _, _, err := s.st.TakeStep(ctx, attempt.ID, "dead-service", 5*time.Millisecond); err != nil {
+		// The clock of the store stands still and the test moves it to the end of the term.
+		clock := time.Date(2026, time.January, 1, 12, 0, 0, 0, time.UTC)
+		s.st.Now = func() time.Time { return clock }
+		former, _, err := s.st.TakeStep(ctx, attempt.ID, "dead-service", time.Minute)
+		if err != nil {
 			t.Fatalf("TakeStep() error = %v", err)
 		}
-		time.Sleep(10 * time.Millisecond)
+		clock = former.ExpiresAt
 		if got := stepOf(t, s.round()); got.Stage != store.StageReviewing || got.SHA != headA {
 			t.Fatalf("шаг = %+v; want %s на %s после сверки: PR найден, CI прошёл, выдан только reviewer", got, store.StageReviewing, headA)
 		}

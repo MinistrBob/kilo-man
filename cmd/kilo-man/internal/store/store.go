@@ -196,6 +196,10 @@ type Call struct {
 // Store is an open SQLite database.
 type Store struct {
 	db *sql.DB
+	// Now is the time the term of the right to act on an attempt is counted by: the package
+	// function now, until a test moves the time itself instead of waiting for a term to run out.
+	// Nothing else writes it: the processes that share a store read one clock.
+	Now func() time.Time
 }
 
 // Open opens the database at path, creating it with the schema when missing. A database created
@@ -220,7 +224,7 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("база %s: %w", path, err)
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, Now: now}, nil
 }
 
 // OpenReadonly opens the database at path for reading only: the file is not created, the
@@ -242,7 +246,7 @@ func OpenReadonly(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("база %s: %w; запустите координатор этой версии, панель базу не обновляет", path, err)
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, Now: now}, nil
 }
 
 // Close releases the database.

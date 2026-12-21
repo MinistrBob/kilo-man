@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -208,7 +209,8 @@ func fakeRun(dir string, args []string) int {
 			return 98
 		}
 		os.WriteFile(filepath.Join(dir, "pids"), []byte(strconv.Itoa(child.Process.Pid)), 0644)
-		// The descendant must be running before the process ends or the timeout starts to count.
+		// The descendant must be running before the role ends by itself or settles down to wait
+		// for the timeout of the call, which counts from the start of the call and waits for nobody.
 		for start := time.Now(); ; time.Sleep(5 * time.Millisecond) {
 			if _, err := os.Stat(filepath.Join(dir, "heartbeat")); err == nil || time.Since(start) > 5*time.Second {
 				break
@@ -677,6 +679,148 @@ func TestAdoptedTellsTheOrphansOfTheCallFromTheRest(t *testing.T) {
 	running.remove(leaderRef{pid: ours, start: ofOurs.start})
 }
 
+// TestReapWaitsForTheGroupOfTheCallToEnd covers the end of the kill of a call: the processes of
+// the group end at their own pace, and the one that is still in the system when the executor
+// looks is collected once it has ended, so reap returns only when the group has left the system.
+// A process of the group that stays ends the wait at the bound and is left alone.
+func TestReapWaitsForTheGroupOfTheCallToEnd(t *testing.T) {
+	start := func() *exec.Cmd {
+		t.Helper()
+		cmd := exec.Command(os.Args[0], "-test.run=^TestKiloCLI$", "--", "heartbeat")
+		cmd.Env = []string{"KILO_TEST_CLI=/nonexistent"}
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return cmd
+	}
+	// The process of the group ends while reap already looks: nobody waits for it but reap.
+	slow := start()
+	defer func() { syscall.Kill(slow.Process.Pid, syscall.SIGKILL); _ = slow.Wait() }()
+	seenInItsGroup(t, slow.Process.Pid)
+	returned := make(chan time.Time, 1)
+	go func() {
+		reap(slow.Process.Pid, reapDelay, reapOnce)
+		returned <- time.Now()
+	}()
+	time.Sleep(300 * time.Millisecond)
+	if dead(slow.Process.Pid) {
+		t.Fatal("процесс группы закончился до сигнала")
+	}
+	// What /proc shows of the group before the signal and after the return is the diagnosis of a
+	// reap that returned too early: a group seen there was in the system all along.
+	before := groupInProc(slow.Process.Pid)
+	killed := time.Now()
+	if err := syscall.Kill(slow.Process.Pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	at := <-returned
+	after := groupInProc(slow.Process.Pid)
+	if at.Before(killed) {
+		t.Errorf("reap() вернулся в %s, до конца процесса группы; want после того, как группа покинула систему.\n"+
+			"группа в /proc до сигнала: %s\nгруппа в /proc после возврата: %s",
+			at.Format(time.RFC3339Nano), before, after)
+	}
+	if _, err := os.Stat(fmt.Sprintf("/proc/%d", slow.Process.Pid)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("процесс группы %d остаётся у исполнителя как зомби: %v; группа в /proc после возврата: %s",
+			slow.Process.Pid, err, after)
+	}
+
+	// A process of the group that stays: the wait ends at the bound and the process is left alone.
+	stays := start()
+	defer func() { syscall.Kill(stays.Process.Pid, syscall.SIGKILL); _ = stays.Wait() }()
+	seenInItsGroup(t, stays.Process.Pid)
+	const bound = 100 * time.Millisecond
+	at = time.Now()
+	reap(stays.Process.Pid, bound, reapOnce)
+	if waited := time.Since(at); waited < bound {
+		t.Errorf("reap() ждал %s; want не меньше предела %s; группа в /proc: %s", waited, bound, groupInProc(stays.Process.Pid))
+	}
+	if st, err := readStat(stays.Process.Pid); err != nil || dead(stays.Process.Pid) {
+		t.Errorf("процесс группы после ожидания = %+v, %v; want работающий процесс, его никто не трогал", st, err)
+	}
+}
+
+// TestReapKeepsLookingAfterAFailedLook covers a look that tells nothing: under load a process of
+// the system leaves between the listing of /proc and the read of its record, and the look fails.
+// Such a look is not an empty group: the wait goes on until a look saw no process of the group,
+// or until the bound ran out.
+func TestReapKeepsLookingAfterAFailedLook(t *testing.T) {
+	const group = 1
+	failure := errors.New("чтение /proc: proc/1/stat: no such process")
+	answers := []struct {
+		left int
+		err  error
+	}{{0, failure}, {0, failure}, {1, nil}, {0, failure}, {0, nil}}
+	calls := 0
+	look := func(int) (int, error) {
+		if calls >= len(answers) {
+			return 1, nil // a reap that went on looking would still find the group there
+		}
+		answer := answers[calls]
+		calls++
+		return answer.left, answer.err
+	}
+	at := time.Now()
+	reap(group, time.Second, look)
+	wantIn := time.Duration(len(answers)-1) * reapPause
+	waited := time.Since(at)
+	if calls != len(answers) || waited < wantIn {
+		t.Errorf("reap() сделал %d взглядов за %s; want %d не быстрее чем за %s: взгляд с ошибкой не значит пустую группу",
+			calls, waited, len(answers), wantIn)
+	}
+
+	// Looks that keep failing are waited for up to the bound, like a group that stays.
+	calls = 0
+	failing := func(int) (int, error) {
+		calls++
+		return 0, failure
+	}
+	at = time.Now()
+	const bound = 100 * time.Millisecond
+	reap(group, bound, failing)
+	waited = time.Since(at)
+	if calls < 2 || waited < bound {
+		t.Errorf("reap() при взглядах с ошибкой сделал %d взглядов за %s; want ожидание до предела %s", calls, waited, bound)
+	}
+}
+
+// seenInItsGroup waits until /proc shows the process in the process group of its own pid: the
+// process gets the group at its start, and the looks at /proc must find it there from the first
+// one, whatever the pace of the runner.
+func seenInItsGroup(t *testing.T, pid int) {
+	t.Helper()
+	for start := time.Now(); ; time.Sleep(5 * time.Millisecond) {
+		st, err := readStat(pid)
+		if err == nil && st.pgrp == pid {
+			return
+		}
+		if time.Since(start) > 5*time.Second {
+			t.Fatalf("процесс %d не виден в /proc в группе своего pid: %+v, %v", pid, st, err)
+		}
+	}
+}
+
+// groupInProc names the processes of the group as /proc shows them now, for the diagnosis of a
+// reap that returned too early: a group that is seen was in the system all along.
+func groupInProc(group int) string {
+	tree, err := snapshot()
+	if err != nil {
+		return "снимок /proc не удался: " + err.Error()
+	}
+	var found []string
+	for pid, st := range tree {
+		if st.pgrp == group {
+			found = append(found, fmt.Sprintf("pid %d (состояние %s, родитель %d)", pid, st.state, st.ppid))
+		}
+	}
+	if len(found) == 0 {
+		return "группа в /proc не видна"
+	}
+	slices.Sort(found)
+	return strings.Join(found, ", ")
+}
+
 // outcomeOf carries the result of Run through bounded.
 type outcomeOf struct {
 	outcome Outcome
@@ -740,11 +884,13 @@ func heartbeat(dir string) string {
 }
 
 // escaped returns the pid of the descendant the stand-in started and stops it after the test.
+// A descendant that has not started is reported with what the scenario directory holds at the
+// moment: the files the role wrote show how far it got.
 func escaped(t *testing.T, dir string) int {
 	t.Helper()
 	content, err := os.ReadFile(filepath.Join(dir, "pids"))
 	if err != nil {
-		t.Fatalf("потомок не успел начаться: %v", err)
+		t.Fatalf("потомок не успел начаться: %v; %s", err, standListing(dir))
 	}
 	pid, err := strconv.Atoi(string(content))
 	if err != nil {
@@ -752,6 +898,40 @@ func escaped(t *testing.T, dir string) int {
 	}
 	t.Cleanup(func() { syscall.Kill(pid, syscall.SIGKILL) })
 	return pid
+}
+
+// standListing names what the scenario directory of the stand-in holds at the moment, each file
+// with its size and age, and how long ago the stand-in was made: the diagnosis of a descendant
+// that has not started. The oldest file is the wrapper script, written when the stand-in was
+// made; the age of the files the role wrote tells when it ran.
+func standListing(dir string) string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "каталог стенда не читается: " + err.Error()
+	}
+	now, made := time.Now(), time.Time{}
+	var found []string
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			found = append(found, entry.Name()+" (не читается)")
+			continue
+		}
+		if made.IsZero() || info.ModTime().Before(made) {
+			made = info.ModTime()
+		}
+		found = append(found, fmt.Sprintf("%s (%d Б, %s назад)", entry.Name(), info.Size(),
+			now.Sub(info.ModTime()).Round(time.Millisecond)))
+	}
+	if len(found) == 0 {
+		return "каталог стенда пуст"
+	}
+	slices.Sort(found)
+	listing := "в каталоге стенда: " + strings.Join(found, ", ")
+	if made.IsZero() {
+		return listing
+	}
+	return fmt.Sprintf("стенд создан %s назад; %s", now.Sub(made).Round(time.Millisecond), listing)
 }
 
 // assertRunning waits for a new heartbeat of the descendant: the descendant is alive.

@@ -219,7 +219,7 @@ func (k *Kilo) Run(ctx context.Context, mark, dir string, args []string, output 
 			}
 		}
 	}
-	reap()
+	reap(cmd.Process.Pid, reapDelay, reapOnce)
 	return outcome, nil
 }
 
