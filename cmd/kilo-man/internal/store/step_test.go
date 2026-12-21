@@ -61,7 +61,7 @@ func TestStepHoldPassesToTheNextProcessAfterTheTerm(t *testing.T) {
 	attempt := reservedAttempt(t, st)
 	ctx := context.Background()
 	clock := time.Date(2026, time.January, 1, 12, 0, 0, 0, time.UTC)
-	st.now = func() time.Time { return clock }
+	st.Now = func() time.Time { return clock }
 	const term = time.Minute
 	former, _, err := st.TakeStep(ctx, attempt, "dead-process", term)
 	if err != nil {
@@ -87,7 +87,7 @@ func TestStepHoldPassesToTheNextProcessAfterTheTerm(t *testing.T) {
 	}
 	t.Cleanup(func() { again.Close() })
 	st = again
-	st.now = func() time.Time { return clock }
+	st.Now = func() time.Time { return clock }
 	holds, err := st.StepHolds(ctx)
 	if err != nil || len(holds) != 1 || holds[0] != former || holds[0].ExpiresAt.After(clock) {
 		t.Fatalf("StepHolds() после перезапуска = %+v, %v; want право умершего процесса с истёкшим сроком", holds, err)

@@ -62,7 +62,7 @@ func (s *Store) TakeStep(ctx context.Context, attemptID int64, owner string, ter
 		}
 		return StepHold{}, false, fmt.Errorf("право на шаг: %w", err)
 	}
-	now := s.now()
+	now := s.Now()
 	var former, expires string
 	takenOver := false
 	err = tx.QueryRowContext(ctx, `SELECT owner, expires_at FROM step_holds WHERE attempt_id = ?`, attemptID).

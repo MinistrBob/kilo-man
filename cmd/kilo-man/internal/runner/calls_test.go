@@ -286,22 +286,31 @@ func TestCallReturnsCauseAndGivesBackSlotWhenStartIsRefused(t *testing.T) {
 	}
 }
 
+// headroom is the timeout of a call whose role ends by itself: a bound that must not run out.
+// On a loaded runner the role and its descendant need more than a moment to start, and a call
+// that ends by the bound tells nothing about the check, so the bound stays wide.
+const headroom = 20 * time.Second
+
 func TestCallReleasesSlotAfterConfirmedStop(t *testing.T) {
 	// sleep: the role with a descendant in the group ends by the timeout; leave: it ends by
 	// itself and leaves the descendant behind. No descendant left the group: the stop is
-	// confirmed and the slot is released.
-	for _, tc := range []struct{ mode, wantErr string }{
-		{"sleep", "превышен таймаут вызова: процесс и его потомки остановлены"},
-		{"leave", ""},
+	// confirmed and the slot is released. The timeout of sleep has to run out; the one of leave
+	// must not.
+	for _, tc := range []struct {
+		mode, wantErr string
+		timeout       time.Duration
+	}{
+		{"sleep", "превышен таймаут вызова: процесс и его потомки остановлены", 2 * time.Second},
+		{"leave", "", headroom},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			f := newFixture(t, 1)
 			ctx := context.Background()
 			task, attempt := f.reserved.Task.ID, f.reserved.Attempt.ID
 			scenario(t, f.dir, "mode", tc.mode)
-			slow := f.command
-			slow.Timeout = 2 * time.Second
-			call, err := f.calls.Call(ctx, task, slow)
+			cmd := f.command
+			cmd.Timeout = tc.timeout
+			call, err := f.calls.Call(ctx, task, cmd)
 			if err != nil || call.State != store.CallStopped || call.Err != tc.wantErr {
 				t.Errorf("Call() = %+v, %v; want остановленный вызов с причиной %q", call, err, tc.wantErr)
 			}
@@ -396,9 +405,15 @@ func (f *fixture) vanished(t *testing.T, mode string) (store.Call, int) {
 	task, attempt := f.reserved.Task.ID, f.reserved.Attempt.ID
 	scenario(t, f.dir, "mode", mode)
 	slow := f.command
-	slow.Timeout = 2 * time.Second
+	slow.Timeout = 2 * time.Second // vanish: the role waits for the timeout
+	bound := 20 * time.Second
+	if mode == "vanish-leave" {
+		// The role ends by itself: the timeout is a bound that must not run out, and the hang
+		// is reported only after it.
+		slow.Timeout, bound = headroom, 30*time.Second
+	}
 	stopEscaped(t, f.dir)
-	got := bounded(t, 20*time.Second, func() callOf {
+	got := bounded(t, bound, func() callOf {
 		call, err := f.calls.Call(ctx, task, slow)
 		return callOf{call: call, err: err}
 	})
