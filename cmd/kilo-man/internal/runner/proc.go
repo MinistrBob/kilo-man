@@ -146,7 +146,10 @@ func adopt() error {
 	return nil
 }
 
-// snapshot returns what /proc tells about every process of the system by pid.
+// snapshot returns what /proc tells about every process of the system by pid. A process that
+// left the system between the listing and the read of its record is not in the answer: its
+// entry is gone by then (ENOENT), or the record was opened before it left and reads nothing
+// anymore (ESRCH).
 func snapshot() (map[int]stat, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
@@ -159,7 +162,7 @@ func snapshot() (map[int]stat, error) {
 			continue
 		}
 		st, err := readStat(pid)
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
 			continue // the process has left the system
 		}
 		if err != nil {
@@ -252,24 +255,29 @@ const reapPause = 20 * time.Millisecond
 // they stay in the system until the executor ends. group is the process group of the call whose
 // leader has been waited for and whose processes have been killed. They end at their own pace:
 // when the executor looks, one may still be ending, or show as a zombie while its other threads
-// end, so that it is not to be collected yet. The group is looked at again until it has left the
-// system or bound has run out. The leader of a running call is waited for by its own Run and a
-// process the executor started for its own needs by its own caller: neither is touched, so no
-// wait of the executor is disturbed.
-func reap(group int, bound time.Duration) {
+// end, so that it is not to be collected yet. So the group is looked at again, by look — reapOnce
+// looks at /proc —, until a look saw no process of it in the system or bound has run out. A look
+// that fails tells nothing about the group: under load a process of the system may leave between
+// the listing and the read of its record, so the look is repeated and not taken for an empty
+// group. The leader of a running call is waited for by its own Run and a process the executor
+// started for its own needs by its own caller: neither is touched, so no wait of the executor is
+// disturbed.
+func reap(group int, bound time.Duration, look func(group int) (left int, err error)) {
 	for start := time.Now(); ; time.Sleep(reapPause) {
-		if left := reapOnce(group); left == 0 || time.Since(start) >= bound {
+		left, err := look(group)
+		if err == nil && left == 0 || time.Since(start) >= bound {
 			return
 		}
 	}
 }
 
-// reapOnce collects the zombies of the executor that nobody else waits for and returns how many
-// processes of the group of the call are still in the system.
-func reapOnce(group int) int {
+// reapOnce is the look at /proc: it collects the zombies of the executor that nobody else waits
+// for and reports how many processes of the group of the call are still in the system. An error
+// means the look told nothing about the group.
+func reapOnce(group int) (int, error) {
 	tree, err := snapshot()
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	left := 0
 	for pid, st := range tree {
@@ -282,7 +290,7 @@ func reapOnce(group int) int {
 			left++ // still ending, or a zombie that is not to be collected yet
 		}
 	}
-	return left
+	return left, nil
 }
 
 // leftovers lists the running processes of the call marked mark that may work in dir. A process
