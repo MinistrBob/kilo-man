@@ -242,21 +242,47 @@ func markOf(pid int) string {
 	return ""
 }
 
+// reapDelay bounds the wait for the processes of the group of a call to leave the system.
+const reapDelay = 2 * time.Second
+
+// reapPause is the pause between two looks at the processes of the group of a call.
+const reapPause = 20 * time.Millisecond
+
 // reap collects the zombie children of the executor that it adopted from the calls: without it
-// they stay in the system until the executor ends. The leader of a running call is waited for by
-// its own Run and a process the executor started for its own needs by its own caller: neither is
-// touched, so no wait of the executor is disturbed.
-func reap() {
-	tree, err := snapshot()
-	if err != nil {
-		return
-	}
-	for pid, st := range tree {
-		if st.ppid == os.Getpid() && st.state == "Z" && st.pgrp != syscall.Getpgrp() &&
-			!running.has(leaderRef{pid: pid, start: st.start}) {
-			_, _ = syscall.Wait4(pid, nil, syscall.WNOHANG, nil)
+// they stay in the system until the executor ends. group is the process group of the call whose
+// leader has been waited for and whose processes have been killed. They end at their own pace:
+// when the executor looks, one may still be ending, or show as a zombie while its other threads
+// end, so that it is not to be collected yet. The group is looked at again until it has left the
+// system or bound has run out. The leader of a running call is waited for by its own Run and a
+// process the executor started for its own needs by its own caller: neither is touched, so no
+// wait of the executor is disturbed.
+func reap(group int, bound time.Duration) {
+	for start := time.Now(); ; time.Sleep(reapPause) {
+		if left := reapOnce(group); left == 0 || time.Since(start) >= bound {
+			return
 		}
 	}
+}
+
+// reapOnce collects the zombies of the executor that nobody else waits for and returns how many
+// processes of the group of the call are still in the system.
+func reapOnce(group int) int {
+	tree, err := snapshot()
+	if err != nil {
+		return 0
+	}
+	left := 0
+	for pid, st := range tree {
+		collected := 0
+		if st.ppid == os.Getpid() && st.state == "Z" && st.pgrp != syscall.Getpgrp() &&
+			!running.has(leaderRef{pid: pid, start: st.start}) {
+			collected, _ = syscall.Wait4(pid, nil, syscall.WNOHANG, nil)
+		}
+		if st.pgrp == group && collected != pid {
+			left++ // still ending, or a zombie that is not to be collected yet
+		}
+	}
+	return left
 }
 
 // leftovers lists the running processes of the call marked mark that may work in dir. A process

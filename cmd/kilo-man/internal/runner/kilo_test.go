@@ -677,6 +677,59 @@ func TestAdoptedTellsTheOrphansOfTheCallFromTheRest(t *testing.T) {
 	running.remove(leaderRef{pid: ours, start: ofOurs.start})
 }
 
+// TestReapWaitsForTheGroupOfTheCallToEnd covers the end of the kill of a call: the processes of
+// the group end at their own pace, and the one that is still in the system when the executor
+// looks is collected once it has ended, so reap returns only when the group has left the system.
+// A process of the group that stays ends the wait at the bound and is left alone.
+func TestReapWaitsForTheGroupOfTheCallToEnd(t *testing.T) {
+	start := func() *exec.Cmd {
+		t.Helper()
+		cmd := exec.Command(os.Args[0], "-test.run=^TestKiloCLI$", "--", "heartbeat")
+		cmd.Env = []string{"KILO_TEST_CLI=/nonexistent"}
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return cmd
+	}
+	// The process of the group ends while reap already looks: nobody waits for it but reap.
+	slow := start()
+	defer func() { syscall.Kill(slow.Process.Pid, syscall.SIGKILL); _ = slow.Wait() }()
+	returned := make(chan time.Time, 1)
+	go func() {
+		reap(slow.Process.Pid, reapDelay)
+		returned <- time.Now()
+	}()
+	time.Sleep(300 * time.Millisecond)
+	if dead(slow.Process.Pid) {
+		t.Fatal("процесс группы закончился до сигнала")
+	}
+	killed := time.Now()
+	if err := syscall.Kill(slow.Process.Pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	if at := <-returned; at.Before(killed) {
+		t.Errorf("reap() вернулся в %s, до конца процесса группы; want после того, как группа покинула систему",
+			at.Format(time.RFC3339Nano))
+	}
+	if _, err := os.Stat(fmt.Sprintf("/proc/%d", slow.Process.Pid)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("процесс группы %d остаётся у исполнителя как зомби: %v", slow.Process.Pid, err)
+	}
+
+	// A process of the group that stays: the wait ends at the bound and the process is left alone.
+	stays := start()
+	defer func() { syscall.Kill(stays.Process.Pid, syscall.SIGKILL); _ = stays.Wait() }()
+	const bound = 100 * time.Millisecond
+	at := time.Now()
+	reap(stays.Process.Pid, bound)
+	if waited := time.Since(at); waited < bound {
+		t.Errorf("reap() ждал %s; want не меньше предела %s", waited, bound)
+	}
+	if st, err := readStat(stays.Process.Pid); err != nil || dead(stays.Process.Pid) {
+		t.Errorf("процесс группы после ожидания = %+v, %v; want работающий процесс, его никто не трогал", st, err)
+	}
+}
+
 // outcomeOf carries the result of Run through bounded.
 type outcomeOf struct {
 	outcome Outcome

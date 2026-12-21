@@ -53,18 +53,28 @@ func TestStepHoldBelongsToOneProcessUntilItIsFreed(t *testing.T) {
 // TestStepHoldPassesToTheNextProcessAfterTheTerm covers the recovery after a failure: the holder
 // died with the step unfinished and did not free the right. After its term the next process
 // takes the right over — the answer says so, and the holder checks the result of the former step
-// before it repeats anything. Before the term the right stays with the dead process.
+// before it repeats anything. Before the term the right stays with the dead process. The clock
+// of the store stands still and the test moves it: the term runs out at a known moment, whatever
+// the pace of the runner.
 func TestStepHoldPassesToTheNextProcessAfterTheTerm(t *testing.T) {
 	st, path := open(t)
 	attempt := reservedAttempt(t, st)
 	ctx := context.Background()
-	if _, _, err := st.TakeStep(ctx, attempt, "dead-process", 5*time.Millisecond); err != nil {
+	clock := time.Date(2026, time.January, 1, 12, 0, 0, 0, time.UTC)
+	st.now = func() time.Time { return clock }
+	const term = time.Minute
+	former, _, err := st.TakeStep(ctx, attempt, "dead-process", term)
+	if err != nil {
 		t.Fatalf("TakeStep() error = %v", err)
 	}
-	if _, _, err := st.TakeStep(ctx, attempt, "next-process", time.Minute); !errors.Is(err, ErrStepTaken) {
-		t.Fatalf("TakeStep() до истечения срока error = %v; want %v", err, ErrStepTaken)
+	// Before the term, to its last millisecond, the right stays with the dead process.
+	for _, left := range []time.Duration{term, time.Millisecond} {
+		clock = former.ExpiresAt.Add(-left)
+		if _, _, err := st.TakeStep(ctx, attempt, "next-process", term); !errors.Is(err, ErrStepTaken) {
+			t.Errorf("TakeStep() за %s до конца срока error = %v; want %v", left, err, ErrStepTaken)
+		}
 	}
-	time.Sleep(10 * time.Millisecond)
+	clock = former.ExpiresAt // the term has run out
 
 	// The restart of the coordinator on the same database: the right of the dead process is kept
 	// and its term has run out.
@@ -77,17 +87,19 @@ func TestStepHoldPassesToTheNextProcessAfterTheTerm(t *testing.T) {
 	}
 	t.Cleanup(func() { again.Close() })
 	st = again
+	st.now = func() time.Time { return clock }
 	holds, err := st.StepHolds(ctx)
-	if err != nil || len(holds) != 1 || holds[0].Owner != "dead-process" || holds[0].AttemptID != attempt ||
-		!holds[0].ExpiresAt.Before(time.Now()) {
+	if err != nil || len(holds) != 1 || holds[0] != former || holds[0].ExpiresAt.After(clock) {
 		t.Fatalf("StepHolds() после перезапуска = %+v, %v; want право умершего процесса с истёкшим сроком", holds, err)
 	}
-	hold, takenOver, err := st.TakeStep(ctx, attempt, "next-process", time.Minute)
-	if err != nil || !takenOver || hold.Owner != "next-process" {
-		t.Fatalf("TakeStep() после истечения срока = %+v, %t, %v; want право перешло следующему процессу", hold, takenOver, err)
+	hold, takenOver, err := st.TakeStep(ctx, attempt, "next-process", term)
+	want := StepHold{AttemptID: attempt, Owner: "next-process", TakenAt: clock, ExpiresAt: clock.Add(term)}
+	if err != nil || !takenOver || hold != want {
+		t.Fatalf("TakeStep() после истечения срока = %+v, %t, %v; want %+v: право перешло следующему процессу",
+			hold, takenOver, err, want)
 	}
-	if got, err := st.StepHold(ctx, attempt); err != nil || got.Owner != "next-process" {
-		t.Errorf("StepHold() = %+v, %v; want новый владелец", got, err)
+	if got, err := st.StepHold(ctx, attempt); err != nil || got != hold {
+		t.Errorf("StepHold() = %+v, %v; want %+v", got, err, hold)
 	}
 }
 
