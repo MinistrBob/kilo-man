@@ -209,7 +209,8 @@ func fakeRun(dir string, args []string) int {
 			return 98
 		}
 		os.WriteFile(filepath.Join(dir, "pids"), []byte(strconv.Itoa(child.Process.Pid)), 0644)
-		// The descendant must be running before the process ends or the timeout starts to count.
+		// The descendant must be running before the role ends by itself or settles down to wait
+		// for the timeout of the call, which counts from the start of the call and waits for nobody.
 		for start := time.Now(); ; time.Sleep(5 * time.Millisecond) {
 			if _, err := os.Stat(filepath.Join(dir, "heartbeat")); err == nil || time.Since(start) > 5*time.Second {
 				break
@@ -883,11 +884,13 @@ func heartbeat(dir string) string {
 }
 
 // escaped returns the pid of the descendant the stand-in started and stops it after the test.
+// A descendant that has not started is reported with what the scenario directory holds at the
+// moment: the files the role wrote show how far it got.
 func escaped(t *testing.T, dir string) int {
 	t.Helper()
 	content, err := os.ReadFile(filepath.Join(dir, "pids"))
 	if err != nil {
-		t.Fatalf("потомок не успел начаться: %v", err)
+		t.Fatalf("потомок не успел начаться: %v; %s", err, standListing(dir))
 	}
 	pid, err := strconv.Atoi(string(content))
 	if err != nil {
@@ -895,6 +898,40 @@ func escaped(t *testing.T, dir string) int {
 	}
 	t.Cleanup(func() { syscall.Kill(pid, syscall.SIGKILL) })
 	return pid
+}
+
+// standListing names what the scenario directory of the stand-in holds at the moment, each file
+// with its size and age, and how long ago the stand-in was made: the diagnosis of a descendant
+// that has not started. The oldest file is the wrapper script, written when the stand-in was
+// made; the age of the files the role wrote tells when it ran.
+func standListing(dir string) string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "каталог стенда не читается: " + err.Error()
+	}
+	now, made := time.Now(), time.Time{}
+	var found []string
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			found = append(found, entry.Name()+" (не читается)")
+			continue
+		}
+		if made.IsZero() || info.ModTime().Before(made) {
+			made = info.ModTime()
+		}
+		found = append(found, fmt.Sprintf("%s (%d Б, %s назад)", entry.Name(), info.Size(),
+			now.Sub(info.ModTime()).Round(time.Millisecond)))
+	}
+	if len(found) == 0 {
+		return "каталог стенда пуст"
+	}
+	slices.Sort(found)
+	listing := "в каталоге стенда: " + strings.Join(found, ", ")
+	if made.IsZero() {
+		return listing
+	}
+	return fmt.Sprintf("стенд создан %s назад; %s", now.Sub(made).Round(time.Millisecond), listing)
 }
 
 // assertRunning waits for a new heartbeat of the descendant: the descendant is alive.

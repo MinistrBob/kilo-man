@@ -286,22 +286,22 @@ func TestCallReturnsCauseAndGivesBackSlotWhenStartIsRefused(t *testing.T) {
 	}
 }
 
-// headroom is the timeout of a call whose role ends by itself: a bound that must not run out.
-// On a loaded runner the role and its descendant need more than a moment to start, and a call
-// that ends by the bound tells nothing about the check, so the bound stays wide.
+// headroom is the timeout of a call whose role or descendant has to get started on a loaded
+// runner before what is checked happens: a role that ends by itself has to end before the
+// timeout, and a role ended by the timeout has to have started its descendant by then. A call
+// that ends before that tells nothing about the check, so the bound stays wide.
 const headroom = 20 * time.Second
 
 func TestCallReleasesSlotAfterConfirmedStop(t *testing.T) {
 	// sleep: the role with a descendant in the group ends by the timeout; leave: it ends by
 	// itself and leaves the descendant behind. No descendant left the group: the stop is
-	// confirmed and the slot is released. The timeout of sleep has to run out; the one of leave
-	// must not.
-	for _, tc := range []struct {
-		mode, wantErr string
-		timeout       time.Duration
-	}{
-		{"sleep", "превышен таймаут вызова: процесс и его потомки остановлены", 2 * time.Second},
-		{"leave", "", headroom},
+	// confirmed and the slot is released. The timeout of sleep has to run out, the one of leave
+	// must not. Both are the headroom: the timeout counts from the start of the call, so a short
+	// one runs out on a loaded runner before the role has started its descendant, and a call
+	// ended before that tells nothing about the stop of the descendants.
+	for _, tc := range []struct{ mode, wantErr string }{
+		{"sleep", "превышен таймаут вызова: процесс и его потомки остановлены"},
+		{"leave", ""},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			f := newFixture(t, 1)
@@ -309,7 +309,7 @@ func TestCallReleasesSlotAfterConfirmedStop(t *testing.T) {
 			task, attempt := f.reserved.Task.ID, f.reserved.Attempt.ID
 			scenario(t, f.dir, "mode", tc.mode)
 			cmd := f.command
-			cmd.Timeout = tc.timeout
+			cmd.Timeout = headroom
 			call, err := f.calls.Call(ctx, task, cmd)
 			if err != nil || call.State != store.CallStopped || call.Err != tc.wantErr {
 				t.Errorf("Call() = %+v, %v; want остановленный вызов с причиной %q", call, err, tc.wantErr)
