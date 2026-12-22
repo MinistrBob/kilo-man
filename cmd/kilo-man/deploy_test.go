@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -1073,5 +1074,67 @@ func TestKiloPathComesFromTheFlagOrTheEnvironment(t *testing.T) {
 	t.Setenv(kiloPathEnv, "  /opt/kilo/bin/kilo\n")
 	if got := kiloPath(); got != "/opt/kilo/bin/kilo" {
 		t.Errorf("kiloPath() = %q; want значение переменной без пробелов", got)
+	}
+}
+
+// TestComposePublishesThePanelPortOfTheEnvironment runs docker compose config on compose.yml with
+// the .env of a stand: without KILO_MAN_WEB_PORT the service entry publishes the default port 8443,
+// with KILO_MAN_WEB_PORT=9443 — the port the variable names.
+func TestComposePublishesThePanelPortOfTheEnvironment(t *testing.T) {
+	data := t.TempDir()
+	// config refuses a missing env_file: the stand has coordinator.env, so the test makes an empty one.
+	secrets := filepath.Join(data, "secrets")
+	if err := os.Mkdir(secrets, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(secrets, "coordinator.env"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, port, want string }{
+		{name: "default port", want: "8443"},
+		{name: "port from the environment", port: "9443", want: "9443"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := filepath.Join(t.TempDir(), ".env")
+			content := "KILO_MAN_COORDINATOR_IMAGE=kilo-man-coordinator:test\nKILO_MAN_EXECUTOR_IMAGE=kilo-man-executor:test\n" +
+				"KILO_MAN_COORDINATOR_DATA=" + data + "\nKILO_MAN_EXECUTOR_DATA=" + data + "\n" +
+				"KILO_MAN_SECRETS_DIR=" + secrets + "\nDOCKER_GID=104\n" +
+				"KILO_MAN_WEB_HOST=localhost\nKILO_MAN_WEB_USER=owner\n"
+			if tc.port != "" {
+				content += "KILO_MAN_WEB_PORT=" + tc.port + "\n"
+			}
+			if err := os.WriteFile(env, []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			// The variables of the process running the test stay out of the substitution: a value
+			// of the environment wins over the one of --env-file.
+			cmd := exec.Command("docker", "compose", "-f", filepath.Join("..", "..", "compose.yml"),
+				"--env-file", env, "config", "--format", "json")
+			for _, v := range os.Environ() {
+				if !strings.HasPrefix(v, "KILO_MAN_") && !strings.HasPrefix(v, "COMPOSE_") {
+					cmd.Env = append(cmd.Env, v)
+				}
+			}
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("docker compose config = %v, stderr:\n%s", err, stderr.String())
+			}
+			var config struct {
+				Services map[string]struct {
+					Ports []struct {
+						Target    int
+						Published json.Number // a number or a quoted number, by the version of Compose
+					}
+				}
+			}
+			if err := json.Unmarshal(stdout.Bytes(), &config); err != nil {
+				t.Fatalf("вывод docker compose config не читается: %v\n%s", err, stdout.String())
+			}
+			ports := config.Services["entry"].Ports
+			if len(ports) != 1 || ports[0].Target != 443 || ports[0].Published.String() != tc.want {
+				t.Errorf("порты entry = %+v; want один: публикация %s на порт 443 контейнера", ports, tc.want)
+			}
+		})
 	}
 }
