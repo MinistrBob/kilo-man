@@ -186,7 +186,8 @@ services:
   # данным владельца. Caddy принимает только bcrypt-хэш, поэтому хэш считается при старте из
   # того же файла web.passwd, что читает сервис web: пароль хранится один раз, вне Git, и уходит
   # caddy hash-password через stdin, а не аргументом командной строки. $$ в Compose даёт
-  # буквальный $ для sh. Публикуется только ${KILO_MAN_WEB_LISTEN}:8443.
+  # буквальный $ для sh. Публикуется только ${KILO_MAN_WEB_LISTEN}:${KILO_MAN_WEB_PORT}: порт
+  # публикации на хосте настраивается в .env, по умолчанию 8443.
   entry:
     image: ${KILO_MAN_CADDY_IMAGE:-caddy:2.8.4}
     restart: unless-stopped
@@ -203,7 +204,7 @@ services:
       KILO_MAN_WEB_HOST: ${KILO_MAN_WEB_HOST:?}
       KILO_MAN_WEB_USER: ${KILO_MAN_WEB_USER:?}
     ports:
-      - "${KILO_MAN_WEB_LISTEN:-127.0.0.1}:8443:443"
+      - "${KILO_MAN_WEB_LISTEN:-127.0.0.1}:${KILO_MAN_WEB_PORT:-8443}:443"
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - ${KILO_MAN_SECRETS_DIR:?}/web.passwd:/run/kilo-man/web.passwd:ro
@@ -216,7 +217,8 @@ networks:
   # исходящие соединения исполнителя к GitHub и провайдеру модели остаются.
   internal:
     name: kilo-man_internal
-  # Сеть панели: web и entry. Контейнеры вызовов ролей в ней отсутствуют; 8443 публикует entry.
+  # Сеть панели: web и entry. Контейнеры вызовов ролей в ней отсутствуют; порт публикации entry
+  # KILO_MAN_WEB_PORT настраивается в .env, по умолчанию 8443.
   panel: {}
 
 volumes:
