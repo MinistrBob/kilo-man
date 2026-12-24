@@ -48,3 +48,4 @@
 - [001-autonomy.md](001-autonomy.md) — автономная работа по проекту (проект от 15 декабря 2026 года).
 - [002-branch-autoupdate.md](002-branch-autoupdate.md) — обновление ветки задачи после ухода рабочей ветки и ключ автономности agent.automation (принято владельцем 18 декабря 2026 года).
 - [003-app-defaults.md](003-app-defaults.md) — настройки приложения: файл умолчаний, перекрываемый политикой проекта (проект от 18 декабря 2026 года, [issue #115](https://github.com/MinistrBob/kilo-man/issues/115)).
+- [004-agent-sessions.md](004-agent-sessions.md) — полные сессии агентов: базовый интерфейс хранилища сессий и реализация для Kilo (проект от 24 декабря 2026 года, [issue #134](https://github.com/MinistrBob/kilo-man/issues/134)).
