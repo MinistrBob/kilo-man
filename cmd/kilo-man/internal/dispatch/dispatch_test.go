@@ -822,3 +822,37 @@ func TestStepNeedsActiveAttemptAndIssuesNothingInTerminalStages(t *testing.T) {
 		t.Errorf("Events() = %d записей, %v; want 2: шаги в конечных стадиях ничего не пишут", len(events), err)
 	}
 }
+
+// TestACallWithTheSessionOfAPollIsNoCallThatFailedBeforeTheStart pins the rule of the first call
+// that failed before the start of the role (failedBeforeStart) for a record whose session number
+// came from a poll of the executor while the role ran, and not from a report: the number says
+// the role reached the model, and without a report of the executor the call keeps its former
+// way. Only a call with neither a number nor a report of the executor — never handed over, or
+// ended without a session by the word of the executor — goes to the human.
+func TestACallWithTheSessionOfAPollIsNoCallThatFailedBeforeTheStart(t *testing.T) {
+	const cause = "исполнитель не знает вызова до его конца; " + runner.ConfirmedStop +
+		"контейнер вызова kilo-man-call-1 не работает"
+	told := store.Call{State: store.CallStopped, Err: cause, ReportedAt: time.Now()} // ended without a session
+	polled := store.Call{State: store.CallStopped, Err: cause, Session: "ses_7f3a", PostedAt: time.Now()}
+	reported := polled
+	reported.ReportedAt = time.Now()
+	for _, tc := range []struct {
+		name string
+		call store.Call
+		want bool
+	}{
+		{name: "no number, never handed to the executor: failed before the start",
+			call: store.Call{State: store.CallStopped, Err: cause}, want: true},
+		{name: "no number, the executor told the end: failed before the start", call: told, want: true},
+		{name: "the number of a poll, no report: the role reached the model", call: polled},
+		{name: "the number of a poll and the report of the executor", call: reported},
+		{name: "the number of a poll, stop not confirmed",
+			call: store.Call{State: store.CallUnknown, Err: cause, Session: "ses_7f3a"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := failedBeforeStart(tc.call); got != tc.want {
+				t.Errorf("failedBeforeStart(%+v) = %t; want %t", tc.call, got, tc.want)
+			}
+		})
+	}
+}
