@@ -196,10 +196,14 @@ func parsePart(id, data string) (part, error) {
 	return p, nil
 }
 
-// text reads the string of the field; a field of another type is named in the warnings.
+// text reads the string of the field — text of a text or a reasoning, the name of a tool. A
+// missing field is named in the warnings, as a record without an expected field; so is a field
+// of another type.
 func (p *part) text(fields object, name string) string {
 	value, ok := fields.str(name)
-	if !ok {
+	if _, here := fields[name]; !here {
+		p.warnings["записи без поля "+name]++
+	} else if !ok {
 		p.mistyped(fields, name)
 	}
 	return value
@@ -344,12 +348,10 @@ func (m *message) assistant(parts []part) ([]agentsession.Entry, int) {
 }
 
 // tool returns the entry of a call of a tool: its name, status, input, output, error and
-// duration; a missing name or state leaves the field empty and is named in the warnings.
+// duration; a missing name was named in the warnings when the part was read, a missing status
+// or state is named here — the field stays empty.
 func (m *message) tool(p *part) agentsession.Entry {
 	entry := agentsession.Entry{Kind: agentsession.KindTool, At: p.time(m.at), Name: p.data.Tool}
-	if p.data.Tool == "" {
-		m.warnings["записи без поля tool"]++
-	}
 	if state := p.data.State; state != nil {
 		entry.Status = state.Status
 		entry.Input = state.Input

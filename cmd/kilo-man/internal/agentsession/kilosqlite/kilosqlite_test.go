@@ -292,6 +292,7 @@ func TestTheStoreMapsThePartsOfTheDatabase(t *testing.T) {
 		"tool:grep:",
 		"tool::completed",
 		"tool:write:completed",
+		"reasoning",
 		"message:assistant",
 		"message:assistant",
 		"message:assistant",
@@ -349,6 +350,7 @@ func TestTheStoreMapsThePartsOfTheDatabase(t *testing.T) {
 	}
 	wantWarnings := []string{
 		"записи без поля state: 1",
+		"записи без поля text: 1",
 		"записи без поля tool: 1",
 		"записи с иным типом поля output: 1",
 		"сообщение без времени: 1",
@@ -360,6 +362,12 @@ func TestTheStoreMapsThePartsOfTheDatabase(t *testing.T) {
 	sort.Strings(wantWarnings)
 	if !reflect.DeepEqual(session.Warnings, wantWarnings) {
 		t.Errorf("warnings = %q\nwant\n%q", session.Warnings, wantWarnings)
+	}
+	// A reasoning without its text: the record goes with the empty text, not without a record.
+	noText := entryOf(t, session.Entries, 13)
+	if noText.Kind != agentsession.KindReasoning || noText.Text != "" || noText.DurationMS == nil ||
+		*noText.DurationMS != 1000 {
+		t.Errorf("рассуждение без text = %+v; want запись с пустым text и своей длительностью", noText)
 	}
 }
 
@@ -373,9 +381,10 @@ func TestTheStoreOrdersTheEntriesAsTheStoreDoes(t *testing.T) {
 		2:  "2026-12-24T18:02:11.000Z", // сообщение на границе from
 		4:  "2026-12-24T18:02:14.000Z", // step-start: своё время
 		9:  "2026-12-24T18:02:21.000Z", // step-finish: своё время — начало периода
-		13: "2026-12-24T18:02:30.000Z", // после сжатия
-		14: "2026-12-24T18:31:47.000Z", // итог
-		15: "2026-12-24T18:31:47.000Z", // текст без своего времени: время сообщения
+		13: "2026-12-24T18:02:30.000Z", // рассуждение без text
+		14: "2026-12-24T18:02:30.000Z", // после сжатия
+		15: "2026-12-24T18:31:47.000Z", // итог
+		16: "2026-12-24T18:31:47.000Z", // текст без своего времени: время сообщения
 	} {
 		if got := atOf(entryOf(t, session.Entries, n)); got != want {
 			t.Errorf("at записи %d = %s; want %s", n, got, want)
@@ -383,7 +392,7 @@ func TestTheStoreOrdersTheEntriesAsTheStoreDoes(t *testing.T) {
 	}
 	// The part without a time of its own — neither in the data nor in the row — takes the time
 	// of its message, which has one.
-	timeless := entryOf(t, session.Entries, 15)
+	timeless := entryOf(t, session.Entries, 16)
 	if timeless.Text != "без своего времени" || timeless.Role != roleAssistant || timeless.At == nil ||
 		!timeless.At.Equal(at("2026-12-24T18:31:47Z")) {
 		t.Errorf("часть без своего времени = %+v; want текст сообщения со временем, at — время сообщения",
@@ -410,8 +419,8 @@ func TestTheStoreTellsWhetherTheCallHasReasoning(t *testing.T) {
 	if agent := store.Agent(); !agent.Reasons {
 		t.Errorf("Agent() = %+v; want Reasons: хранилище хранит рассуждения", agent)
 	}
-	if got := countOf(stored.Entries, agentsession.KindReasoning); got != 1 {
-		t.Errorf("рассуждений в окне %d; want 1 — сколько частей reasoning в окне", got)
+	if got := countOf(stored.Entries, agentsession.KindReasoning); got != 2 {
+		t.Errorf("рассуждений в окне %d; want 2 — сколько частей reasoning в окне", got)
 	}
 	// The window ends before the message with the reasoning: nothing failed, nothing counted.
 	early := refOf(windowFrom, at("2026-12-24T18:02:13.412Z"))
@@ -599,12 +608,13 @@ func TestTheStoreRefusesWhenItIsUnavailable(t *testing.T) {
 // warnings, a record without a field goes with the empty field and a warning.
 func TestTheStoreKeepsTheChangedPartOfTheFormat(t *testing.T) {
 	session := mustRead(t, storeOf(t, sampleDB(t).path), refCall)
-	if len(session.Entries) != 15 || session.Other != 4 {
-		t.Errorf("записей %d, other = %d; want 15 записей и 4 прочих", len(session.Entries), session.Other)
+	if len(session.Entries) != 16 || session.Other != 4 {
+		t.Errorf("записей %d, other = %d; want 16 записей и 4 прочих", len(session.Entries), session.Other)
 	}
 	for _, line := range []string{
 		"части неизвестного типа compaction: 1",
 		"части неизвестного типа new-part: 1",
+		"записи без поля text: 1",
 		"записи с иным типом поля output: 1",
 		"сообщение роли system: 1",
 		"части иного типа в сообщении user: file: 1",

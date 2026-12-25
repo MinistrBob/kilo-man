@@ -139,6 +139,10 @@ func sampleDB(t *testing.T) sample {
 		`{"type":"new-part","time":1798235113898}`)
 	db.part(t, callSession, "msg_partial", "p_tool_changed", ms("2026-12-24T18:02:30Z"),
 		`{"type":"tool","tool":"write","state":{"status":"completed","input":{},"output":{"lines":1}}}`)
+	// A reasoning without its text: the record goes with the empty field and a warning.
+	db.part(t, callSession, "msg_partial", "p_reason_notext", ms("2026-12-24T18:02:30Z"),
+		fmt.Sprintf(`{"type":"reasoning","time":{"start":%d,"end":%d}}`, ms("2026-12-24T18:02:30Z"),
+			ms("2026-12-24T18:02:31Z")))
 	db.part(t, callSession, "msg_partial", "p_partial_text", ms("2026-12-24T18:02:30Z"), textPart("после сжатия"))
 	// A message of another role is not exported as a whole, with its parts.
 	db.message(t, callSession, "msg_system", ms("2026-12-24T18:03:00Z"), `{"role":"system"}`)
