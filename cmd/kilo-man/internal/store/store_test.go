@@ -816,6 +816,177 @@ func TestSettleCallAndSaveCallReportKeepTheReportOfTheExecutor(t *testing.T) {
 	}
 }
 
+func TestSaveCallSessionWritesOnlyTheNumberOfTheRunningCall(t *testing.T) {
+	// The coordinator learns the number of the session from a poll of the executor while the
+	// role runs and puts it into the record of the call at once: a snapshot of the working role
+	// needs it. The number is no report: the record keeps its state, its times and its texts,
+	// and a number that is in it already stands — the same number again is no error.
+	store, _ := open(t)
+	ctx := context.Background()
+	reserved, err := store.Reserve(ctx, issue("R", "I_7", 7, "Седьмая"), 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	attempt := reserved.Attempt.ID
+	call, err := store.StartCall(ctx, attempt, "developer", "mark-1")
+	if err != nil {
+		t.Fatalf("StartCall() error = %v", err)
+	}
+	if err := store.PostCall(ctx, call.ID); err != nil {
+		t.Fatalf("PostCall() error = %v", err)
+	}
+	before, err := store.Call(ctx, call.ID)
+	if err != nil {
+		t.Fatalf("Call() до номера error = %v", err)
+	}
+	if err := store.SaveCallSession(ctx, call.ID, "ses_7f3a"); err != nil {
+		t.Fatalf("SaveCallSession() error = %v", err)
+	}
+	want := before
+	want.Session = "ses_7f3a"
+	if stored, err := store.Call(ctx, call.ID); err != nil || stored != want {
+		t.Errorf("Call() после номера = %+v, %v; want та же запись с номером: %+v", stored, err, want)
+	}
+	// The number is in the record: another one does not replace it, and the same one again is
+	// no error — the record stands.
+	if err := store.SaveCallSession(ctx, call.ID, "ses_other"); err != nil {
+		t.Errorf("SaveCallSession() другим номером error = %v; want nil: записанный номер стоит", err)
+	}
+	if err := store.SaveCallSession(ctx, call.ID, "ses_7f3a"); err != nil {
+		t.Errorf("SaveCallSession() тем же номером error = %v; want nil", err)
+	}
+	if stored, err := store.Call(ctx, call.ID); err != nil || stored != want {
+		t.Errorf("Call() после повтора = %+v, %v; want запись без изменений: %+v", stored, err, want)
+	}
+	if err := store.SaveCallSession(ctx, call.ID+100, "ses_7f3a"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("SaveCallSession() отсутствующего вызова error = %v; want %v", err, ErrNotFound)
+	}
+
+	// A call whose stop is not confirmed keeps its state, its reason and the time of its end:
+	// the number does not touch them either. The first call ends, so that the attempt is free.
+	ended := want
+	ended.State = CallStopped
+	if written, err := store.SettleCall(ctx, ended, true); err != nil || !written {
+		t.Fatalf("SettleCall() = %t, %v; want записан", written, err)
+	}
+	unknown, err := store.StartCall(ctx, attempt, "developer", "mark-2")
+	if err != nil {
+		t.Fatalf("StartCall() второго вызова error = %v", err)
+	}
+	if err := store.PostCall(ctx, unknown.ID); err != nil {
+		t.Fatalf("PostCall() второго вызова error = %v", err)
+	}
+	unknown.State, unknown.Err = CallUnknown, "остановка не подтверждена: контейнер вызова работает"
+	if written, err := store.SettleCall(ctx, unknown, false); err != nil || !written {
+		t.Fatalf("SettleCall(unknown) = %t, %v; want записан", written, err)
+	}
+	if before, err = store.Call(ctx, unknown.ID); err != nil {
+		t.Fatalf("Call() до номера второго вызова error = %v", err)
+	}
+	if err := store.SaveCallSession(ctx, unknown.ID, "ses_7f3b"); err != nil {
+		t.Fatalf("SaveCallSession() второго вызова error = %v", err)
+	}
+	want = before
+	want.Session = "ses_7f3b"
+	if stored, err := store.Call(ctx, unknown.ID); err != nil || stored != want {
+		t.Errorf("Call() после номера = %+v, %v; want неизвестный вызов с причиной и номером: %+v", stored, err, want)
+	}
+}
+
+func TestSaveCallReportIsWrittenOverTheSessionAndTheReasonOfTheRecord(t *testing.T) {
+	// The record of a call may hold the number of its session before the end of the role — a
+	// poll of the executor brought it (SaveCallSession) — and the reason of a check that ended
+	// the call. Neither is a report of the executor: the report is written over both, as a
+	// whole — the time it came, the output and the error are its own —, and the first report
+	// stands, whatever comes after it.
+	store, _ := open(t)
+	ctx := context.Background()
+	reserved, err := store.Reserve(ctx, issue("R", "I_8", 8, "Восьмая"), 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	start := func(mark string) Call {
+		t.Helper()
+		call, err := store.StartCall(ctx, reserved.Attempt.ID, "developer", mark)
+		if err != nil {
+			t.Fatalf("StartCall(%s) error = %v", mark, err)
+		}
+		return call
+	}
+	const log = "/var/log/kilo-man/call-131.log"
+
+	// The number of a poll is in the record; the report of the executor comes with the same
+	// number and is written as a whole, while the call is active still.
+	call := start("mark-1")
+	if err := store.SaveCallSession(ctx, call.ID, "ses_7f3a"); err != nil {
+		t.Fatalf("SaveCallSession() error = %v", err)
+	}
+	report := call
+	report.Session, report.Output, report.Err = "ses_7f3a", log, ""
+	if written, err := store.SaveCallReport(ctx, report); err != nil || !written {
+		t.Fatalf("SaveCallReport() поверх номера = %t, %v; want записан", written, err)
+	}
+	reported, err := store.Call(ctx, call.ID)
+	if err != nil || reported.ReportedAt.IsZero() || reported.ReportedAt.Before(call.StartedAt) ||
+		reported.Session != "ses_7f3a" || reported.Output != log || reported.Err != "" || reported.State != CallActive {
+		t.Errorf("Call() после отчёта = %+v, %v; want активный вызов с отчётом целиком", reported, err)
+	}
+	// The first report stands: the second one is not written.
+	other := report
+	other.Output, other.Err = "/other.log", "другой отчёт"
+	if written, err := store.SaveCallReport(ctx, other); err != nil || written {
+		t.Errorf("SaveCallReport() повторно = %t, %v; want не записан: первый отчёт стоит", written, err)
+	}
+	if stored, err := store.Call(ctx, call.ID); err != nil || stored != reported {
+		t.Errorf("Call() после второго отчёта = %+v, %v; want первый отчёт без изменений", stored, err)
+	}
+	// The call ends, so that the attempt is free for the next one.
+	ended := reported
+	ended.State = CallStopped
+	if written, err := store.SettleCall(ctx, ended, true); err != nil || !written {
+		t.Fatalf("SettleCall() = %t, %v; want записан", written, err)
+	}
+
+	// The reason of a check is in the record, and no report: the reason is no report, so the
+	// report is written over it, with its text in place of the reason.
+	call = start("mark-2")
+	settled := call
+	settled.State, settled.Err = CallStopped, "контейнер вызова не работает: исполнитель исчез до конца вызова"
+	if written, err := store.SettleCall(ctx, settled, false); err != nil || !written {
+		t.Fatalf("SettleCall() первым = %t, %v; want записан", written, err)
+	}
+	report = call
+	report.Session, report.Output, report.Err = "ses_done", log, ""
+	if written, err := store.SaveCallReport(ctx, report); err != nil || !written {
+		t.Errorf("SaveCallReport() поверх причины = %t, %v; want записан", written, err)
+	}
+	if stored, err := store.Call(ctx, call.ID); err != nil || stored.ReportedAt.IsZero() || stored.State != CallStopped ||
+		stored.Session != "ses_done" || stored.Output != log || stored.Err != "" {
+		t.Errorf("Call() после отчёта = %+v, %v; want остановленный вызов с отчётом целиком", stored, err)
+	}
+
+	// A report with neither a session nor a log is a report as well: the one that comes after
+	// it stands back.
+	call = start("mark-3")
+	report = call
+	report.Err = `профиль не предоставляет роль "developer"`
+	if written, err := store.SaveCallReport(ctx, report); err != nil || !written {
+		t.Fatalf("SaveCallReport() без сессии и журнала = %t, %v; want записан", written, err)
+	}
+	if reported, err = store.Call(ctx, call.ID); err != nil {
+		t.Fatalf("Call() после отчёта error = %v", err)
+	}
+	later := call
+	later.Session, later.Output = "ses_late", log
+	if written, err := store.SaveCallReport(ctx, later); err != nil || written {
+		t.Errorf("SaveCallReport() после отчёта без сессии и журнала = %t, %v; want не записан: первый отчёт стоит",
+			written, err)
+	}
+	if stored, err := store.Call(ctx, call.ID); err != nil || stored != reported {
+		t.Errorf("Call() после второго отчёта = %+v, %v; want первый отчёт без изменений", stored, err)
+	}
+}
+
 func TestSettleCallKeepsTheTimeOfTheCheckThatConfirmedTheStop(t *testing.T) {
 	// The dispatcher tells a call cut off by a restart from one that failed before the role
 	// started by this time and not by the reason: the run that made the call ends the reason of
