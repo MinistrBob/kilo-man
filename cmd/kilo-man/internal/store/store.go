@@ -170,10 +170,12 @@ type Session struct {
 // every process of the call in its environment and lets a later check find the ones still running.
 // PostedAt is the time the run handed the call to the executor of its container: from then on the
 // role may start. It is zero while that did not happen — always in the local mode —, so the role
-// could not have started, whatever confirmed the stop. ReportedAt is the time the executor told
-// how the call ended and the record got its report, with or without a session and a log: it is
-// zero while the executor never did — the call did not reach it, it lost the call, it vanished or
-// a restart cut the run off — and always in the local mode, where the end comes from FinishCall.
+// could not have started, whatever confirmed the stop. Session is the ID of the session of the
+// role: it may come to the record before the end of the role, while the call runs (SaveCallSession),
+// so it does not tell that the record has its report. ReportedAt is the time the executor told how
+// the call ended and the record got its report, with or without a session and a log: it is zero
+// while the executor never did — the call did not reach it, it lost the call, it vanished or a
+// restart cut the run off — and always in the local mode, where the end comes from FinishCall.
 // StopCheckedAt is the time a check (Recheck) confirmed the stop of the call after the run that
 // made the call stopped speaking for it, as after a restart of the coordinator; it is zero while
 // no check did, also for a call whose stop the run itself confirmed by its inspection.
@@ -625,12 +627,15 @@ func (s *Store) PostCall(ctx context.Context, callID int64) error {
 
 // SaveCallReport stores the report of the executor for the call — the session ID, the link to the
 // full output and the failure text of the role — unless a report is in the record already: the
-// first report stands, and a writer that learned less does not replace it. The time the report
-// came is kept with it (ReportedAt). The state and the time of the end are not touched: they are
-// settled apart (SettleCall). It reports whether the record was written.
+// first report stands, and a writer that learned less does not replace it. A report is told by
+// the output or by the time of the report in the record. The session ID does not tell it: it may
+// be in the record before the end of the role (SaveCallSession). Nor does the error: it may hold
+// the reason of a check that ended the call. The time the report came is kept with it
+// (ReportedAt). The state and the time of the end are not touched: they are settled apart
+// (SettleCall). It reports whether the record was written.
 func (s *Store) SaveCallReport(ctx context.Context, call Call) (bool, error) {
 	updated, err := s.db.ExecContext(ctx, `UPDATE calls SET session_id = ?, output = ?, error = ?, reported_at = ?
-		WHERE id = ? AND session_id = '' AND output = ''`, call.Session, call.Output, call.Err, formatTime(now()),
+		WHERE id = ? AND output = '' AND reported_at = ''`, call.Session, call.Output, call.Err, formatTime(now()),
 		call.ID)
 	if err != nil {
 		return false, fmt.Errorf("отчёт вызова %d: %w", call.ID, err)
@@ -647,6 +652,32 @@ func (s *Store) SaveCallReport(ctx context.Context, call Call) (bool, error) {
 		return false, fmt.Errorf("отчёт вызова %d: %w", call.ID, err)
 	}
 	return false, nil
+}
+
+// SaveCallSession stores the session ID of the call in its record before the end of the role, as
+// the coordinator does when a poll of the executor brought the number while the call runs. The
+// number alone is no report: the time of the report (ReportedAt), the output, the error, the
+// state and the times of the record stay as they are. The number is written when the record has
+// none — a number that is in the record already stands, and the same number again is no error.
+// ErrNotFound means the call does not exist.
+func (s *Store) SaveCallSession(ctx context.Context, callID int64, sessionID string) error {
+	updated, err := s.db.ExecContext(ctx, `UPDATE calls SET session_id = ? WHERE id = ? AND session_id = ''`,
+		sessionID, callID)
+	if err != nil {
+		return fmt.Errorf("номер сессии вызова %d: %w", callID, err)
+	}
+	count, err := updated.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("номер сессии вызова %d: %w", callID, err)
+	}
+	if count == 1 {
+		return nil
+	}
+	// Nothing was written: the call is gone, or its number is in the record already.
+	if _, err := s.Call(ctx, callID); err != nil {
+		return fmt.Errorf("номер сессии вызова %d: %w", callID, err)
+	}
+	return nil
 }
 
 // Call returns the stored call, or ErrNotFound when it does not exist.
