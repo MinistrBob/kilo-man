@@ -117,9 +117,11 @@ func sampleDB(t *testing.T) sample {
 	db.part(t, callSession, "msg_work", "p_finish", ms("2026-12-24T18:02:22Z"),
 		fmt.Sprintf(`{"type":"step-finish","reason":"stop","time":{"start":%d,"end":%d,"elapsed":6000}}`,
 			ms("2026-12-24T18:02:21Z"), ms("2026-12-24T18:02:22Z")))
-	// The end of the call on the last end of the window.
+	// The end of the call on the last end of the window; its second text has no time of its
+	// own — neither in the data nor in the row —, so it takes the time of the message.
 	db.message(t, callSession, "msg_to", ms("2026-12-24T18:31:47Z"), assistantMessage())
 	db.part(t, callSession, "msg_to", "p_to", ms("2026-12-24T18:31:47Z"), textPart("итог"))
+	db.part(t, callSession, "msg_to", "p_to_timeless", 0, `{"type":"text","text":"без своего времени"}`)
 	// A message without a time belongs to the window: its part has no time of its own either.
 	db.message(t, callSession, "msg_timeless", 0, userMessage())
 	db.part(t, callSession, "msg_timeless", "p_timeless", 0, `{"type":"text","text":"без времени"}`)
@@ -131,6 +133,12 @@ func sampleDB(t *testing.T) sample {
 		`{"type":"tool","callID":"call-3","tool":"grep"}`)
 	db.part(t, callSession, "msg_partial", "p_tool_noname", ms("2026-12-24T18:02:30Z"),
 		`{"type":"tool","state":{"status":"completed","input":{},"output":"ok"}}`)
+	// A type the store does not know, with a field of another type than the known parts keep;
+	// a known type with a field that changed its type.
+	db.part(t, callSession, "msg_partial", "p_new_part", ms("2026-12-24T18:02:30Z"),
+		`{"type":"new-part","time":1798235113898}`)
+	db.part(t, callSession, "msg_partial", "p_tool_changed", ms("2026-12-24T18:02:30Z"),
+		`{"type":"tool","tool":"write","state":{"status":"completed","input":{},"output":{"lines":1}}}`)
 	db.part(t, callSession, "msg_partial", "p_partial_text", ms("2026-12-24T18:02:30Z"), textPart("после сжатия"))
 	// A message of another role is not exported as a whole, with its parts.
 	db.message(t, callSession, "msg_system", ms("2026-12-24T18:03:00Z"), `{"role":"system"}`)

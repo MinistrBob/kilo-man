@@ -21,11 +21,74 @@ const (
 	typeStepFinish = "step-finish"
 )
 
+// object is the data of a row as the store reads it: field by field, each on its own. A field
+// of another type than expected is not an error of the format — the format changed in part —:
+// it is read as missing and named in the warnings, and the rest of the record is exported.
+type object map[string]json.RawMessage
+
+// str returns the string of the field; ok is false when the field is missing or is not a string.
+func (o object) str(name string) (string, bool) {
+	var value string
+	raw, here := o[name]
+	if !here || json.Unmarshal(raw, &value) != nil {
+		return "", false
+	}
+	return value, true
+}
+
+// raw returns the field as it is — the input of a tool —; nil when it is missing or is null.
+func (o object) raw(name string) json.RawMessage {
+	raw, here := o[name]
+	if !here || string(raw) == "null" {
+		return nil
+	}
+	return raw
+}
+
+// obj returns the object of the field; ok is false when the field is missing or is not an object.
+func (o object) obj(name string) (object, bool) {
+	var value object
+	raw, here := o[name]
+	if !here || json.Unmarshal(raw, &value) != nil {
+		return nil, false
+	}
+	return value, true
+}
+
+// num returns the integer of the field, nil when the field is missing or is not a number.
+func (o object) num(name string) *int64 {
+	var value int64
+	raw, here := o[name]
+	if !here || json.Unmarshal(raw, &value) != nil {
+		return nil
+	}
+	return &value
+}
+
+// parseObject reads the data of a row as an object; data that is not a JSON object is the error
+// of the unknown format.
+func parseObject(data string) (object, error) {
+	var fields object
+	if err := json.Unmarshal([]byte(data), &fields); err != nil {
+		return nil, err
+	}
+	return fields, nil
+}
+
 // span is a period in the data of a part: its start and end in milliseconds of the epoch; a
 // missing end is nil.
 type span struct {
-	Start *int64 `json:"start"`
-	End   *int64 `json:"end"`
+	Start *int64
+	End   *int64
+}
+
+// spanOf reads the period from the field of the object; ok is false without a readable period.
+func spanOf(o object, name string) (*span, bool) {
+	field, ok := o.obj(name)
+	if !ok {
+		return nil, false
+	}
+	return &span{Start: field.num("start"), End: field.num("end")}, true
 }
 
 // at returns the start of the period, nil when there is none.
@@ -54,29 +117,29 @@ func timeOf(ms *int64) *time.Time {
 	return &t
 }
 
-// messageData is the data of a row of the table message: the role of the message among what the
-// store reads.
+// messageData is what the store reads of the data of a row of the table message: the role of the
+// message, empty when the data has none.
 type messageData struct {
-	Role string `json:"role"`
+	Role string
 }
 
-// partData is the data of a row of the table part: the type tells which of the other fields
-// carry something. State belongs to a tool.
+// partData is what the store reads of the data of a row of the table part: the type tells which
+// of the other fields mean something; State belongs to a tool.
 type partData struct {
-	Type  string     `json:"type"`
-	Text  string     `json:"text"`
-	Time  *span      `json:"time"`
-	Tool  string     `json:"tool"`
-	State *toolState `json:"state"`
+	Type  string
+	Text  string
+	Time  *span
+	Tool  string
+	State *toolState
 }
 
 // toolState is the state of a call of a tool: its status, input, output, error and time.
 type toolState struct {
-	Status string          `json:"status"`
-	Input  json.RawMessage `json:"input"`
-	Output string          `json:"output"`
-	Error  string          `json:"error"`
-	Time   *span           `json:"time"`
+	Status string
+	Input  json.RawMessage
+	Output string
+	Error  string
+	Time   *span
 }
 
 // message is a row of the table message of the session: its time — nil when the row has none —,
@@ -88,31 +151,100 @@ type message struct {
 	warnings map[string]int
 }
 
-// part is a row of the table part: its time — nil when the row has none — and the parsed data.
+// part is a row of the table part: its time — nil when the row has none —, the parsed data and
+// the warnings of the fields that were not as expected.
 type part struct {
-	id   string
-	at   *time.Time
-	data partData
+	id       string
+	at       *time.Time
+	data     partData
+	warnings map[string]int
 }
 
-// parseMessage reads the data of the message; data that is not a JSON object is the error of the
-// unknown format.
+// parseMessage reads the role of the message; the type of a part is read apart from its other
+// fields, and so is the role. Data that is not a JSON object is the error of the unknown format.
 func parseMessage(id, data string) (message, error) {
-	var parsed messageData
-	if err := json.Unmarshal([]byte(data), &parsed); err != nil {
+	fields, err := parseObject(data)
+	if err != nil {
 		return message{}, unknownFormat("ожидался объект в data сообщения "+id, found(data))
 	}
-	return message{id: id, data: parsed, warnings: map[string]int{}}, nil
+	role, _ := fields.str("role")
+	return message{id: id, data: messageData{Role: role}, warnings: map[string]int{}}, nil
 }
 
-// parsePart reads the data of the part; data that is not a JSON object is the error of the
-// unknown format.
+// parsePart reads the type of the part apart from its other fields, then only the fields its
+// type needs. A field of another type than expected is not read and is named in the warnings of
+// the part; a part of a type the store does not know is read by its type alone.
 func parsePart(id, data string) (part, error) {
-	var parsed partData
-	if err := json.Unmarshal([]byte(data), &parsed); err != nil {
+	fields, err := parseObject(data)
+	if err != nil {
 		return part{}, unknownFormat("ожидался объект в data части "+id, found(data))
 	}
-	return part{id: id, data: parsed}, nil
+	p := part{id: id, warnings: map[string]int{}}
+	p.data.Type, _ = fields.str("type")
+	switch p.data.Type {
+	case typeText, typeReasoning:
+		p.data.Text = p.text(fields, "text")
+		if p.data.Type == typeReasoning {
+			p.data.Time = p.period(fields)
+		}
+	case typeTool:
+		p.data.Tool = p.text(fields, "tool")
+		p.data.State = p.state(fields)
+	case typeStepStart, typeStepFinish:
+		p.data.Time = p.period(fields)
+	}
+	return p, nil
+}
+
+// text reads the string of the field; a field of another type is named in the warnings.
+func (p *part) text(fields object, name string) string {
+	value, ok := fields.str(name)
+	if !ok {
+		p.mistyped(fields, name)
+	}
+	return value
+}
+
+// period reads the time of the part; a field of another type is named in the warnings.
+func (p *part) period(fields object) *span {
+	span, ok := spanOf(fields, "time")
+	if !ok {
+		p.mistyped(fields, "time")
+		return nil
+	}
+	return span
+}
+
+// state reads the state of a tool field by field; a field of another type is named in the
+// warnings and stays empty.
+func (p *part) state(fields object) *toolState {
+	field, ok := fields.obj("state")
+	if !ok {
+		p.mistyped(fields, "state")
+		return nil
+	}
+	state := &toolState{Input: field.raw("input")}
+	if state.Status, ok = field.str("status"); !ok {
+		p.mistyped(field, "status")
+	}
+	if state.Output, ok = field.str("output"); !ok {
+		p.mistyped(field, "output")
+	}
+	if state.Error, ok = field.str("error"); !ok {
+		p.mistyped(field, "error")
+	}
+	if state.Time, ok = spanOf(field, "time"); !ok {
+		p.mistyped(field, "time")
+	}
+	return state
+}
+
+// mistyped names the field of another type than expected in the warnings of the part; a field
+// that is missing names nothing here: the entries name it.
+func (p *part) mistyped(fields object, name string) {
+	if _, here := fields[name]; here {
+		p.warnings["записи с иным типом поля "+name]++
+	}
 }
 
 // time returns the time of the part: its own — the start the data keeps, else the time of its
@@ -137,6 +269,11 @@ func (p *part) time(ofMessage *time.Time) *time.Time {
 // the parts and the messages without an entry. What was not exported is named in the warnings
 // of the message: by the type of the part, by the role of the message, by the missing field.
 func (m *message) entries(parts []part) ([]agentsession.Entry, int) {
+	for i := range parts {
+		for warning, n := range parts[i].warnings {
+			m.warnings[warning] += n
+		}
+	}
 	switch m.data.Role {
 	case roleUser:
 		return m.user(parts)

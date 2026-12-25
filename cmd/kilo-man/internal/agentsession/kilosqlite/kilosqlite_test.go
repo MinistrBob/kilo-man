@@ -276,8 +276,9 @@ func TestTheStoreMapsThePartsOfTheDatabase(t *testing.T) {
 	got := signatures(session.Entries)
 	// From the message without a time: the user on the end of the window; the task — its file
 	// is other; the work with its step, reasoning, two tools, text and finish; the message with
-	// compaction and two tools without a field; the end of the window. The message of the system
-	// role is other, with its parts.
+	// compaction and two tools without a field, a part of an unknown type and a tool whose output
+	// changed its type; the end of the window with a text without a time of its own. The message
+	// of the system role is other, with its parts.
 	want := []string{
 		"message:user",
 		"message:user",
@@ -290,14 +291,17 @@ func TestTheStoreMapsThePartsOfTheDatabase(t *testing.T) {
 		"step:finish",
 		"tool:grep:",
 		"tool::completed",
+		"tool:write:completed",
+		"message:assistant",
 		"message:assistant",
 		"message:assistant",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("записи = %v\nwant\n%v", got, want)
 	}
-	if session.Other != 3 {
-		t.Errorf("other = %d; want 3: часть file сообщения user, часть compaction, сообщение роли system", session.Other)
+	if session.Other != 4 {
+		t.Errorf("other = %d; want 4: часть file сообщения user, часть compaction, сообщение роли system, "+
+			"часть new-part", session.Other)
 	}
 
 	// A message of the user: the texts of its parts text in their order, through a newline.
@@ -338,13 +342,20 @@ func TestTheStoreMapsThePartsOfTheDatabase(t *testing.T) {
 	if noName.Name != "" || noName.Status != "completed" || noName.Output != "ok" {
 		t.Errorf("инструмент без tool = %+v; want пустое имя, остальное на месте", noName)
 	}
+	// A tool whose output is no string: the entry stands with the empty output and a warning.
+	changed := entryOf(t, session.Entries, 12)
+	if changed.Name != "write" || changed.Status != "completed" || changed.Output != "" {
+		t.Errorf("инструмент с иным типом output = %+v; want запись с пустым выводом, а не отказ", changed)
+	}
 	wantWarnings := []string{
 		"записи без поля state: 1",
 		"записи без поля tool: 1",
+		"записи с иным типом поля output: 1",
 		"сообщение без времени: 1",
 		"сообщение роли system: 1",
 		"части иного типа в сообщении user: file: 1",
 		"части неизвестного типа compaction: 1",
+		"части неизвестного типа new-part: 1",
 	}
 	sort.Strings(wantWarnings)
 	if !reflect.DeepEqual(session.Warnings, wantWarnings) {
@@ -362,11 +373,21 @@ func TestTheStoreOrdersTheEntriesAsTheStoreDoes(t *testing.T) {
 		2:  "2026-12-24T18:02:11.000Z", // сообщение на границе from
 		4:  "2026-12-24T18:02:14.000Z", // step-start: своё время
 		9:  "2026-12-24T18:02:21.000Z", // step-finish: своё время — начало периода
-		13: "2026-12-24T18:31:47.000Z", // итог
+		13: "2026-12-24T18:02:30.000Z", // после сжатия
+		14: "2026-12-24T18:31:47.000Z", // итог
+		15: "2026-12-24T18:31:47.000Z", // текст без своего времени: время сообщения
 	} {
 		if got := atOf(entryOf(t, session.Entries, n)); got != want {
 			t.Errorf("at записи %d = %s; want %s", n, got, want)
 		}
+	}
+	// The part without a time of its own — neither in the data nor in the row — takes the time
+	// of its message, which has one.
+	timeless := entryOf(t, session.Entries, 15)
+	if timeless.Text != "без своего времени" || timeless.Role != roleAssistant || timeless.At == nil ||
+		!timeless.At.Equal(at("2026-12-24T18:31:47Z")) {
+		t.Errorf("часть без своего времени = %+v; want текст сообщения со временем, at — время сообщения",
+			timeless)
 	}
 	var numbers []int
 	for _, e := range session.Entries {
@@ -578,11 +599,13 @@ func TestTheStoreRefusesWhenItIsUnavailable(t *testing.T) {
 // warnings, a record without a field goes with the empty field and a warning.
 func TestTheStoreKeepsTheChangedPartOfTheFormat(t *testing.T) {
 	session := mustRead(t, storeOf(t, sampleDB(t).path), refCall)
-	if len(session.Entries) != 13 || session.Other != 3 {
-		t.Errorf("записей %d, other = %d; want 13 записей и 3 прочих", len(session.Entries), session.Other)
+	if len(session.Entries) != 15 || session.Other != 4 {
+		t.Errorf("записей %d, other = %d; want 15 записей и 4 прочих", len(session.Entries), session.Other)
 	}
 	for _, line := range []string{
 		"части неизвестного типа compaction: 1",
+		"части неизвестного типа new-part: 1",
+		"записи с иным типом поля output: 1",
 		"сообщение роли system: 1",
 		"части иного типа в сообщении user: file: 1",
 		"записи без поля state: 1",
