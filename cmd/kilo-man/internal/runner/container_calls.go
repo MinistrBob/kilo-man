@@ -120,8 +120,11 @@ func (c *Calls) callInContainer(ctx context.Context, attemptID int64, cmd Comman
 	}
 	reported, notes := c.runInContainer(ctx, call.ID, mark, attemptID, cmd, session)
 	// The report of the executor goes into the record before anything is stopped: the check of
-	// the service may stop the same container a moment later and knows nothing then.
-	if err := c.learn(ctx, call.ID, reported); err != nil {
+	// the service may stop the same container a moment later and knows nothing then. A call the
+	// executor left running brings no report, only the number of its session: the poll put it
+	// into the record as well as it could, and a record that cannot take it does not keep the
+	// container of the call from being stopped.
+	if err := c.learn(ctx, call.ID, reported); err != nil && reported.State != store.CallActive {
 		return call, false, err
 	}
 	confirmed, verdict := c.haltContainer(ctx, call.ID)
@@ -135,12 +138,22 @@ func (c *Calls) callInContainer(ctx context.Context, attemptID int64, cmd Comman
 	return settled, confirmed && reported.SessionUnavailable, nil
 }
 
-// learn saves the report of the executor for the call as soon as the end of the role is known,
-// with the session of the role for its next call. A state that is not an end saves nothing; a
-// report that is in the record already stands. The record keeps the time the report came
-// (store.Call.ReportedAt): the dispatcher tells a call whose executor told how it ended, with or
-// without a session, from one whose executor never did.
+// learn saves what the executor told about the call as soon as the coordinator learned it. The
+// end of the role — stopped or unknown — is the report of the executor: it is saved with the
+// session of the role for its next call, and a report that is in the record already stands. The
+// record keeps the time the report came (store.Call.ReportedAt): the dispatcher tells a call
+// whose executor told how it ended, with or without a session, from one whose executor never
+// did. A call that still runs brings the number of its session as soon as the events of the run
+// named it: the number goes into the record at once, for a snapshot of the working role, and is
+// no report — the time of the report, the output and the error wait for the end of the role,
+// and the session of the task changes with the report alone. Any other state saves nothing.
 func (c *Calls) learn(ctx context.Context, callID int64, reported CallState) error {
+	if reported.State == store.CallActive {
+		if reported.Session == "" {
+			return nil
+		}
+		return c.store.SaveCallSession(ctx, callID, reported.Session)
+	}
 	if reported.State != store.CallStopped && reported.State != store.CallUnknown {
 		return nil
 	}
@@ -172,7 +185,9 @@ func (c *Calls) learn(ctx context.Context, callID int64, reported CallState) err
 // the check apart. The reason alone does not tell who confirmed the stop, since both end it with
 // the confirmation. What the record says about the call itself is kept apart as well: the time
 // it was posted to the executor (askExecutor) and the time the executor reported its end (learn).
-// The dispatcher reads all of that from the record and nothing from the reason.
+// The dispatcher reads all of that from the record and nothing from the reason. A record holds
+// the report of the executor when it has its output, its error or the time of the report; the
+// number of a session alone, as a poll put it into the record while the role ran, is no report.
 func (c *Calls) settle(ctx context.Context, callID int64, reported CallState, confirmed bool, verdict, notes string,
 	checked bool) (store.Call, error) {
 	call, err := c.store.Call(ctx, callID)
@@ -192,11 +207,12 @@ func (c *Calls) settle(ctx context.Context, callID int64, reported CallState, co
 		call.State, call.Err = store.CallStopped, reported.Error
 	case informed:
 		call.State, call.Err = store.CallStopped, text(withoutWaiting(reported.Error), notes, ConfirmedStop+verdict)
-	case call.State == store.CallActive && (call.Session != "" || call.Output != "" || call.Err != ""):
+	case call.State == store.CallActive && (call.Output != "" || call.Err != "" || !call.ReportedAt.IsZero()):
 		// The report of the executor is in the record already, with or without a session and a
 		// log: a role that ended before its process leaves only its reason, and while the call
 		// is active nothing but a report writes a reason into it. Its text stands, and the
-		// confirmation adds nothing to it.
+		// confirmation adds nothing to it. The session ID alone is no report: a poll of the
+		// executor puts it into the record while the role runs (learn).
 		call.State = store.CallStopped
 	case call.State == store.CallActive:
 		call.State, call.Err = store.CallStopped, text(notes, ConfirmedStop+verdict)
@@ -260,6 +276,14 @@ poll:
 		current, err := executor.State(ctx, callID)
 		switch {
 		case err == nil:
+			// The events of the run may have named the session while the role works: the number
+			// goes into the record at once, for a snapshot of the working role, and is no report
+			// (learn). A record that cannot take it costs the snapshot alone: the call goes on.
+			if current.State == store.CallActive && current.Session != "" && current.Session != reported.Session {
+				if err := c.learn(ctx, callID, current); err != nil {
+					notes = append(notes, err.Error())
+				}
+			}
 			reported, unanswered = current, time.Time{}
 		case errors.Is(err, ErrNoCall):
 			// The executor lost the call, as after its restart: nothing more can be learned.
@@ -420,6 +444,14 @@ func (c *Calls) Recheck(ctx context.Context, call store.Call) (store.Call, error
 		reported, err = c.executorOf(call.ID).State(ctx, call.ID)
 		switch {
 		case err == nil && reported.State == store.CallActive:
+			// The role works on. The events of the run may have named its session: the number
+			// goes into the record for a snapshot of the working role before the call is left
+			// alone, and is no report (learn).
+			if reported.Session != "" && reported.Session != call.Session {
+				if err := c.learn(ctx, call.ID, reported); err != nil {
+					return call, err
+				}
+			}
 			return call, fmt.Errorf("%w: контейнер вызова %s не тронут", ErrRoleRunning, ContainerName(call.ID))
 		case err == nil:
 			// The executor ended the call: its report goes into the record before anything is

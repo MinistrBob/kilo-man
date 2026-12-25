@@ -135,6 +135,43 @@ func TestExecutorRunsCallAndReportsItsEnd(t *testing.T) {
 	}
 }
 
+func TestExecutorReportsTheSessionWhileTheRoleRuns(t *testing.T) {
+	// The events of the run named the session: the executor answers with it while the role
+	// works — the state stays active, and no error and no end are told —, and the report of the
+	// end names the same number. The coordinator, which keeps the number of a poll in the record
+	// of the call, loses nothing when the report is written over it.
+	f := newExecutorFixture(t)
+	scenario(t, f.dir, "mode", "gate")
+	t.Cleanup(func() { _ = os.WriteFile(filepath.Join(f.dir, "release"), []byte("yes"), 0644) })
+	ctx := context.Background()
+	f.start(7)
+	var running CallState
+	for start := time.Now(); ; time.Sleep(20 * time.Millisecond) {
+		current, err := f.client.State(ctx, 7)
+		if err != nil {
+			t.Fatalf("State(7) error = %v", err)
+		}
+		if current.Session != "" {
+			running = current
+			break
+		}
+		if current.State != store.CallActive || time.Since(start) > 10*time.Second {
+			t.Fatalf("State(7) во время роли = %+v; want активный вызов, назвавший сессию за 10 с", current)
+		}
+	}
+	if running.State != store.CallActive || running.Error != "" || running.SessionUnavailable ||
+		!strings.HasPrefix(running.Session, "ses_") || running.Output != filepath.Join(f.logs, "call-7.log") {
+		t.Errorf("State(7) во время роли = %+v; want активный вызов с номером сессии и путём лога, без ошибки и без конца",
+			running)
+	}
+	// The role ended without an error, and the executor confirmed its stop by itself.
+	scenario(t, f.dir, "release", "yes")
+	final := awaitState(t, f.client, 7, store.CallActive)
+	if want := (CallState{ID: 7, State: store.CallStopped, Session: running.Session, Output: running.Output}); final != want {
+		t.Errorf("State(7) в конце = %+v; want %+v: тот же номер сессии и пустая ошибка", final, want)
+	}
+}
+
 func TestExecutorStopCancelsActiveCall(t *testing.T) {
 	// sleep: the role and its descendant die with the group, the stop is confirmed locally.
 	// vanish, hold: the descendant left the group, the worktree and its environment or keeps the

@@ -178,6 +178,20 @@ func fakeRun(dir string, args []string) int {
 	}
 	fmt.Println(`! agent "nobody" not found. Falling back to default agent`)
 	event("text", `,"part":{"type":"text","text":"готово"}`)
+	if other := setting(dir, "other-session"); other != "" {
+		// A later event names another session, and the events go on naming it.
+		session = other
+		event("text", `,"part":{"type":"text","text":"ещё"}`)
+	}
+	if mode := setting(dir, "mode"); mode == "gate" {
+		// The role ends when the test lets it: the scenario directory gets the file release. No
+		// descendant starts, so the end of the role confirms the stop by itself.
+		for start := time.Now(); ; time.Sleep(20 * time.Millisecond) {
+			if _, err := os.Stat(filepath.Join(dir, "release")); err == nil || time.Since(start) > 2*time.Minute {
+				return 0
+			}
+		}
+	}
 	if mode := setting(dir, "mode"); mode != "" {
 		name := "heartbeat"
 		var env []string
@@ -278,7 +292,7 @@ func TestRunReadsSessionAndFailureFromEvents(t *testing.T) {
 				args = append(args, "--session", tc.session)
 			}
 			var output bytes.Buffer
-			outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(context.Background(), testMark, dir, args, &output)
+			outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(context.Background(), testMark, dir, args, &output, nil)
 			if err != nil {
 				t.Fatalf("Run() error = %v", err)
 			}
@@ -294,6 +308,76 @@ func TestRunReadsSessionAndFailureFromEvents(t *testing.T) {
 			if full := output.String(); !strings.Contains(full, `"sessionID":"`+outcome.Session+`"`) ||
 				!strings.Contains(full, "Falling back to default agent") {
 				t.Errorf("полный вывод (%d байт) не сохранил события и предупреждение CLI: %q", len(full), full)
+			}
+		})
+	}
+}
+
+// runOf carries the result of Run from its goroutine to the test.
+type runOf struct {
+	outcome Outcome
+	err     error
+}
+
+func TestRunTellsTheSessionWhileTheRoleRuns(t *testing.T) {
+	// The session ID leaves Run with the first event that names it and does not wait for the end
+	// of the role: the executor answers with it while the role works and the coordinator keeps
+	// it for a snapshot. A later event that names another session is told as well; the outcome
+	// carries the number the events named last, as before.
+	for _, tc := range []struct {
+		name, other string
+		want        []string
+	}{
+		{name: "one session", want: []string{"ses_1"}},
+		{name: "a later event names another session", other: "ses_other", want: []string{"ses_1", "ses_other"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := fakeKilo(t)
+			scenario(t, dir, "mode", "gate")
+			t.Cleanup(func() { _ = os.WriteFile(filepath.Join(dir, "release"), []byte("yes"), 0644) })
+			if tc.other != "" {
+				scenario(t, dir, "other-session", tc.other)
+			}
+			toldCh := make(chan string, len(tc.want)+1)
+			done := make(chan runOf, 1)
+			var output bytes.Buffer
+			tell := func(session string) { toldCh <- session }
+			go func() {
+				outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(context.Background(), testMark, dir,
+					[]string{"run", "--format", "json", "--session", "ses_1"}, &output, tell)
+				done <- runOf{outcome: outcome, err: err}
+			}()
+			var told []string
+			for len(told) < len(tc.want) {
+				select {
+				case session := <-toldCh:
+					told = append(told, session)
+				case <-time.After(10 * time.Second):
+					t.Fatalf("Run() за 10 с рассказал номера %q; want %q: номер выходит наружу с первым событием",
+						told, tc.want)
+				}
+			}
+			// The role still waits for its gate: Run has not returned and told no number twice.
+			select {
+			case back := <-done:
+				t.Fatalf("Run() вернулся до конца роли: %+v", back)
+			case session := <-toldCh:
+				t.Fatalf("Run() рассказал номер %q ещё раз до конца роли; want одно сообщение на число", session)
+			case <-time.After(100 * time.Millisecond):
+			}
+			scenario(t, dir, "release", "yes")
+			var back runOf
+			select {
+			case back = <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("Run() не вернулся после конца роли; рассказал %q", told)
+			}
+			if back.err != nil {
+				t.Fatalf("Run() error = %v", back.err)
+			}
+			last := tc.want[len(tc.want)-1]
+			if back.outcome.Session != last || back.outcome.Err != "" || !back.outcome.Stopped || back.outcome.TimedOut {
+				t.Errorf("Run() = %+v; want итог с номером %q, без ошибки и с подтверждённой остановкой", back.outcome, last)
 			}
 		})
 	}
@@ -328,7 +412,7 @@ func TestCheckRunsBeforeTheCall(t *testing.T) {
 				t.Fatalf("Check() error = %v", err)
 			}
 			var output bytes.Buffer
-			if _, err := kilo.Run(context.Background(), testMark, dir, []string{"run", "--format", "json"}, &output); err != nil {
+			if _, err := kilo.Run(context.Background(), testMark, dir, []string{"run", "--format", "json"}, &output, nil); err != nil {
 				t.Fatalf("Run() error = %v", err)
 			}
 			want := []string{"--version", "agent list", "run --format json"}
@@ -371,7 +455,7 @@ func TestRunStopsProcessGroupOnTimeout(t *testing.T) {
 	defer cancel()
 
 	var output bytes.Buffer
-	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(ctx, testMark, dir, []string{"run", "--format", "json"}, &output)
+	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(ctx, testMark, dir, []string{"run", "--format", "json"}, &output, nil)
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
@@ -389,7 +473,7 @@ func TestRunStopsDescendantsLeftBehind(t *testing.T) {
 	scenario(t, dir, "mode", "leave")
 
 	var output bytes.Buffer
-	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(context.Background(), testMark, dir, []string{"run", "--format", "json"}, &output)
+	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(context.Background(), testMark, dir, []string{"run", "--format", "json"}, &output, nil)
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
@@ -406,7 +490,7 @@ func TestRunKeepsCallUnconfirmedWhileDescendantLeftTheGroup(t *testing.T) {
 	defer cancel()
 
 	var output bytes.Buffer
-	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(ctx, testMark, dir, []string{"run", "--format", "json"}, &output)
+	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(ctx, testMark, dir, []string{"run", "--format", "json"}, &output, nil)
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
@@ -437,7 +521,7 @@ func TestRunStaysUnconfirmedWhileVanishedDescendantRuns(t *testing.T) {
 	defer cancel()
 
 	var output bytes.Buffer
-	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(ctx, testMark, dir, []string{"run", "--format", "json"}, &output)
+	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(ctx, testMark, dir, []string{"run", "--format", "json"}, &output, nil)
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
@@ -460,7 +544,7 @@ func TestRunStaysUnconfirmedWhileVanishedDescendantOutlivesTheRole(t *testing.T)
 	scenario(t, dir, "mode", "vanish-leave")
 
 	var output bytes.Buffer
-	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(context.Background(), testMark, dir, []string{"run", "--format", "json"}, &output)
+	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(context.Background(), testMark, dir, []string{"run", "--format", "json"}, &output, nil)
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
@@ -483,7 +567,7 @@ func TestRunStaysUnconfirmedWhileVanishedDescendantSitsBehindAMember(t *testing.
 	scenario(t, dir, "mode", "vanish-through")
 
 	var output bytes.Buffer
-	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(context.Background(), testMark, dir, []string{"run", "--format", "json"}, &output)
+	outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(context.Background(), testMark, dir, []string{"run", "--format", "json"}, &output, nil)
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
@@ -507,7 +591,7 @@ func TestRunReturnsWhileDescendantKeepsTheOutputPipes(t *testing.T) {
 
 	var output bytes.Buffer
 	got := bounded(t, 15*time.Second, func() outcomeOf {
-		outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(ctx, testMark, dir, []string{"run", "--format", "json"}, &output)
+		outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(ctx, testMark, dir, []string{"run", "--format", "json"}, &output, nil)
 		return outcomeOf{outcome: outcome, err: err}
 	})
 	if got.err != nil {
@@ -530,7 +614,7 @@ func TestRunReturnsWhileVanishedDescendantKeepsTheOutputPipes(t *testing.T) {
 
 	var output bytes.Buffer
 	got := bounded(t, 15*time.Second, func() outcomeOf {
-		outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(ctx, testMark, dir, []string{"run", "--format", "json"}, &output)
+		outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(ctx, testMark, dir, []string{"run", "--format", "json"}, &output, nil)
 		return outcomeOf{outcome: outcome, err: err}
 	})
 	if got.err != nil {
@@ -580,7 +664,7 @@ func TestTheCoordinatorTokenStaysOutOfTheProcessesOfTheCli(t *testing.T) {
 		t.Fatalf("Check() error = %v", err)
 	}
 	var output bytes.Buffer
-	if _, err := kilo.Run(context.Background(), testMark, dir, []string{"run", "--format", "json"}, &output); err != nil {
+	if _, err := kilo.Run(context.Background(), testMark, dir, []string{"run", "--format", "json"}, &output, nil); err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
 	if seen, err := os.ReadFile(filepath.Join(dir, "token")); err != nil ||

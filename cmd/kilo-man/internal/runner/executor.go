@@ -26,7 +26,9 @@ type CallRequest struct {
 // CallState is what the executor knows about one call: the answer to every request. The state is
 // active while the call runs, stopped when its processes are confirmed stopped and unknown when
 // the executor could not confirm the stop. SessionUnavailable tells the saved session was not
-// continued: the call ended before a single event, so the coordinator starts a new call.
+// continued: the call ended before a single event, so the coordinator starts a new call. The
+// session and the path of the output are known while the call runs already; the state, the
+// error and the end of the call are told with the end of the role.
 type CallState struct {
 	ID                 int64  `json:"id"`
 	State              string `json:"state"`
@@ -167,6 +169,8 @@ func (e *Executor) run(call *execCall, ctx context.Context) {
 	case runErr != nil:
 		final.State, final.Error = store.CallStopped, runErr.Error()
 	default:
+		// The number is the one the events named last: the same the state of the call answered
+		// with while the role ran.
 		final.Session = outcome.Session
 		unavailable := session != "" && outcome.Session == "" && outcome.Stopped && !outcome.TimedOut && outcome.Err != ""
 		switch {
@@ -189,7 +193,10 @@ func (e *Executor) run(call *execCall, ctx context.Context) {
 	e.mu.Unlock()
 }
 
-// runCLI runs the CLI of the call and writes its full output to output.
+// runCLI runs the CLI of the call and writes its full output to output. The session ID goes into
+// the state of the call as soon as the events of the run name it: report answers with it while
+// the role runs. The number alone goes out early: the state, the error and the end of the call
+// are told with the end of the role.
 func (e *Executor) runCLI(ctx context.Context, call *execCall, output string) (Outcome, error) {
 	cmd := call.request.Command
 	log, err := os.Create(output)
@@ -197,7 +204,12 @@ func (e *Executor) runCLI(ctx context.Context, call *execCall, output string) (O
 		return Outcome{}, fmt.Errorf("полный вывод вызова %d: %w", call.request.ID, err)
 	}
 	defer log.Close()
-	return e.kilo.Run(ctx, call.request.Mark, cmd.Worktree, runArgs(cmd, cmd.Session), log)
+	told := func(session string) {
+		e.mu.Lock()
+		call.state.Session = session
+		e.mu.Unlock()
+	}
+	return e.kilo.Run(ctx, call.request.Mark, cmd.Worktree, runArgs(cmd, cmd.Session), log, told)
 }
 
 // report answers with what the executor knows about the call; a call it does not know is 404.

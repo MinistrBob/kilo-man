@@ -35,6 +35,7 @@ type fakeExecutor struct {
 	known    int64       // the call it answers for, 0 when it knows none
 	ended    bool        // the call has ended and final is its state
 	holds    bool        // a posted call ends only when Stop comes
+	running  string      // the session the running call is answered with, as the events of the run named it
 	final    CallState   // the state after the end
 	onStart  func()      // runs when the call is posted
 	onGet    func() bool // runs when the state is asked; false leaves the request without an answer
@@ -62,6 +63,14 @@ func (f *fakeExecutor) know(callID int64, state CallState, ended bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.known, f.final, f.ended = callID, state, ended
+}
+
+// session makes the executor answer the running call with the number: the events of the run
+// named it, and the role works on.
+func (f *fakeExecutor) session(session string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.running = session
 }
 
 // started returns the calls posted to the executor.
@@ -100,7 +109,7 @@ func (f *fakeExecutor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return // the coordinator was stopped before the executor answered
 		}
 		if !f.ended {
-			answer(w, http.StatusOK, CallState{ID: number, State: store.CallActive})
+			answer(w, http.StatusOK, CallState{ID: number, State: store.CallActive, Session: f.running})
 			return
 		}
 		answer(w, http.StatusOK, f.final)
@@ -1216,6 +1225,335 @@ func TestContainerCallKeepsTheReportOfARoleThatEndedBeforeItsProcess(t *testing.
 	}
 	f.slotFree()
 	f.ranByNobody()
+}
+
+func TestContainerCallKeepsTheSessionThePollBroughtWhileTheRoleRuns(t *testing.T) {
+	// The events of the run named the session while the role works. The poll of the run puts the
+	// number into the record at once: another process of the coordinator reads it there before
+	// the end — the record stays active with the time of the post alone, without the time of the
+	// report, an output or an error, and the session of the task is not touched. The report of
+	// the end is then written over the number as a whole: its time, the output and the error —
+	// empty, as the role ended without one and the executor confirmed its stop by itself.
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	task := f.reserved.Task.ID
+	report := CallState{ID: 1, State: store.CallStopped, Session: "ses_7f3a", Output: "/var/log/kilo-man/call-1.log"}
+	f.executor.session("ses_7f3a")
+	f.executor.script(report, true) // the call ends when the executor learns its end
+	other := f.reopen()             // another process of the coordinator over the same database
+	done := make(chan callOf, 1)
+	go func() {
+		call, err := f.calls.Call(ctx, task, f.command)
+		done <- callOf{call: call, err: err}
+	}()
+	awaitPosted(t, f)
+	running := awaitSession(t, other, 1)
+	if running.State != store.CallActive || running.Session != "ses_7f3a" || running.PostedAt.IsZero() ||
+		!running.ReportedAt.IsZero() || !running.FinishedAt.IsZero() || !running.StopCheckedAt.IsZero() ||
+		running.Output != "" || running.Err != "" {
+		t.Errorf("Call() во время роли = %+v; want активный вызов с номером сессии и временем передачи, "+
+			"без времени отчёта, вывода и причины", running)
+	}
+	if saved, err := f.store.Session(ctx, task, RoleDeveloper); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("Session(developer) во время роли = %+v, %v; want %v: сессия задачи меняется только итоговым отчётом",
+			saved, err, store.ErrNotFound)
+	}
+	f.slotHeld()
+
+	// The role ended without an error: the executor tells it, and the run writes the report.
+	f.executor.know(1, report, true)
+	var got callOf
+	select {
+	case got = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("Call() не вернулся после конца роли")
+	}
+	call := got.call
+	if got.err != nil || call.State != store.CallStopped || call.Err != "" || call.Session != "ses_7f3a" ||
+		call.Output != report.Output || call.ReportedAt.IsZero() || call.ReportedAt.Before(call.StartedAt) ||
+		!call.StopCheckedAt.IsZero() {
+		t.Errorf("Call() = %+v, %v; want остановленный вызов с отчётом целиком: номер, вывод, пустая ошибка "+
+			"и время отчёта", call, got.err)
+	}
+	if saved, err := f.store.Session(ctx, task, RoleDeveloper); err != nil || saved.ID != "ses_7f3a" {
+		t.Errorf("Session(developer) = %+v, %v; want ses_7f3a из отчёта", saved, err)
+	}
+	f.slotFree()
+	f.ranByNobody()
+}
+
+// awaitSession waits until the record of the call gets the number of its session and returns it.
+func awaitSession(t *testing.T, other *Calls, callID int64) store.Call {
+	t.Helper()
+	for start := time.Now(); ; time.Sleep(5 * time.Millisecond) {
+		call, err := other.store.Call(context.Background(), callID)
+		if err == nil && call.Session != "" {
+			return call
+		}
+		if time.Since(start) > 10*time.Second {
+			t.Fatalf("запись вызова %d за 10 с не получила номер сессии: %+v, %v", callID, call, err)
+		}
+	}
+}
+
+func TestRecheckKeepsTheSessionWhileTheRoleRuns(t *testing.T) {
+	// The coordinator was interrupted while the role worked. Its check finds the role running
+	// and the executor answering with the number of the session the events named: the number
+	// goes into the record for a snapshot of the working role, and the call is left alone as
+	// before — the container is not touched, the slot stays held, and no time of the report and
+	// no error are written. A check of a call without a number writes nothing.
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	f.containers.set("kilo-man-call-1", true)
+	call, err := f.calls.startCall(ctx, f.reserved.Attempt.ID, RoleDeveloper, "mark-1")
+	if err != nil {
+		t.Fatalf("startCall() error = %v", err)
+	}
+	f.executor.know(1, CallState{}, false)
+	after, err := f.calls.Recheck(ctx, call)
+	if !errors.Is(err, ErrRoleRunning) || after.State != store.CallActive {
+		t.Errorf("Recheck() без номера = %+v, %v; want активный вызов с %v", after, err, ErrRoleRunning)
+	}
+	if stored, err := f.store.Call(ctx, call.ID); err != nil || stored.Session != "" || !stored.ReportedAt.IsZero() ||
+		stored.Err != "" {
+		t.Errorf("Call() после сверки без номера = %+v, %v; want активный вызов без номера, отчёта и причины", stored, err)
+	}
+
+	f.executor.session("ses_7f3a")
+	after, err = f.calls.Recheck(ctx, call)
+	if !errors.Is(err, ErrRoleRunning) || after.State != store.CallActive {
+		t.Errorf("Recheck() = %+v, %v; want активный вызов с %v", after, err, ErrRoleRunning)
+	}
+	stored, err := f.store.Call(ctx, call.ID)
+	if err != nil || stored.State != store.CallActive || stored.Session != "ses_7f3a" || !stored.ReportedAt.IsZero() ||
+		!stored.FinishedAt.IsZero() || !stored.StopCheckedAt.IsZero() || stored.Output != "" || stored.Err != "" {
+		t.Errorf("Call() после сверки = %+v, %v; want активный вызов с номером сессии — и больше без изменений", stored, err)
+	}
+	if _, err := f.store.Session(ctx, f.reserved.Task.ID, RoleDeveloper); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("Session(developer) = %v; want %v: сессия задачи меняется только итоговым отчётом", err, store.ErrNotFound)
+	}
+	if got := f.containers.asked(); len(got) != 0 {
+		t.Errorf("обращения к Docker = %q; want ни одного: контейнер работающей роли не тронут", got)
+	}
+	f.slotHeld()
+	f.ranByNobody()
+}
+
+func TestLearnKeepsTheSessionOfAPollApartFromTheReport(t *testing.T) {
+	// learn saves the number of the session as soon as a poll of the executor brings it while
+	// the role runs: the record gets the number alone — no time of the report, no output, no
+	// error — and the session of the task is not touched. The same number again changes nothing,
+	// and a running call without a number saves nothing at all.
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	call, err := f.calls.startCall(ctx, f.reserved.Attempt.ID, RoleDeveloper, "mark-1")
+	if err != nil {
+		t.Fatalf("startCall() error = %v", err)
+	}
+	if err := f.store.PostCall(ctx, call.ID); err != nil {
+		t.Fatalf("PostCall() error = %v", err)
+	}
+	before, err := f.store.Call(ctx, call.ID)
+	if err != nil {
+		t.Fatalf("Call() до номера error = %v", err)
+	}
+	if err := f.calls.learn(ctx, call.ID, CallState{ID: call.ID, State: store.CallActive}); err != nil {
+		t.Fatalf("learn() без номера error = %v; want nil", err)
+	}
+	if stored, err := f.store.Call(ctx, call.ID); err != nil || stored != before {
+		t.Errorf("Call() после learn() без номера = %+v, %v; want запись без изменений: %+v", stored, err, before)
+	}
+	want := before
+	want.Session = "ses_7f3a"
+	for round := 0; round < 2; round++ {
+		polled := CallState{ID: call.ID, State: store.CallActive, Session: "ses_7f3a"}
+		if err := f.calls.learn(ctx, call.ID, polled); err != nil {
+			t.Fatalf("learn() с номером, круг %d, error = %v; want nil", round, err)
+		}
+		if stored, err := f.store.Call(ctx, call.ID); err != nil || stored != want {
+			t.Errorf("Call() после learn() с номером, круг %d = %+v, %v; want та же запись с номером: %+v",
+				round, stored, err, want)
+		}
+	}
+	if saved, err := f.store.Session(ctx, f.reserved.Task.ID, RoleDeveloper); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("Session(developer) = %+v, %v; want %v: сессия задачи меняется только итоговым отчётом",
+			saved, err, store.ErrNotFound)
+	}
+	f.slotHeld()
+}
+
+// lostNotes is what the run notes about a call the executor lost after its poll, without the
+// verdict of the inspection of the container.
+func lostNotes(callID int64) string {
+	return fmt.Sprintf("исполнитель не знает вызова до его конца; остановка в исполнителе не подтверждена: "+
+		"исполнителю неизвестен вызов: /v1/calls/%d/stop", callID)
+}
+
+// polledAndLost makes the stand-in answer the running call with the session, as the events of
+// the run named it, and lose the call at the second question about its state: the poll of the
+// run gets the number, and the executor never tells how the call ended. The second question is
+// answered once more, and every one after it gets 404.
+func (f *containerFixture) polledAndLost(session string) {
+	f.executor.session(session)
+	f.executor.script(CallState{State: store.CallStopped}, true)
+	asks := 0
+	f.executor.onGet = func() bool {
+		asks++
+		if asks == 2 {
+			f.executor.known = 0
+		}
+		return true
+	}
+}
+
+func TestContainerCallOfAPolledSessionEndsAsOneWithoutASession(t *testing.T) {
+	// A call whose record got the number of its session from a poll, but no report of the
+	// executor — it lost the call before the end — ends by the inspection of its container
+	// exactly as a call without a number: stopped with the same reason when the stop is
+	// confirmed, unknown with the same reason when it is not. The number is no report: the time
+	// of the report stays empty, and the session of the task is not touched.
+	const container = "контейнер вызова kilo-man-call-1"
+	confirmedReason := lostNotes(1) + "; " + ConfirmedStop + container + " не работает"
+	unconfirmedReason := lostNotes(1) + "; остановка не подтверждена: " + container + " работает" + waiting
+	for _, tc := range []struct {
+		name        string
+		session     string
+		state       string
+		want        string
+		unconfirmed bool
+	}{
+		{name: "without a session", state: store.CallStopped, want: confirmedReason},
+		{name: "with the session of a poll", session: "ses_7f3a", state: store.CallStopped, want: confirmedReason},
+		{name: "without a session, stop not confirmed", state: store.CallUnknown, want: unconfirmedReason,
+			unconfirmed: true},
+		{name: "with the session of a poll, stop not confirmed", session: "ses_7f3a", state: store.CallUnknown,
+			want: unconfirmedReason, unconfirmed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newContainerFixture(t)
+			f.containers.survives = tc.unconfirmed
+			f.polledAndLost(tc.session)
+
+			call, err := f.calls.Call(context.Background(), f.reserved.Task.ID, f.command)
+			if err != nil || call.State != tc.state || call.Err != tc.want {
+				t.Fatalf("Call() = %+v, %v; want %s с причиной %q", call, err, tc.state, tc.want)
+			}
+			if call.Session != tc.session || call.PostedAt.IsZero() || !call.ReportedAt.IsZero() || call.Output != "" {
+				t.Errorf("Call() = %+v; want переданный вызов с номером %q, без отчёта исполнителя и без вывода",
+					call, tc.session)
+			}
+			if saved, err := f.store.Session(context.Background(), f.reserved.Task.ID, RoleDeveloper); !errors.Is(err, store.ErrNotFound) {
+				t.Errorf("Session(developer) = %+v, %v; want %v: без отчёта исполнителя сессия задачи не меняется",
+					saved, err, store.ErrNotFound)
+			}
+			if tc.unconfirmed {
+				f.slotHeld()
+			} else {
+				f.slotFree()
+			}
+			f.ranByNobody()
+		})
+	}
+}
+
+func TestContainerCallKeepsTheSessionOfTheTaskAfterACallWithAPolledSessionWasCutOff(t *testing.T) {
+	// The first call of the developer reported its session, and the task keeps it. The next
+	// call got the number of its session from a poll, and the executor lost the call before its
+	// end: the record keeps the number without a report, and the session of the task stands. The
+	// third call of the developer, without --fresh, continues the session of the call that
+	// reported, not the one of the poll.
+	f := newContainerFixture(t)
+	ctx := context.Background()
+	task := f.reserved.Task.ID
+	if first, err := f.calls.Call(ctx, task, f.command); err != nil || first.Session != "ses_executor" {
+		t.Fatalf("Call() = %+v, %v; want первый вызов с сессией ses_executor", first, err)
+	}
+	f.polledAndLost("ses_7f3a")
+	rework := f.command
+	rework.Message = "Доработка"
+	second, err := f.calls.Call(ctx, task, rework)
+	if err != nil || second.ID != 2 || second.State != store.CallStopped || second.Session != "ses_7f3a" ||
+		!second.ReportedAt.IsZero() || second.Output != "" || second.Err != lostNotes(2)+"; "+ConfirmedStop+
+		"контейнер вызова kilo-man-call-2 не работает" {
+		t.Fatalf("Call() = %+v, %v; want остановленный вызов 2 с номером опроса, без отчёта исполнителя "+
+			"и с причиной потерянного вызова", second, err)
+	}
+	if saved, err := f.store.Session(ctx, task, RoleDeveloper); err != nil || saved.ID != "ses_executor" {
+		t.Errorf("Session(developer) после оборванного вызова = %+v, %v; want прежняя ses_executor: "+
+			"сессия задачи меняется только итоговым отчётом", saved, err)
+	}
+
+	// The next call of the developer continues the session that reported.
+	f.executor.session("")
+	f.executor.onGet = nil
+	f.executor.script(CallState{ID: 3, State: store.CallStopped, Session: "ses_executor",
+		Output: "/var/log/kilo-man/call-3.log"}, false)
+	third, err := f.calls.Call(ctx, task, rework)
+	if err != nil || third.ID != 3 || third.State != store.CallStopped || third.Err != "" {
+		t.Fatalf("Call() = %+v, %v; want третий остановленный вызов", third, err)
+	}
+	requests := f.executor.started()
+	if len(requests) != 3 || requests[1].Command.Session != "ses_executor" || requests[2].Command.Session != "ses_executor" {
+		t.Errorf("команды в запросах к исполнителю = %+v; want второй и третий вызовы продолжают ses_executor — "+
+			"сессию прошлого отчитавшегося вызова, не ses_7f3a", requests)
+	}
+	f.slotFree()
+	f.ranByNobody()
+}
+
+func TestContainerCallGoesOnWhenTheSessionOfTheRunningCallCannotBeRecorded(t *testing.T) {
+	// The record cannot take the number of the running call: the call goes on exactly as if the
+	// events had named no session — the number costs the snapshot alone —, the container is
+	// stopped all the same, and the reason of a call that ends without the word of the executor
+	// names what was not written.
+	for _, tc := range []struct {
+		name string
+		lead func(f *containerFixture)
+	}{
+		{name: "the executor lost the call", lead: func(f *containerFixture) {
+			f.polledAndLost("ses_7f3a")
+		}},
+		{name: "the executor fell silent", lead: func(f *containerFixture) {
+			f.executor.session("ses_7f3a")
+			f.executor.script(CallState{State: store.CallStopped}, true)
+			f.calls.pace.ready = 200 * time.Millisecond
+			asks := 0
+			f.executor.onGet = func() bool {
+				asks++
+				return asks == 1 // the first question gets the number, the rest no answer
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newContainerFixture(t)
+			raw, err := sql.Open("sqlite", "file:"+f.path)
+			if err != nil {
+				t.Fatalf("open database: %v", err)
+			}
+			t.Cleanup(func() { raw.Close() })
+			if _, err := raw.Exec(`CREATE TRIGGER refuse_session BEFORE UPDATE OF session_id ON calls
+				BEGIN SELECT RAISE(ABORT, 'диск переполнен'); END`); err != nil {
+				t.Fatalf("create trigger: %v", err)
+			}
+			tc.lead(f)
+
+			call, err := f.calls.Call(context.Background(), f.reserved.Task.ID, f.command)
+			want := "; " + ConfirmedStop + "контейнер вызова kilo-man-call-1 не работает"
+			if err != nil || call.State != store.CallStopped || !strings.HasPrefix(call.Err, "номер сессии вызова 1: ") ||
+				!strings.Contains(call.Err, "диск переполнен") || !strings.HasSuffix(call.Err, want) {
+				t.Fatalf("Call() = %+v, %v; want остановленный вызов, причина которого начинается с ошибки записи "+
+					"номера и заканчивается на %q", call, err, want)
+			}
+			if call.Session != "" || call.PostedAt.IsZero() || !call.ReportedAt.IsZero() {
+				t.Errorf("Call() = %+v; want переданный вызов без номера, без отчёта исполнителя и без вывода", call)
+			}
+			if asked := strings.Join(f.containers.asked(), "|"); !strings.Contains(asked, "kill kilo-man-call-1") {
+				t.Errorf("обращения к Docker = %q; want остановка контейнера вызова: незаписанный номер её не отменяет", asked)
+			}
+			f.slotFree()
+			f.ranByNobody()
+		})
+	}
 }
 
 func TestContainerCallKeepsNoReportWhenTheExecutorLostTheCall(t *testing.T) {

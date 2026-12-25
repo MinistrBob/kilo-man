@@ -185,7 +185,15 @@ func (c *Calls) start(ctx context.Context, attemptID int64, cmd Command, session
 	call.Output = log.Name()
 	ctx, cancel := context.WithTimeout(ctx, cmd.Timeout)
 	defer cancel()
-	outcome, err := c.kilo.Run(ctx, mark, cmd.Worktree, runArgs(cmd, session), log)
+	// The number of the session goes into the record of the call as soon as the events of the run
+	// name it, as a poll of the executor does in the container mode (learn): another process
+	// reads the record for a snapshot of the working role. It is no report: the record is
+	// finished below with the end of the call, and a number that could not be written costs the
+	// snapshot alone — the end writes the session of the outcome over it.
+	told := func(session string) {
+		_ = c.store.SaveCallSession(context.WithoutCancel(ctx), call.ID, session)
+	}
+	outcome, err := c.kilo.Run(ctx, mark, cmd.Worktree, runArgs(cmd, session), log, told)
 	return call, outcome, err
 }
 
