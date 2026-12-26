@@ -1168,3 +1168,21 @@ func TestSaveCallReportKeepsTheTimeTheExecutorToldTheEnd(t *testing.T) {
 		t.Errorf("Call() = %+v, %v; want без времени отчёта: в локальном режиме исполнителя нет", stored, err)
 	}
 }
+
+// TestStoreNamesThePathItWasOpenedBy covers Path: the store gives back the path it was opened
+// by, as it was given. The settings of the installation live in the directory of the database,
+// and a reader of a policy that holds nothing but the store finds the file of the defaults by it.
+func TestStoreNamesThePathItWasOpenedBy(t *testing.T) {
+	store, path := open(t)
+	if store.Path() != path {
+		t.Errorf("Path() = %q; want %q", store.Path(), path)
+	}
+	readonly, err := OpenReadonly(path)
+	if err != nil {
+		t.Fatalf("OpenReadonly() error = %v", err)
+	}
+	defer readonly.Close()
+	if readonly.Path() != path {
+		t.Errorf("Path() базы, открытой только для чтения, = %q; want %q", readonly.Path(), path)
+	}
+}
