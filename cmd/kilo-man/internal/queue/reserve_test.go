@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/policy"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
 
@@ -509,5 +510,71 @@ func TestReserveRepeatedAfterTheAcceptedResultCreatesNoWork(t *testing.T) {
 	if attempt, err := f.st.ActiveAttempt(ctx, first.Task); err != nil || attempt.ID != first.Attempt ||
 		attempt.Stage != store.StageDone || attempt.MergeSHA != "dddd0000" {
 		t.Errorf("ActiveAttempt() = %+v, %v; want прежняя завершённая попытка", attempt, err)
+	}
+}
+
+// TestTheReserveAndThePollReadTheDefaultsWithThePolicy covers change 003, section 5.1, for the
+// queue: the reserve and the poll of the label read the file of the defaults of the installation
+// next to the database in the same moment as the policy, by the same code. A file that cannot be
+// used refuses both before GitHub is asked, with its path and its cause, and leaves the database
+// as it was — the built-in values do not step in. A file that can be used reaches the policy:
+// the project takes human.pr = false from the file, and a check of an application its policy
+// lists is valid only over a file that turns app_checks on.
+func TestTheReserveAndThePollReadTheDefaultsWithThePolicy(t *testing.T) {
+	ctx := context.Background()
+	f := reserveFixture(t, nil)
+	path := policy.DefaultsPath(f.db)
+	if err := os.WriteFile(path, []byte(`{"human": {"pr": false}, "lable": "status:ready"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	before := stored(t, f.db)
+	cause := fmt.Sprintf("умолчания %s: недействительны: неизвестный ключ %q", path, "lable")
+	if got, err := Reserve(ctx, f.st, f.gh, f.in); err == nil || got != (Reservation{}) ||
+		!errors.Is(err, policy.ErrDefaultsInvalid) || !strings.Contains(err.Error(), cause) {
+		t.Errorf("Reserve() = %+v, %v; want пустую резервацию и причину %q", got, err, cause)
+	}
+	gh := &pollStandIn{standIn: f.gh}
+	if report, err := Poll(ctx, f.st, gh, PollInput{Project: "example/tp", Slots: 1}); err == nil || !empty(report) ||
+		!strings.Contains(err.Error(), cause) {
+		t.Errorf("Poll() = %+v, %v; want пустой отчёт и причину %q", report, err, cause)
+	}
+	if f.gh.calls.Load() != 0 || gh.listCalls != 0 {
+		t.Errorf("обращений к GitHub: issue %d, список %d; want 0 и 0: файл отказал до опроса",
+			f.gh.calls.Load(), gh.listCalls)
+	}
+	if got := stored(t, f.db); got != before {
+		t.Errorf("после отказа %s; want %s", got, before)
+	}
+
+	// Исправленный файл читается вместе с политикой: действующий human.pr приходит из файла.
+	if err := os.WriteFile(path, []byte(`{"human": {"pr": false}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, settings, err := prepare(ctx, f.st, "example/tp")
+	if err != nil || settings.WaitsForTheHuman(policy.FlagPR) || settings.Source("human.pr") != policy.SourceDefaults ||
+		settings.DefaultsPath != path {
+		t.Errorf("prepare() = human.pr %t из %s, путь %q, %v; want false из умолчаний %s", settings.WaitsForTheHuman(policy.FlagPR),
+			settings.Source("human.pr"), settings.DefaultsPath, err, path)
+	}
+	if reserved, err := Reserve(ctx, f.st, f.gh, f.in); err != nil || reserved.Task < 1 {
+		t.Errorf("Reserve() над файлом = %+v, %v; want резервация", reserved, err)
+	}
+
+	// Политика с проверкой приложения без ключа app_checks действительна только над файлом,
+	// который включает ключ: резервирование отказывает без файла и проходит над ним.
+	guarded := reserveFixture(t, func(content string) string {
+		return strings.Replace(content, `"name": "check"}]`,
+			`"name": "check"}, {"source": "github-app", "name": "GitGuardian", "app": "gitguardian"}]`, 1)
+	})
+	refusal := "политика " + guarded.policyPath + ": недействительна: ключ app_checks"
+	if got, err := Reserve(ctx, guarded.st, guarded.gh, guarded.in); err == nil || got != (Reservation{}) ||
+		!strings.Contains(err.Error(), refusal) {
+		t.Errorf("Reserve() с проверкой приложения без файла = %+v, %v; want отказ с причиной политики", got, err)
+	}
+	if err := os.WriteFile(policy.DefaultsPath(guarded.db), []byte(`{"app_checks": true}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Reserve(ctx, guarded.st, guarded.gh, guarded.in); err != nil || got.Task < 1 || got.Slot == nil {
+		t.Errorf("Reserve() с проверкой приложения над файлом = %+v, %v; want резервация", got, err)
 	}
 }

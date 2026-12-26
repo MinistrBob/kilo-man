@@ -1,12 +1,15 @@
 package policy
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 )
@@ -43,8 +46,33 @@ func write(t *testing.T, name, content string) string {
 	return path
 }
 
+// bare is the path of a database in a directory of its own: a policy read with it finds no
+// file of the defaults next to the database, so the built-in values act.
+func bare(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(t.TempDir(), "km.db")
+}
+
+// load reads the policy at path with no file of the defaults, as the tests did before the file
+// existed.
+func load(t *testing.T, path string) (Policy, error) {
+	t.Helper()
+	return Load(bare(t), path)
+}
+
+// withDefaults writes the content as the file of the defaults of the installation next to a new
+// database and returns the path of the database: Load reads the file with every policy then.
+func withDefaults(t *testing.T, content string) string {
+	t.Helper()
+	db := bare(t)
+	if err := os.WriteFile(DefaultsPath(db), []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
 func TestLoadReturnsTheManualDefaultsForTheFlagsThatAreAbsent(t *testing.T) {
-	loaded, err := Load(write(t, "policy.json", manual))
+	loaded, err := load(t, write(t, "policy.json", manual))
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
@@ -69,7 +97,7 @@ func TestLoadReturnsTheManualDefaultsForTheFlagsThatAreAbsent(t *testing.T) {
 	// Названные явно умолчания читаются так же, пути без завершающей косой черты — тот же путь.
 	explicit := edit(`"repo": "example/tp"`,
 		`"automation": false, "app_checks": false, "human": {"pr": true}, "repo": "example/tp"`)
-	loaded, err = Load(write(t, "explicit.json", explicit))
+	loaded, err = load(t, write(t, "explicit.json", explicit))
 	if err != nil || loaded.Automation || loaded.AppChecks || !sameHuman(loaded.Human) {
 		t.Errorf("Load() явных умолчаний = %+v, %v; want те же флаги", loaded, err)
 	}
@@ -88,7 +116,7 @@ func TestLoadRefusesWhatCannotBeUsed(t *testing.T) {
 	for _, tc := range []struct {
 		name, content, want string
 	}{
-		{"unknown key", edit(`"repo"`, `"label": "status:ready", "repo"`), `неизвестный ключ "label"`},
+		{"unknown key", edit(`"repo"`, `"lable": "status:ready", "repo"`), `неизвестный ключ "lable"`},
 		{"unknown human flag", edit(`"repo"`, `"human": {"pr": true, "merge": true}, "repo"`),
 			`неизвестный ключ "human.merge"`},
 		{"unknown branch", edit(`"release": "main"`, `"release": "main", "hotfix": "x"`),
@@ -222,7 +250,7 @@ func TestLoadRefusesWhatCannotBeUsed(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := write(t, "policy.json", tc.content)
-			loaded, err := Load(path)
+			loaded, err := load(t, path)
 			if !errors.Is(err, ErrInvalid) || !reflect.ValueOf(loaded).IsZero() {
 				t.Errorf("Load() = %+v, %v; want пустая политика и %v", loaded, err, ErrInvalid)
 			}
@@ -239,7 +267,7 @@ func TestLoadKeepsTheSourceOfEveryCheck(t *testing.T) {
 	// and the application are kept for the adapter.
 	// The observation of the checks of the applications is turned on by the key app_checks.
 	content := withKey(edit(`"name": "check"}]`, `"name": "check"}`+guard), "true")
-	loaded, err := Load(write(t, "policy.json", content))
+	loaded, err := load(t, write(t, "policy.json", content))
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
@@ -253,11 +281,11 @@ func TestLoadKeepsTheSourceOfEveryCheck(t *testing.T) {
 	}
 	// The application is read around its spaces and changes the version of the policy: a decision
 	// taken under the policy names the application the check is bound to.
-	padded, err := Load(write(t, "padded.json", strings.Replace(content, `"app": "gitguardian"`, `"app": " gitguardian "`, 1)))
+	padded, err := load(t, write(t, "padded.json", strings.Replace(content, `"app": "gitguardian"`, `"app": " gitguardian "`, 1)))
 	if err != nil || !reflect.DeepEqual(padded.Checks, want) {
 		t.Errorf("Load() приложения с пробелами = %+v, %v; want %+v", padded.Checks, err, want)
 	}
-	other, err := Load(write(t, "other.json", strings.Replace(content, `"app": "gitguardian"`, `"app": "codecov"`, 1)))
+	other, err := load(t, write(t, "other.json", strings.Replace(content, `"app": "gitguardian"`, `"app": "codecov"`, 1)))
 	if err != nil || other.Version == loaded.Version {
 		t.Errorf("Load() с другим приложением: версия %q, %v; want отличная от %q", other.Version, err, loaded.Version)
 	}
@@ -289,7 +317,7 @@ func TestLoadTurnsTheChecksOfApplicationsOnByTheKey(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := write(t, "policy.json", tc.content)
-			loaded, err := Load(path)
+			loaded, err := load(t, path)
 			if tc.refused == "" {
 				if err != nil || loaded.AppChecks != tc.wantOn || !reflect.DeepEqual(loaded.Checks, tc.want) {
 					t.Errorf("Load() = %+v, %v; want app_checks = %t и проверки %+v", loaded, err, tc.wantOn, tc.want)
@@ -307,7 +335,7 @@ func TestLoadTurnsTheChecksOfApplicationsOnByTheKey(t *testing.T) {
 func TestLoadReportsAnUnavailablePolicy(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{filepath.Join(dir, "absent.json"), dir} {
-		loaded, err := Load(name)
+		loaded, err := load(t, name)
 		if !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrInvalid) || !reflect.ValueOf(loaded).IsZero() {
 			t.Errorf("Load(%s) = %+v, %v; want пустая политика и %v", name, loaded, err, ErrUnavailable)
 		}
@@ -318,15 +346,15 @@ func TestLoadReportsAnUnavailablePolicy(t *testing.T) {
 }
 
 func TestLoadNamesTheVersionByTheContent(t *testing.T) {
-	first, err := Load(write(t, "first.json", manual))
+	first, err := load(t, write(t, "first.json", manual))
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	same, err := Load(write(t, "same.json", manual))
+	same, err := load(t, write(t, "same.json", manual))
 	if err != nil || same.Version != first.Version {
 		t.Errorf("Load() того же содержания = %q, %v; want версия %q", same.Version, err, first.Version)
 	}
-	other, err := Load(write(t, "other.json", edit(`"name": "check"`, `"name": "lint"`)))
+	other, err := load(t, write(t, "other.json", edit(`"name": "check"`, `"name": "lint"`)))
 	if err != nil || other.Version == first.Version {
 		t.Errorf("Load() другого содержания = %q, %v; want версия, отличная от %q", other.Version, err, first.Version)
 	}
@@ -352,7 +380,7 @@ const assigned = `{
 // spec with the four parameters of check-spec. A policy without them loads as before — nobody
 // initiates and no revision is accepted —, so the commands of M1 keep working.
 func TestLoadReadsTheInitiatorsAndTheAcceptedSpec(t *testing.T) {
-	loaded, err := Load(write(t, "assigned.json", assigned))
+	loaded, err := load(t, write(t, "assigned.json", assigned))
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
@@ -373,13 +401,13 @@ func TestLoadReadsTheInitiatorsAndTheAcceptedSpec(t *testing.T) {
 	// The values come without their spaces and the clone without its trailing slash.
 	padded := strings.Replace(strings.Replace(assigned, `"MinistrBob"`, `" MinistrBob "`, 1),
 		`"/srv/tp"`, `"/srv/tp/"`, 1)
-	paddedLoad, err := Load(write(t, "padded.json", padded))
+	paddedLoad, err := load(t, write(t, "padded.json", padded))
 	if err != nil || paddedLoad.Spec == nil || *paddedLoad.Spec != want || paddedLoad.Initiators == nil ||
 		!paddedLoad.Initiates("ministrbob") {
 		t.Errorf("Load() значений с пробелами = %+v, %v; want та же редакция и инициаторы", paddedLoad, err)
 	}
 
-	plain, err := Load(write(t, "manual.json", manual))
+	plain, err := load(t, write(t, "manual.json", manual))
 	if err != nil || plain.Spec != nil || plain.Initiators != nil || plain.Initiates("MinistrBob") {
 		t.Errorf("Load() без ключей = %+v, %v; want без инициаторов и принятой редакции", plain, err)
 	}
@@ -391,7 +419,7 @@ func TestLoadReadsTheInitiatorsAndTheAcceptedSpec(t *testing.T) {
 // without them loads as before — nobody decides —, so the commands of M1 keep working.
 func TestLoadReadsTheOwnerAndTheAdministrators(t *testing.T) {
 	both := edit(`"repo"`, `"owner": "MinistrBob", "admins": ["ops-admin"], "repo"`)
-	loaded, err := Load(write(t, "decided.json", both))
+	loaded, err := load(t, write(t, "decided.json", both))
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
@@ -405,23 +433,23 @@ func TestLoadReadsTheOwnerAndTheAdministrators(t *testing.T) {
 		}
 	}
 	// The values come without their spaces.
-	padded, err := Load(write(t, "padded.json", edit(`"repo"`, `"owner": " MinistrBob ", "admins": [" ops-admin "], "repo"`)))
+	padded, err := load(t, write(t, "padded.json", edit(`"repo"`, `"owner": " MinistrBob ", "admins": [" ops-admin "], "repo"`)))
 	if err != nil || padded.Owner != "MinistrBob" || len(padded.Admins) != 1 || padded.Admins[0] != "ops-admin" ||
 		!padded.Decides("ministrbob") || !padded.Decides("ops-admin") {
 		t.Errorf("Load() значений с пробелами = владелец %q, администраторы %q, %v; want без пробелов",
 			padded.Owner, padded.Admins, err)
 	}
-	owner, err := Load(write(t, "owner.json", edit(`"repo"`, `"owner": "MinistrBob", "repo"`)))
+	owner, err := load(t, write(t, "owner.json", edit(`"repo"`, `"owner": "MinistrBob", "repo"`)))
 	if err != nil || owner.Owner != "MinistrBob" || owner.Admins != nil || !owner.Decides("MinistrBob") ||
 		owner.Decides("ops-admin") {
 		t.Errorf("Load() только владельца = %+v, %v; want решает один владелец", owner, err)
 	}
-	admins, err := Load(write(t, "admins.json", edit(`"repo"`, `"admins": ["ops-admin"], "repo"`)))
+	admins, err := load(t, write(t, "admins.json", edit(`"repo"`, `"admins": ["ops-admin"], "repo"`)))
 	if err != nil || admins.Owner != "" || len(admins.Admins) != 1 || admins.Decides("MinistrBob") ||
 		!admins.Decides("ops-admin") {
 		t.Errorf("Load() только администраторов = %+v, %v; want решает один администратор", admins, err)
 	}
-	plain, err := Load(write(t, "manual.json", manual))
+	plain, err := load(t, write(t, "manual.json", manual))
 	if err != nil || plain.Owner != "" || plain.Admins != nil || plain.Decides("MinistrBob") {
 		t.Errorf("Load() без ключей = владелец %q, администраторы %q, %v; want никто не решает",
 			plain.Owner, plain.Admins, err)
@@ -432,7 +460,7 @@ func TestLoadReadsTheOwnerAndTheAdministrators(t *testing.T) {
 // stay on, and the policy that names the flag on — or omits it, as the manual policy and a value
 // built without the flags do — waits for the human.
 func TestLoadReadsTheExceptionFlagOff(t *testing.T) {
-	off, err := Load(write(t, "exception-off.json", edit(`"repo"`, `"human": {"exception": false}, "repo"`)))
+	off, err := load(t, write(t, "exception-off.json", edit(`"repo"`, `"human": {"exception": false}, "repo"`)))
 	if err != nil {
 		t.Fatalf("Load() с human.exception = false error = %v; want политика читается", err)
 	}
@@ -444,13 +472,13 @@ func TestLoadReadsTheExceptionFlagOff(t *testing.T) {
 			t.Errorf("WaitsForTheHuman(%q) = %t; want %t", flag, off.WaitsForTheHuman(flag), want)
 		}
 	}
-	on, err := Load(write(t, "exception-on.json", edit(`"repo"`, `"human": {"exception": true}, "repo"`)))
+	on, err := load(t, write(t, "exception-on.json", edit(`"repo"`, `"human": {"exception": true}, "repo"`)))
 	if err != nil || !on.WaitsForTheHuman(FlagException) {
 		t.Errorf("Load() с human.exception = true = %+v, %v; want ожидание человека", on.Human, err)
 	}
 	// Опущенное значение — то же, что true: без ключа решение остаётся за человеком, и значение
 	// без флагов говорит о том же.
-	omitted, err := Load(write(t, "omitted.json", manual))
+	omitted, err := load(t, write(t, "omitted.json", manual))
 	bare := Policy{}
 	if err != nil || !omitted.WaitsForTheHuman(FlagException) || !bare.WaitsForTheHuman(FlagException) {
 		t.Errorf("human.exception опущен: у файла %t, у значения без флагов %t, %v; want true и true: опущенное значение оставляет решение человеку",
@@ -463,7 +491,7 @@ func TestLoadReadsTheExceptionFlagOff(t *testing.T) {
 // coordinator decides by load, the others stay on, and the policy that omits the flags — or a
 // value built without them — waits for the human. The listed paths lose their trailing slash.
 func TestLoadReadsTheFlagsOfTheMergeAndTheGates(t *testing.T) {
-	off, err := Load(write(t, "merge-off.json", edit(`"repo"`,
+	off, err := load(t, write(t, "merge-off.json", edit(`"repo"`,
 		`"gates": ["docs/design/", ".github/workflows/ci.yml", "Makefile"], "human": {"pr": false, "protected": false}, "repo"`)))
 	if err != nil {
 		t.Fatalf("Load() с human.pr = false и human.protected = false error = %v; want политика читается", err)
@@ -480,13 +508,13 @@ func TestLoadReadsTheFlagsOfTheMergeAndTheGates(t *testing.T) {
 	if want := []string{"docs/design", ".github/workflows/ci.yml", "Makefile"}; !reflect.DeepEqual(off.Gates, want) {
 		t.Errorf("Gates = %q; want %q", off.Gates, want)
 	}
-	if on, err := Load(write(t, "merge-on.json", edit(`"repo"`, `"human": {"pr": true, "protected": true}, "repo"`))); err != nil ||
+	if on, err := load(t, write(t, "merge-on.json", edit(`"repo"`, `"human": {"pr": true, "protected": true}, "repo"`))); err != nil ||
 		!on.WaitsForTheHuman(FlagPR) || !on.WaitsForTheHuman(FlagProtected) || len(on.Gates) != 0 {
 		t.Errorf("Load() с human.pr = true и human.protected = true = %+v, %v; want ожидание человека и никаких путей гейтов",
 			on, err)
 	}
 	// Опущенное значение — то же, что true: мерж и изменение гейтов ждут владельца.
-	omitted, err := Load(write(t, "omitted-merge.json", manual))
+	omitted, err := load(t, write(t, "omitted-merge.json", manual))
 	bare := Policy{}
 	for _, flag := range []string{FlagPR, FlagProtected} {
 		if err != nil || !omitted.WaitsForTheHuman(flag) || !bare.WaitsForTheHuman(flag) {
@@ -498,7 +526,7 @@ func TestLoadReadsTheFlagsOfTheMergeAndTheGates(t *testing.T) {
 	for gate, loads := range map[string]bool{"docs/design/": true, "docs/design": true, "docs/design/other": true,
 		"docs/spec.md": true, "docs": false, "docs/changes/001-x.md": true, ".github/workflows/ci.yml": true,
 		"kilo/": false, "AGENTS.md": true, "AGENTS": false} {
-		_, err := Load(write(t, "gate.json", edit(`"repo"`, `"gates": ["`+gate+`"], "repo"`)))
+		_, err := load(t, write(t, "gate.json", edit(`"repo"`, `"gates": ["`+gate+`"], "repo"`)))
 		if loads != (err == nil) {
 			t.Errorf("Load() с gates [%q] error = %v; want loads %t", gate, err, loads)
 		}
@@ -509,7 +537,7 @@ func TestLoadReadsTheFlagsOfTheMergeAndTheGates(t *testing.T) {
 // off — the coordinator then closes the issue of the task itself —, an omitted value and a
 // value built without the flags wait for the human, and the other flags stand as they are.
 func TestLoadReadsTheFlagOfTheClosingOfTheIssue(t *testing.T) {
-	off, err := Load(write(t, "close-off.json", edit(`"repo"`, `"human": {"close_issue": false}, "repo"`)))
+	off, err := load(t, write(t, "close-off.json", edit(`"repo"`, `"human": {"close_issue": false}, "repo"`)))
 	if err != nil {
 		t.Fatalf("Load() с human.close_issue = false error = %v; want политика читается", err)
 	}
@@ -523,25 +551,25 @@ func TestLoadReadsTheFlagOfTheClosingOfTheIssue(t *testing.T) {
 		}
 	}
 	// Флаги независимы: закрытие КМ не отменяет ожидания одобрения мержа.
-	merged, err := Load(write(t, "close-off-pr-on.json", edit(`"repo"`,
+	merged, err := load(t, write(t, "close-off-pr-on.json", edit(`"repo"`,
 		`"human": {"close_issue": false, "exception": false}, "repo"`)))
 	if err != nil || merged.WaitsForTheHuman(FlagCloseIssue) || merged.WaitsForTheHuman(FlagException) ||
 		!merged.WaitsForTheHuman(FlagPR) || !merged.WaitsForTheHuman(FlagProtected) {
 		t.Errorf("Load() с close_issue = false и exception = false = %+v, %v; want закрытие issue КМ, решение КМ по "+
 			"исключению, мерж и гейты — у владельца", merged.Human, err)
 	}
-	on, err := Load(write(t, "close-on.json", edit(`"repo"`, `"human": {"close_issue": true}, "repo"`)))
+	on, err := load(t, write(t, "close-on.json", edit(`"repo"`, `"human": {"close_issue": true}, "repo"`)))
 	if err != nil || !on.WaitsForTheHuman(FlagCloseIssue) {
 		t.Errorf("Load() с human.close_issue = true = %+v, %v; want ожидание человека", on.Human, err)
 	}
 	// Опущенное значение — то же, что true: issue закрывает человек.
-	omitted, err := Load(write(t, "omitted-close.json", manual))
+	omitted, err := load(t, write(t, "omitted-close.json", manual))
 	bare := Policy{}
 	if err != nil || !omitted.WaitsForTheHuman(FlagCloseIssue) || !bare.WaitsForTheHuman(FlagCloseIssue) {
 		t.Errorf("human.close_issue опущен: у файла %t, у значения без флагов %t, %v; want true и true: опущенное значение ждёт человека",
 			omitted.WaitsForTheHuman(FlagCloseIssue), bare.WaitsForTheHuman(FlagCloseIssue), err)
 	}
-	if _, err := Load(write(t, "close-wrong.json", edit(`"repo"`, `"human": {"close_issue": "no"}, "repo"`))); err == nil {
+	if _, err := load(t, write(t, "close-wrong.json", edit(`"repo"`, `"human": {"close_issue": "no"}, "repo"`))); err == nil {
 		t.Errorf("Load() с human.close_issue = \"no\" error = nil; want отказ: значение не логическое")
 	}
 }
@@ -551,16 +579,16 @@ func TestLoadReadsTheFlagOfTheClosingOfTheIssue(t *testing.T) {
 // another project or without a file is the error of its cause.
 func TestLoadRegisteredChecksTheRegisteredRepository(t *testing.T) {
 	path := write(t, "policy.json", manual)
-	loaded, err := LoadRegistered(path, "Example/TP")
+	loaded, err := LoadRegistered(bare(t), path, "Example/TP")
 	if err != nil || loaded.Repo != "example/tp" || loaded.Path != path {
 		t.Errorf("LoadRegistered() того же ТП = %+v, %v; want политика ТП", loaded, err)
 	}
-	if _, err := LoadRegistered(path, "example/other"); err == nil ||
+	if _, err := LoadRegistered(bare(t), path, "example/other"); err == nil ||
 		!strings.Contains(err.Error(), "а в базе зарегистрирован example/other") {
 		t.Errorf("LoadRegistered() другого ТП error = %v; want политика относится к другому ТП", err)
 	}
 	absent := filepath.Join(t.TempDir(), "absent.json")
-	if _, err := LoadRegistered(absent, "example/tp"); !errors.Is(err, ErrUnavailable) {
+	if _, err := LoadRegistered(bare(t), absent, "example/tp"); !errors.Is(err, ErrUnavailable) {
 		t.Errorf("LoadRegistered() без файла error = %v; want %v", err, ErrUnavailable)
 	}
 }
@@ -582,5 +610,486 @@ func TestSameSetIgnoresOrderSpacesAndRepetitions(t *testing.T) {
 		if got := SameSet(tc.a, tc.b); got != tc.same || SameSet(tc.b, tc.a) != tc.same {
 			t.Errorf("SameSet(%q, %q) = %t; want %t", tc.a, tc.b, got, tc.same)
 		}
+	}
+}
+
+// installationDefaults is the file of the defaults of the installation of change 003, section 2.
+const installationDefaults = `{
+	"human": {"pr": false},
+	"agent": {"automation": true},
+	"app_checks": false,
+	"label": "status:ready",
+	"merge_method": "squash",
+	"interval": "30s",
+	"model": "provider/model",
+	"worktrees": "/work"
+}`
+
+// projectA is the policy of the project A of change 003, section 4: the keys of the project
+// alone, none of the settings of the application.
+const projectA = `{
+	"repo": "example/tp-a",
+	"branches": {"working": "origin/develop", "release": "origin/main"},
+	"checks": [{"source": "github-actions", "name": "ci"}],
+	"paths": ["cmd/"],
+	"reviewer": "km-reviewer",
+	"initiators": ["km-owner"],
+	"spec": {
+		"repo": "/work/example/tp-a/tp",
+		"path": "docs/spec.md",
+		"ref": "origin/develop",
+		"accepted": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+	}
+}`
+
+// projectB is the policy of the project B of the same section: it names five settings of the
+// application with values other than the ones of the file of the defaults.
+const projectB = `{
+	"repo": "example/tp-b",
+	"branches": {"working": "origin/develop", "release": "origin/main"},
+	"checks": [{"source": "github-actions", "name": "ci"}],
+	"paths": ["src/"],
+	"reviewer": "km-reviewer",
+	"initiators": ["km-owner"],
+	"spec": {
+		"repo": "/work/example/tp-b/tp",
+		"path": "docs/spec.md",
+		"ref": "origin/develop",
+		"accepted": "b2c3d4e5f60718293a4b5c6d7e8f9012345678a9"
+	},
+	"human": {"pr": true, "exception": false},
+	"agent": {"automation": false, "branch_autoupdate": true},
+	"label": "km:ready",
+	"merge_method": "merge"
+}`
+
+// settingNames are the dotted names of the settings of the application, in the order of the
+// table of change 003, section 1.
+func settingNames() []string {
+	names := make([]string, 0, len(HumanFlags)+len(AgentKeys)+6)
+	for _, flag := range HumanFlags {
+		names = append(names, "human."+flag)
+	}
+	for _, flag := range AgentKeys {
+		names = append(names, "agent."+flag)
+	}
+	return append(names, "app_checks", "label", "merge_method", "interval", "model", "worktrees")
+}
+
+// valueOf is the effective value of the setting of the policy, by its dotted name.
+func valueOf(p Policy, name string) any {
+	object, flag, _ := strings.Cut(name, ".")
+	switch object {
+	case "human":
+		return p.WaitsForTheHuman(flag)
+	case "agent":
+		return p.Agent[flag]
+	}
+	switch name {
+	case "app_checks":
+		return p.AppChecks
+	case "label":
+		return p.Label
+	case "merge_method":
+		return p.MergeMethod
+	case "interval":
+		return p.Interval
+	case "model":
+		return p.Model
+	}
+	return p.Worktrees
+}
+
+// effectiveSetting is one line of the table of the effective values: the value and its source.
+type effectiveSetting struct {
+	value any
+	from  Source
+}
+
+// builtIn is the table of the effective values without the files: the values of the program.
+func builtIn() map[string]effectiveSetting {
+	values := map[string]effectiveSetting{}
+	for _, name := range settingNames() {
+		values[name] = effectiveSetting{true, SourceBuiltIn}
+	}
+	for _, flag := range AgentKeys {
+		values["agent."+flag] = effectiveSetting{false, SourceBuiltIn}
+	}
+	values["app_checks"] = effectiveSetting{false, SourceBuiltIn}
+	values["label"] = effectiveSetting{"status:ready", SourceBuiltIn}
+	values["merge_method"] = effectiveSetting{"merge", SourceBuiltIn}
+	values["interval"] = effectiveSetting{30 * time.Second, SourceBuiltIn}
+	values["model"] = effectiveSetting{"", SourceBuiltIn}
+	values["worktrees"] = effectiveSetting{"/work", SourceBuiltIn}
+	return values
+}
+
+// table is base with the named settings taking the value from the source.
+func table(base map[string]effectiveSetting, overrides map[string]any, from Source) map[string]effectiveSetting {
+	got := make(map[string]effectiveSetting, len(base))
+	for name, setting := range base {
+		got[name] = setting
+	}
+	for name, value := range overrides {
+		got[name] = effectiveSetting{value, from}
+	}
+	return got
+}
+
+// TestLoadTakesTheValueFromThePolicyThenTheDefaultsThenTheProgram covers change 003, sections
+// 3 and 4. With the file of the defaults of section 2 the project A, which names no setting of
+// the application, takes them from the file and from the program; the project B overrides five
+// of them, a flag of an object at a time. A value in the policy other than the one of the file
+// is no error. Without the file the values of the program are the effective ones.
+func TestLoadTakesTheValueFromThePolicyThenTheDefaultsThenTheProgram(t *testing.T) {
+	fromFile := map[string]any{"human.pr": false, "agent.automation": true, "app_checks": false,
+		"label": "status:ready", "merge_method": "squash", "interval": 30 * time.Second, "model": "provider/model",
+		"worktrees": "/work"}
+	fromPolicy := map[string]any{"human.pr": true, "human.exception": false, "agent.automation": false,
+		"agent.branch_autoupdate": true, "label": "km:ready", "merge_method": "merge"}
+	for _, tc := range []struct {
+		name     string
+		policy   string
+		defaults string
+		want     map[string]effectiveSetting
+	}{
+		{"project A without the file", projectA, "", builtIn()},
+		{"project A over the file of section 2", projectA, installationDefaults, table(builtIn(), fromFile, SourceDefaults)},
+		{"project B over the file of section 2", projectB, installationDefaults, table(table(builtIn(), fromFile, SourceDefaults), fromPolicy, SourcePolicy)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := bare(t)
+			if tc.defaults != "" {
+				db = withDefaults(t, tc.defaults)
+			}
+			loaded, err := Load(db, write(t, "policy.json", tc.policy))
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			for _, name := range settingNames() {
+				want := tc.want[name]
+				if got := valueOf(loaded, name); !reflect.DeepEqual(got, want.value) || loaded.Source(name) != want.from {
+					t.Errorf("%s = %v из %s; want %v из %s", name, got, loaded.Source(name), want.value, want.from)
+				}
+			}
+			if got, want := len(loaded.Human), len(HumanFlags); got != want {
+				t.Errorf("флагов human %d; want %d", got, want)
+			}
+		})
+	}
+
+	// What the projects get from it: A is led by the service and merges without the approval of
+	// the owner; B is not led, waits for the approval, ends an exception itself and updates the
+	// branch of its tasks by itself.
+	db := withDefaults(t, installationDefaults)
+	a, err := Load(db, write(t, "a.json", projectA))
+	if err != nil {
+		t.Fatalf("Load() ТП A error = %v", err)
+	}
+	b, err := Load(db, write(t, "b.json", projectB))
+	if err != nil {
+		t.Fatalf("Load() ТП B error = %v", err)
+	}
+	if a.LeadsByItself() != true || a.UpdatesTheBranch() || a.WaitsForTheHuman(FlagPR) || !a.WaitsForTheHuman(FlagException) ||
+		len(a.Agent) != 1 {
+		t.Errorf("ТП A: ведение %t, обновление ветки %t, флаги %v, agent %v; служба ведёт, мерж без одобрения, исключение к человеку",
+			a.LeadsByItself(), a.UpdatesTheBranch(), a.Human, a.Agent)
+	}
+	if b.LeadsByItself() || b.UpdatesTheBranch() != true || !b.WaitsForTheHuman(FlagPR) || b.WaitsForTheHuman(FlagException) ||
+		len(b.Agent) != 2 {
+		t.Errorf("ТП B: ведение %t, обновление ветки %t, флаги %v, agent %v; служба не ведёт, мерж ждёт одобрения, исключение решает КМ",
+			b.LeadsByItself(), b.UpdatesTheBranch(), b.Human, b.Agent)
+	}
+}
+
+// TestTheVersionOfThePolicyDoesNotDependOnTheDefaults covers change 003, section 7: the version
+// of the policy is the SHA-256 of the bytes of its file alone, whatever the file of the defaults
+// is — so a policy valid before the change keeps its version —, and the version of the defaults
+// is the SHA-256 of the bytes of its file. A file that is not there counts as the file {}, with
+// the same version.
+func TestTheVersionOfThePolicyDoesNotDependOnTheDefaults(t *testing.T) {
+	for _, policy := range []struct{ name, content string }{{"the policy of M2-01", manual}, {"project A", projectA}} {
+		t.Run(policy.name, func(t *testing.T) {
+			path := write(t, "policy.json", policy.content)
+			sum := sha256.Sum256([]byte(policy.content))
+			want := hex.EncodeToString(sum[:])
+			versions := map[string]string{}
+			for _, tc := range []struct{ name, defaults string }{
+				{"no file", ""}, {"the file {}", "{}"}, {"the file of section 2", installationDefaults},
+				{"another file", `{"label": "km:ready"}`},
+			} {
+				db := bare(t)
+				if tc.defaults != "" {
+					db = withDefaults(t, tc.defaults)
+				}
+				loaded, err := Load(db, path)
+				if err != nil || loaded.Version != want {
+					t.Errorf("%s: Load() = версия %q, %v; want действительная политика с версией %q", tc.name, loaded.Version, err, want)
+				}
+				if loaded.DefaultsPath != DefaultsPath(db) {
+					t.Errorf("%s: DefaultsPath = %q; want %q", tc.name, loaded.DefaultsPath, DefaultsPath(db))
+				}
+				content := tc.defaults
+				if content == "" {
+					content = "{}"
+				}
+				sum := sha256.Sum256([]byte(content))
+				if loaded.DefaultsVersion != hex.EncodeToString(sum[:]) {
+					t.Errorf("%s: DefaultsVersion = %q; want SHA-256 байтов файла %q", tc.name, loaded.DefaultsVersion, content)
+				}
+				versions[tc.name] = loaded.DefaultsVersion
+			}
+			if versions["no file"] != versions["the file {}"] || versions["the file {}"] == versions["the file of section 2"] {
+				t.Errorf("версии умолчаний = %v; want одна версия у отсутствующего файла и у {}, иная у файла с настройками", versions)
+			}
+		})
+	}
+}
+
+// TestLoadReadsTheDefaultsNextToTheDatabaseAlone covers the place of the file, change 003,
+// section 2: defaults.json in the directory of the database and nowhere else. A file of the name
+// next to the policy is not read.
+func TestLoadReadsTheDefaultsNextToTheDatabaseAlone(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy.json")
+	if err := os.WriteFile(path, []byte(projectA), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// A file that would be refused stands next to the policy; the database lies elsewhere.
+	if err := os.WriteFile(filepath.Join(dir, defaultsFile), []byte(`{"lable": "status:ready"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(bare(t), path)
+	if err != nil || loaded.Label != "status:ready" || loaded.LeadsByItself() {
+		t.Errorf("Load() = %+v, %v; want политика без файла умолчаний рядом с политикой: вшитые значения", loaded, err)
+	}
+	if got := DefaultsPath(filepath.Join("/data", "km", "km.sqlite")); got != filepath.Join("/data", "km", "defaults.json") {
+		t.Errorf("DefaultsPath() = %q; want defaults.json в каталоге базы", got)
+	}
+}
+
+// refusedSetting is a setting that no file may name as it is written, with the cause after the
+// name and the state of the file.
+type refusedSetting struct {
+	name, setting, cause string
+}
+
+// refusedSettings are the settings of the application that break a rule of change 003, section
+// 1.6, one case by rule.
+var refusedSettings = []refusedSetting{
+	{"human is not an object", `"human": "no"`, "ключ human: ожидается объект, а в файле строка"},
+	{"flag of the human is not a boolean", `"human": {"pr": "no"}`, "ключ human.pr: ожидается логическое значение, а в файле строка"},
+	{"agent is not an object", `"agent": true`, "ключ agent: ожидается объект, а в файле логическое значение"},
+	{"flag of the agent is not a boolean", `"agent": {"branch_autoupdate": 1}`, "ключ agent.branch_autoupdate: ожидается логическое значение, а в файле число"},
+	{"app_checks is not a boolean", `"app_checks": "yes"`, "ключ app_checks: ожидается логическое значение, а в файле строка"},
+	{"label is not a string", `"label": ["status:ready"]`, "ключ label: ожидается строка, а в файле массив"},
+	{"label is blank", `"label": " "`, "ключ label: укажите метку готовых issue"},
+	{"merge_method is unknown", `"merge_method": "squosh"`, `ключ merge_method: ожидается merge, squash или rebase, а в файле "squosh"`},
+	{"interval is zero", `"interval": "0s"`, `ключ interval: ожидается положительная длительность, например 30s, а в файле "0s"`},
+	{"interval is negative", `"interval": "-1m"`, `ключ interval: ожидается положительная длительность, например 30s, а в файле "-1m"`},
+	{"interval is not a duration", `"interval": "half an hour"`, `ключ interval: ожидается положительная длительность, например 30s, а в файле "half an hour"`},
+	{"interval is not a string", `"interval": 30`, "ключ interval: ожидается положительная длительность, например 30s, а в файле число"},
+	{"model is blank", `"model": ""`, "ключ model: укажите модель ролей в виде provider/model"},
+	{"model is not a string", `"model": 7`, "ключ model: ожидается строка, а в файле число"},
+	{"worktrees is relative", `"worktrees": "work"`, `ключ worktrees: укажите абсолютный путь к каталогу worktree, получен "work"`},
+	{"worktrees is not a string", `"worktrees": ["/work"]`, "ключ worktrees: ожидается строка, а в файле массив"},
+}
+
+// TestBothFilesRefuseASettingAlike covers the rules of change 003, section 1.6, and its first
+// decision: the policy of the project and the file of the defaults of the installation are
+// checked by one code, so a setting that breaks a rule is refused with the same cause — only the
+// name and the state of the file differ. The seven flags the coordinator does not decide by are
+// refused with false in any file.
+func TestBothFilesRefuseASettingAlike(t *testing.T) {
+	cases := refusedSettings
+	for _, flag := range []string{"spec", "change", "plan", "milestone", "release", "production", "cleanup"} {
+		cases = append(cases, refusedSetting{"decision of the coordinator by " + flag + " is not implemented",
+			`"human": {"` + flag + `": false}`,
+			"ключ human." + flag + ": собственное решение КМ по флагу " + flag + " не реализовано; оставьте true"})
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// In the policy of the project.
+			path := write(t, "policy.json", edit(`"repo"`, tc.setting+`, "repo"`))
+			loaded, err := load(t, path)
+			if !errors.Is(err, ErrInvalid) || !reflect.ValueOf(loaded).IsZero() ||
+				err.Error() != "политика "+path+": недействительна: "+tc.cause {
+				t.Errorf("в политике: Load() = %+v, %v; want пустая политика и точную причину", loaded, err)
+			}
+			// In the file of the defaults of the installation: the same cause.
+			db := withDefaults(t, "{"+tc.setting+"}")
+			loaded, err = Load(db, write(t, "policy.json", manual))
+			if !errors.Is(err, ErrDefaultsInvalid) || errors.Is(err, ErrInvalid) || !reflect.ValueOf(loaded).IsZero() ||
+				err.Error() != "умолчания "+DefaultsPath(db)+": недействительны: "+tc.cause {
+				t.Errorf("в умолчаниях: Load() = %+v, %v; want пустая политика и ту же причину", loaded, err)
+			}
+		})
+	}
+}
+
+// TestTheDefaultsRefuseTheKeysOfTheProject covers change 003, section 1.1: a key whose value
+// needs the knowledge of the project is unknown in the file of the defaults — the five keys the
+// policy cannot do without, its optional keys and the key automation of the top level —, as is a
+// key that is no setting at all.
+func TestTheDefaultsRefuseTheKeysOfTheProject(t *testing.T) {
+	for _, tc := range []refusedSetting{
+		{"repository", `"repo": "example/tp-a"`, `неизвестный ключ "repo"`},
+		{"branches", `"branches": {"working": "origin/develop", "release": "main"}`, `неизвестный ключ "branches"`},
+		{"checks", `"checks": []`, `неизвестный ключ "checks"`},
+		{"paths", `"paths": ["cmd/"]`, `неизвестный ключ "paths"`},
+		{"reviewer", `"reviewer": "km-reviewer"`, `неизвестный ключ "reviewer"`},
+		{"accepted spec", `"spec": {"repo": "/srv/tp"}`, `неизвестный ключ "spec"`},
+		{"initiators", `"initiators": ["km-owner"]`, `неизвестный ключ "initiators"`},
+		{"owner", `"owner": "km-owner"`, `неизвестный ключ "owner"`},
+		{"administrators", `"admins": ["km-owner"]`, `неизвестный ключ "admins"`},
+		{"gates", `"gates": ["Makefile"]`, `неизвестный ключ "gates"`},
+		{"automation of the top level", `"automation": false`, `неизвестный ключ "automation"`},
+		{"a typo", `"lable": "status:ready"`, `неизвестный ключ "lable"`},
+		{"an unknown flag of the human", `"human": {"base_update": false}`, `неизвестный ключ "human.base_update"`},
+		{"a flag named as a key", `"agent.automation": true`, `неизвестный ключ "agent.automation"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := withDefaults(t, "{"+tc.setting+"}")
+			loaded, err := Load(db, write(t, "policy.json", projectA))
+			if !errors.Is(err, ErrDefaultsInvalid) || errors.Is(err, ErrInvalid) || !reflect.ValueOf(loaded).IsZero() ||
+				err.Error() != "умолчания "+DefaultsPath(db)+": недействительны: "+tc.cause {
+				t.Errorf("Load() = %+v, %v; want пустая политика, %v и причину %q", loaded, err, ErrDefaultsInvalid, tc.cause)
+			}
+		})
+	}
+}
+
+// TestLoadReportsTheFileOfTheDefaults covers the table of change 003, section 6: every state of
+// the file has its cause after «умолчания <путь>: », with the examples of section 6.3, and the
+// built-in values never step in for a file that cannot be used.
+func TestLoadReportsTheFileOfTheDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		name, content, cause string
+	}{
+		{"empty file", ``, "не удалось разобрать JSON: "},
+		{"not JSON", `{"human": `, "не удалось разобрать JSON: "},
+		{"an array", `[]`, "ожидается объект с ключами настроек, получено массив"},
+		{"a string", `"ready"`, "ожидается объект с ключами настроек, получено строка"},
+		{"a number", `30`, "ожидается объект с ключами настроек, получено число"},
+		{"a boolean", `true`, "ожидается объект с ключами настроек, получено логическое значение"},
+		{"null", `null`, "ожидается объект с ключами настроек, получено null"},
+		{"a key of the policy", `{"repo": "example/tp-a"}`, `неизвестный ключ "repo"`},
+		{"automation of the top level", `{"automation": false}`, `неизвестный ключ "automation"`},
+		{"a typo next to a valid setting", `{"human": {"pr": false}, "lable": "status:ready"}`, `неизвестный ключ "lable"`},
+		{"an unknown flag of the human", `{"human": {"base_update": false}}`, `неизвестный ключ "human.base_update"`},
+		{"a flag the coordinator does not decide by", `{"human": {"plan": false}}`,
+			"ключ human.plan: собственное решение КМ по флагу plan не реализовано; оставьте true"},
+		{"label of another type", `{"label": ["status:ready"]}`, "ключ label: ожидается строка, а в файле массив"},
+		{"interval that is not positive", `{"interval": "0s"}`,
+			`ключ interval: ожидается положительная длительность, например 30s, а в файле "0s"`},
+		{"unknown merge method", `{"merge_method": "squosh"}`,
+			`ключ merge_method: ожидается merge, squash или rebase, а в файле "squosh"`},
+		{"relative worktrees", `{"worktrees": "work"}`,
+			`ключ worktrees: укажите абсолютный путь к каталогу worktree, получен "work"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := withDefaults(t, tc.content)
+			loaded, err := Load(db, write(t, "policy.json", projectA))
+			if !errors.Is(err, ErrDefaultsInvalid) || errors.Is(err, ErrInvalid) || !reflect.ValueOf(loaded).IsZero() ||
+				!strings.HasPrefix(err.Error(), "умолчания "+DefaultsPath(db)+": недействительны: "+tc.cause) {
+				t.Errorf("Load() = %+v, %v; want пустая политика, %v и причину после «умолчания %s: недействительны: %s»",
+					loaded, err, ErrDefaultsInvalid, DefaultsPath(db), tc.cause)
+			}
+		})
+	}
+
+	// A file that cannot be read — a directory stands in its place — is unavailable, with the
+	// cause of the system after it. The policy beside it is valid: the file alone blocks.
+	db := filepath.Join(t.TempDir(), "km.db")
+	if err := os.Mkdir(DefaultsPath(db), 0755); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(db, write(t, "policy.json", projectA))
+	if !errors.Is(err, ErrDefaultsUnavailable) || errors.Is(err, ErrDefaultsInvalid) || errors.Is(err, ErrInvalid) ||
+		!reflect.ValueOf(loaded).IsZero() || !strings.HasPrefix(err.Error(), "умолчания "+DefaultsPath(db)+": недоступны: ") {
+		t.Errorf("Load() = %+v, %v; want пустая политика, %v и причину после «умолчания %s: недоступны: »",
+			loaded, err, ErrDefaultsUnavailable, DefaultsPath(db))
+	}
+}
+
+// TestLoadChecksThePolicyByTheEffectiveValues covers change 003, section 3.3: a check of an
+// application in checks without the key app_checks in the policy is valid when the file of the
+// defaults turns the key on, and refused when the effective value is off — the policy names it
+// off over the file, or nobody names it on.
+func TestLoadChecksThePolicyByTheEffectiveValues(t *testing.T) {
+	guarded := edit(`"name": "check"}]`, `"name": "check"}`+guard)
+	const off = `ключ app_checks: учёт проверок приложений выключен, а в списке есть проверка "GitGuardian"`
+	for _, tc := range []struct {
+		name, policy, defaults, refused string
+	}{
+		{"the file turns the key on", guarded, `{"app_checks": true}`, ""},
+		{"the policy turns it off over the file", withKey(guarded, "false"), `{"app_checks": true}`, off},
+		{"the file turns it off", guarded, `{"app_checks": false}`, off},
+		{"nobody names it on", guarded, `{}`, off},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			loaded, err := Load(withDefaults(t, tc.defaults), write(t, "policy.json", tc.policy))
+			if tc.refused == "" {
+				if err != nil || !loaded.AppChecks || loaded.Source("app_checks") != SourceDefaults || len(loaded.Checks) != 2 {
+					t.Errorf("Load() = %+v, %v; want app_checks = true из умолчаний и обе проверки", loaded, err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrInvalid) || !reflect.ValueOf(loaded).IsZero() || !strings.Contains(err.Error(), tc.refused) {
+				t.Errorf("Load() = %+v, %v; want пустая политика, %v и причину %q", loaded, err, ErrInvalid, tc.refused)
+			}
+		})
+	}
+}
+
+// TestThePolicyNamesTheFiveSettingsOfTheService covers change 003, section 3.4: label,
+// merge_method, interval, model and worktrees are optional keys of the policy. A policy without
+// them stays valid with the same version — the SHA-256 of its bytes —, and with them the values
+// of the policy are effective over any file of the defaults; the settings it does not name still
+// come from the file.
+func TestThePolicyNamesTheFiveSettingsOfTheService(t *testing.T) {
+	plain, err := load(t, write(t, "plain.json", manual))
+	sum := sha256.Sum256([]byte(manual))
+	if err != nil || plain.Version != hex.EncodeToString(sum[:]) || plain.Model != "" ||
+		plain.Label != "status:ready" || plain.MergeMethod != "merge" || plain.Interval != 30*time.Second || plain.Worktrees != "/work" {
+		t.Errorf("Load() политики без пяти ключей = %+v, %v; want действительна, версия %q и вшитые значения",
+			plain, err, hex.EncodeToString(sum[:]))
+	}
+	named := edit(`"repo"`, `"label": " km:ready ", "merge_method": " squash ", "interval": "1m", "model": "any/model", "worktrees": "/srv/work/", "repo"`)
+	db := withDefaults(t, installationDefaults)
+	loaded, err := Load(db, write(t, "named.json", named))
+	if err != nil {
+		t.Fatalf("Load() политики с пятью ключами error = %v", err)
+	}
+	sum = sha256.Sum256([]byte(named))
+	if loaded.Version != hex.EncodeToString(sum[:]) || loaded.Label != "km:ready" || loaded.MergeMethod != "squash" ||
+		loaded.Interval != time.Minute || loaded.Model != "any/model" || loaded.Worktrees != "/srv/work" {
+		t.Errorf("Load() политики с пятью ключами = %+v; want версия %q и значения политики без пробелов",
+			loaded, hex.EncodeToString(sum[:]))
+	}
+	for _, name := range []string{"label", "merge_method", "interval", "model", "worktrees"} {
+		if loaded.Source(name) != SourcePolicy {
+			t.Errorf("%s из %s; want из политики: названный в политике ключ действует как раньше", name, loaded.Source(name))
+		}
+	}
+	if loaded.WaitsForTheHuman(FlagPR) || loaded.Source("human.pr") != SourceDefaults {
+		t.Errorf("human.pr = %t из %s; want false из умолчаний: неназванный ключ политика берёт из файла",
+			loaded.WaitsForTheHuman(FlagPR), loaded.Source("human.pr"))
+	}
+}
+
+// TestAValueBuiltWithoutTheFilesTakesEverythingFromTheProgram covers a policy built in code,
+// without the files: it waits for the human, leads nothing and takes every setting from the
+// program.
+func TestAValueBuiltWithoutTheFilesTakesEverythingFromTheProgram(t *testing.T) {
+	built := Policy{Version: "v1"}
+	for _, name := range settingNames() {
+		if built.Source(name) != SourceBuiltIn {
+			t.Errorf("Source(%s) = %s; want %s", name, built.Source(name), SourceBuiltIn)
+		}
+	}
+	if !built.WaitsForTheHuman(FlagPR) || built.LeadsByItself() || built.UpdatesTheBranch() {
+		t.Errorf("значение без файлов: human.pr %t, ведение %t, обновление ветки %t; want человек, без ведения и без обновления",
+			built.WaitsForTheHuman(FlagPR), built.LeadsByItself(), built.UpdatesTheBranch())
 	}
 }

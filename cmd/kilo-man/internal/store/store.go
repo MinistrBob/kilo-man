@@ -197,7 +197,8 @@ type Call struct {
 
 // Store is an open SQLite database.
 type Store struct {
-	db *sql.DB
+	db   *sql.DB
+	path string
 	// Now is the time the term of the right to act on an attempt is counted by: the package
 	// function now, until a test moves the time itself instead of waiting for a term to run out.
 	// Nothing else writes it: the processes that share a store read one clock.
@@ -226,7 +227,7 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("база %s: %w", path, err)
 	}
-	return &Store{db: db, Now: now}, nil
+	return &Store{db: db, path: path, Now: now}, nil
 }
 
 // OpenReadonly opens the database at path for reading only: the file is not created, the
@@ -248,12 +249,19 @@ func OpenReadonly(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("база %s: %w; запустите координатор этой версии, панель базу не обновляет", path, err)
 	}
-	return &Store{db: db, Now: now}, nil
+	return &Store{db: db, path: path, Now: now}, nil
 }
 
 // Close releases the database.
 func (s *Store) Close() error {
 	return s.db.Close()
+}
+
+// Path returns the path the database was opened by, as it was given to Open or OpenReadonly.
+// The settings of the installation live in the directory of the database, so a reader of a
+// policy that holds the store finds the file of the defaults without a flag of its own.
+func (s *Store) Path() string {
+	return s.path
 }
 
 // SaveTask stores the issue or updates the existing task with the same project and issue identity.

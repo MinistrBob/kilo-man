@@ -91,7 +91,7 @@ func NewService(st *store.Store, gh ServiceGitHub, roles Roles, config ServiceCo
 	if err != nil {
 		return nil, err
 	}
-	settings, err := policy.LoadRegistered(project.PolicyPath, project.Name)
+	settings, err := policy.LoadRegistered(st.Path(), project.PolicyPath, project.Name)
 	if err != nil {
 		return nil, err
 	}
@@ -182,10 +182,12 @@ func (s *Service) Round(ctx context.Context) (RoundReport, error) {
 	return report, nil
 }
 
-// reload reads the policy of the project anew before a round: the owner may turn the leading of
-// the project off in the file of the policy, and the service stops leading with the next round.
+// reload reads the policy of the project anew before a round, together with the file of the
+// defaults of the installation as every reader of a policy does: the owner may turn the leading
+// of the project off in the file of the policy or change the defaults, and the service acts by
+// the new values from the next round on.
 func (s *Service) reload(ctx context.Context) error {
-	settings, err := policy.LoadRegistered(s.project.PolicyPath, s.project.Name)
+	settings, err := policy.LoadRegistered(s.store.Path(), s.project.PolicyPath, s.project.Name)
 	if err != nil {
 		return err
 	}
