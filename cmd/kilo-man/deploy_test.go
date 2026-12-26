@@ -1361,7 +1361,15 @@ func TestEntryAnswersTheClientsThatSendNoSNI(t *testing.T) {
 			}
 			defer transport.CloseIdleConnections()
 			client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
-			resp, err := client.Get("https://" + address + "/")
+			// The request goes to the published port of the host, while the client names the
+			// site: the address of the site is not the address the port is published on, and
+			// Caddy answers 200 empty outside the site block when the Host does not match it.
+			req, err := http.NewRequest(http.MethodGet, "https://"+address+"/", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Host = tc.host
+			resp, err := client.Do(req)
 			if err != nil {
 				t.Fatal(err)
 			}
