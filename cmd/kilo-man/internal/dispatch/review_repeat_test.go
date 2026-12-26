@@ -337,6 +337,150 @@ func TestReviewRepeatWaitsForAFreeSlot(t *testing.T) {
 	}
 }
 
+// repeatIssues lists the entries of the journal about the repeated call of the reviewer that a
+// step set out to issue: the reviewing stage without a call, so an entry spends no repeat. The
+// entries name the issue itself and, when the call could not be made, the cause.
+func repeatIssues(t *testing.T, f *fixture) []store.Event {
+	t.Helper()
+	var entries []store.Event
+	for _, event := range events(t, f) {
+		if event.Stage == store.StageReviewing && event.CallID == 0 && event.Role == "" &&
+			strings.HasPrefix(event.Reason, "вызов reviewer, повтор ревью ") {
+			entries = append(entries, event)
+		}
+	}
+	return entries
+}
+
+// reviewWithoutAVerdict opens the pull request on A, runs the developer and lets the first call
+// of the reviewer end stopped without a verdict, as on the stand: the attempt stands in the
+// reviewing with the entry about the call and one repeat spent.
+func reviewWithoutAVerdict(f *fixture) Result {
+	f.t.Helper()
+	f.openPull(headA)
+	f.step()
+	unconfirmed := f.step()
+	if unconfirmed.Stage != store.StageReviewing || !strings.Contains(unconfirmed.Reason,
+		unconfirmedReview+"в PR #7 нет комментария вердикта") ||
+		!strings.Contains(unconfirmed.Reason, fmt.Sprintf("повторов ревью потрачено 1 из %d", DefaultReworks)) {
+		f.t.Fatalf("Step() = %+v; want %s с записью о вызове reviewer без вердикта и одним потраченным повтором",
+			unconfirmed, store.StageReviewing)
+	}
+	if calls := f.rolesOfCommands(); len(calls) != 2 || calls[1] != runner.RoleReviewer ||
+		f.roles.calls[1].State != store.CallStopped {
+		f.t.Fatalf("вызовы = %q %+v; want developer и остановленный reviewer", calls, f.roles.calls)
+	}
+	return unconfirmed
+}
+
+func TestReviewRepeatIsJournaledWhenTheStepIssuesIt(t *testing.T) {
+	// Шаг, который выдаёт повтор, записывает его в журнал до вызова — «вызов reviewer, повтор
+	// ревью N из M» без вызова, так что запись не тратит повтор. Пока вызов идёт, причина
+	// попытки называет выданный повтор, а не прежний неподтверждённый вердикт.
+	f := newFixture(t, 0)
+	reviewWithoutAVerdict(f)
+	var during store.Attempt
+	f.roles.afterCall = func(call store.Call) {
+		f.roles.afterCall = nil
+		during = f.attemptNow()
+	}
+
+	repeated := f.step()
+	issue := fmt.Sprintf("вызов reviewer, повтор ревью 2 из %d", DefaultReworks)
+	if repeated.Stage != store.StageReviewing || repeated.SHA != headA ||
+		!strings.Contains(repeated.Reason, fmt.Sprintf("повторов ревью потрачено 2 из %d", DefaultReworks)) {
+		t.Fatalf("Step() = %+v; want %s на %s со счётчиком 2 из %d", repeated, store.StageReviewing, headA, DefaultReworks)
+	}
+	if roles := f.rolesOfCommands(); len(roles) != 3 || roles[2] != runner.RoleReviewer ||
+		!strings.Contains(f.roles.commands[2].Message, "HEAD: "+headA) ||
+		!strings.Contains(f.roles.commands[1].Message, "HEAD: "+headA) {
+		t.Fatalf("роли = %q; want второй reviewer на том же HEAD %s", roles, headA)
+	}
+	if during.Stage != store.StageReviewing || during.Reason != issue {
+		t.Errorf("попытка во время повторного вызова = %+v; want %s с причиной %q", during, store.StageReviewing, issue)
+	}
+	all := events(t, f)
+	if len(all) != 5 || all[3].Stage != store.StageReviewing || all[3].Reason != issue || all[3].SHA != headA ||
+		all[3].CallID != 0 || all[3].Role != "" {
+		t.Errorf("журнал = %+v; want запись %q без вызова между записями о двух вызовах без вердикта", all, issue)
+	}
+	if entries := unconfirmedReviews(t, f); len(entries) != 2 {
+		t.Errorf("записей без подтверждённого вердикта = %d (%+v); want 2: запись о выдаче не тратит повтор",
+			len(entries), entries)
+	}
+	if issues := repeatIssues(t, f); len(issues) != 1 || issues[0].Reason != issue {
+		t.Errorf("записи выдачи = %+v; want одна %q", issues, issue)
+	}
+}
+
+func TestReviewRepeatNamesTheCauseWhenTheCallIsNotMade(t *testing.T) {
+	// Повтор выдать нельзя. Причина называет повтор и то, что помешало, — а не запись о
+	// неподтверждённом вердикте; нового вызова нет.
+	t.Run("executor refuses the call", func(t *testing.T) {
+		// У попытки есть вызов без подтверждённой остановки: исполнитель отказывает, и попытка
+		// идёт к человеку с причиной отказа.
+		f := newFixture(t, 0)
+		ctx := context.Background()
+		reviewWithoutAVerdict(f)
+		if _, err := f.st.TakeSlot(ctx, f.attempt.ID, 1); err != nil {
+			t.Fatalf("TakeSlot() error = %v", err)
+		}
+		f.roles.refuse = fmt.Errorf("попытка %d: %w: остановка вызова %d не подтверждена", f.attempt.ID, store.ErrCallActive,
+			f.roles.calls[1].ID)
+
+		result := f.step()
+		if result.Stage != store.StageNeedsHuman || result.SHA != headA ||
+			!strings.HasPrefix(result.Reason, "вызов reviewer, повтор ревью 2 из "+fmt.Sprint(DefaultReworks)+" не выдан: ") ||
+			!strings.Contains(result.Reason, "остановка вызова") || strings.Contains(result.Reason, unconfirmedReview) {
+			t.Fatalf("Step() = %+v; want %s на %s с причиной повторного вызова, который не выдан",
+				result, store.StageNeedsHuman, headA)
+		}
+		if len(f.roles.calls) != 2 || len(f.gh.labels) != 1 {
+			t.Errorf("вызовов %d, метки %v; want 2 вызова и %s: повтор не выдан, попытка у человека",
+				len(f.roles.calls), f.gh.labels, store.LabelNeedsHuman)
+		}
+	})
+
+	t.Run("call fails", func(t *testing.T) {
+		// Вызов не удался по другой причине: шаг возвращает её, попытка остаётся в reviewing, и
+		// причина попытки называет повтор и сбой. Когда исполнитель снова принимает вызовы,
+		// следующий шаг выдаёт повтор.
+		const failure = "исполнитель не ответил: соединение отклонено"
+		f := newFixture(t, 0)
+		reviewWithoutAVerdict(f)
+		f.roles.refuse = errors.New(failure)
+
+		if _, err := f.d.Step(context.Background(), f.task.ID); err == nil || !strings.Contains(err.Error(), failure) {
+			t.Fatalf("Step() error = %v; want сбой вызова %q", err, failure)
+		}
+		want := "вызов reviewer, повтор ревью 2 из " + fmt.Sprint(DefaultReworks) + " не выдан: " + failure
+		if got := f.attemptNow(); got.Stage != store.StageReviewing || got.SHA != headA || got.Reason != want {
+			t.Fatalf("попытка после сбоя = %+v; want %s на %s с причиной %q", got, store.StageReviewing, headA, want)
+		}
+		if len(f.roles.calls) != 2 || len(f.gh.labels) != 0 {
+			t.Errorf("вызовов %d, метки %v; want 2 вызова и ни одной метки: сбой шага не ведёт к человеку",
+				len(f.roles.calls), f.gh.labels)
+		}
+		issue := "вызов reviewer, повтор ревью 2 из " + fmt.Sprint(DefaultReworks)
+		if issues := repeatIssues(t, f); len(issues) != 2 || issues[0].Reason != issue || issues[1].Reason != want {
+			t.Errorf("записи выдачи = %+v; want %q и следом %q", issues, issue, want)
+		}
+
+		f.roles.refuse = nil
+		repeated := f.step()
+		if repeated.Stage != store.StageReviewing || len(f.roles.calls) != 3 || f.roles.calls[2].Role != runner.RoleReviewer ||
+			!strings.Contains(f.roles.commands[len(f.roles.commands)-1].Message, "HEAD: "+headA) {
+			t.Fatalf("Step() после восстановления = %+v, вызовы %+v; want повтор на %s", repeated, f.roles.calls, headA)
+		}
+		all := events(t, f)
+		if last, before := all[len(all)-1], all[len(all)-2]; last.CallID != f.roles.calls[2].ID ||
+			!strings.HasPrefix(last.Reason, unconfirmedReview) || before.Reason != issue {
+			t.Errorf("журнал в конце = %+v; want запись выдачи %q перед записью о вызове %d",
+				all, issue, f.roles.calls[2].ID)
+		}
+	})
+}
+
 func TestRepeatReviewCallWithoutAnEntryIsCheckedBeforeAnotherReviewer(t *testing.T) {
 	// Повторный вызов reviewer завершился, а шаг не дошёл до записи о нём. Следующий шаг сверяет
 	// этот вызов — последний по записям вызовов, — а не прежний с записью, и не запускает третьего
