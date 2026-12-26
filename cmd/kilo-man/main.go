@@ -287,7 +287,10 @@ func runCheckSpec(args []string, stdout, stderr io.Writer) int {
 
 // runConnect checks the accepted revision of the spec and reads the prepared issue. With
 // --db and --policy it also registers the target project in the database: the policy is
-// read and checked before GitHub is asked, and the registration keeps the path of its file.
+// read and checked — together with the file of the defaults of the installation next to the
+// database — before GitHub is asked, and the registration keeps the path of its file. A
+// settings the project takes from the file of the defaults that lets the coordinator act alone
+// is said on stderr; the exit code does not change.
 func runConnect(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("connect", flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -329,7 +332,7 @@ func runConnect(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "Файл политики %s: %v\n", *policyFile, err)
 			return 1
 		}
-		loaded, err := policy.Load(path)
+		loaded, err := policy.Load(*db, path)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
@@ -340,6 +343,9 @@ func runConnect(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		settings = &loaded
+		for _, warning := range takenFromDefaults(loaded) {
+			fmt.Fprintln(stderr, warning)
+		}
 	}
 
 	client := githubClient()
@@ -369,6 +375,45 @@ func runConnect(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// endedWaits are the flags of the human that end a wait when they are off, with what the
+// project gets then; the flags of the agent hand an action over when they are on.
+var endedWaits = map[string]string{
+	policy.FlagPR:         "мерж после PASS и остальных проверок пройдёт без одобрения владельца",
+	policy.FlagProtected:  "изменения гейтов из списка gates КМ пропустит сам, любое другое завершит попытку",
+	policy.FlagCloseIssue: "issue задачи с подтверждённым результатом КМ закроет сам",
+	policy.FlagException:  "исключение задачи КМ завершит попытку без обращения к владельцу",
+}
+
+// takenOver is endedWaits for the flags of the agent.
+var takenOver = map[string]string{
+	policy.FlagAutomation:       "служба будет вести задачи ТП сама",
+	policy.FlagBranchAutoupdate: "ветку задачи после ухода рабочей ветки КМ обновит сам, без обращения к владельцу",
+}
+
+// takenFromDefaults names the settings the policy takes from the file of the defaults of the
+// installation with a value that hands an action over to the coordinator or ends a wait for the
+// human: the project did not choose them, and they let the coordinator act alone. connect
+// writes them about the project it registers, as «ТП example/tp-a: agent.automation = true из
+// файла умолчаний <путь> — служба будет вести задачи ТП сама».
+func takenFromDefaults(settings policy.Policy) []string {
+	var lines []string
+	for _, flag := range policy.HumanFlags {
+		if settings.WaitsForTheHuman(flag) || settings.Source("human."+flag) != policy.SourceDefaults {
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("ТП %s: human.%s = false из файла умолчаний %s — %s",
+			settings.Repo, flag, settings.DefaultsPath, endedWaits[flag]))
+	}
+	for _, flag := range policy.AgentKeys {
+		if !settings.Agent[flag] || settings.Source("agent."+flag) != policy.SourceDefaults {
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("ТП %s: agent.%s = true из файла умолчаний %s — %s",
+			settings.Repo, flag, settings.DefaultsPath, takenOver[flag]))
+	}
+	return lines
 }
 
 // runReserve verifies the inputs of the assignment of the issue of the registered project and
@@ -812,9 +857,11 @@ func configurationFailed(ctx context.Context, stderr io.Writer, err error) int {
 	return 1
 }
 
-// configuration reads the policy of every registered project for the start of the service
-// and returns the policies in the order of the projects. The first policy that cannot be
-// read or cannot be used is the error, with the project, the path and the cause.
+// configuration reads the policy of every registered project — each together with the file of
+// the defaults of the installation, as every reader of a policy does — for the start of the
+// service and returns the policies in the order of the projects. The first policy or file of
+// the defaults that cannot be read or cannot be used is the error, with the project, the path
+// and the cause.
 func configuration(ctx context.Context, st *store.Store) ([]policy.Policy, error) {
 	projects, err := st.Projects(ctx)
 	if err != nil {
@@ -822,7 +869,7 @@ func configuration(ctx context.Context, st *store.Store) ([]policy.Policy, error
 	}
 	policies := make([]policy.Policy, 0, len(projects))
 	for _, project := range projects {
-		loaded, err := policyOf(project)
+		loaded, err := policyOf(st, project)
 		if err != nil {
 			return nil, fmt.Errorf("ТП %s: %w", project.Name, err)
 		}
@@ -1372,10 +1419,11 @@ func substitution(pol *policy.Policy, flag, given, wanted string) error {
 	return fmt.Errorf("аргумент %s %q расходится с политикой ТП %s: в %s задано %q", flag, given, pol.Repo, pol.Path, wanted)
 }
 
-// policyOf reads the policy of the registered project and checks that it still names the
+// policyOf reads the policy of the registered project — together with the file of the defaults
+// of the installation next to the database at st — and checks that it still names the
 // registered repository.
-func policyOf(project store.Project) (policy.Policy, error) {
-	return policy.LoadRegistered(project.PolicyPath, project.Name)
+func policyOf(st *store.Store, project store.Project) (policy.Policy, error) {
+	return policy.LoadRegistered(st.Path(), project.PolicyPath, project.Name)
 }
 
 // retryPause is how long the commands of the dispatcher wait before they repeat an action of an
@@ -1397,12 +1445,14 @@ func gateRuleOf(settings *policy.Policy) *dispatch.GateRule {
 	return nil
 }
 
-// projectOf returns the policy of the registered project the task belongs to, or nil for an
-// installation without a single registered project: its commands take the trusted
-// parameters from the arguments as in M1. In an installation with registered projects a task
-// of a repository that is not registered gets no policy — the mode without a policy is
-// reserved for the installation without registered projects — and a policy that cannot be
-// read or cannot be used blocks the action. Both are errors that name the cause.
+// projectOf returns the policy of the registered project the task belongs to — read together
+// with the file of the defaults of the installation, as every reader of a policy reads it —, or
+// nil for an installation without a single registered project: its commands take the trusted
+// parameters from the arguments as in M1 and read neither file. In an installation with
+// registered projects a task of a repository that is not registered gets no policy — the mode
+// without a policy is reserved for the installation without registered projects —, and a policy
+// or a file of the defaults that cannot be read or cannot be used blocks the action. Both are
+// errors that name the cause.
 func projectOf(ctx context.Context, st *store.Store, taskID int64) (*policy.Policy, error) {
 	projects, err := st.Projects(ctx)
 	if err != nil {
@@ -1419,7 +1469,7 @@ func projectOf(ctx context.Context, st *store.Store, taskID int64) (*policy.Poli
 		if project.RepoID != task.RepoID {
 			continue
 		}
-		loaded, err := policyOf(project)
+		loaded, err := policyOf(st, project)
 		if err != nil {
 			return nil, err
 		}

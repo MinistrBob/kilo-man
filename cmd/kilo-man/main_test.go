@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1756,7 +1758,7 @@ func TestConnectRegistersTheProjectWithItsPolicy(t *testing.T) {
 		name, content, want string
 	}{
 		{"another project", withPolicy(`"repo": "example/tp"`, `"repo": "example/other"`), "относится к ТП example/other"},
-		{"unknown key", withPolicy(`"repo"`, `"label": "status:ready", "repo"`), `неизвестный ключ "label"`},
+		{"unknown key", withPolicy(`"repo"`, `"lable": "status:ready", "repo"`), `неизвестный ключ "lable"`},
 		{"wrong type", withPolicy(`"repo"`, `"automation": "no", "repo"`), "ключ automation: ожидается логическое значение"},
 		{"unimplemented function", withPolicy(`"repo"`, `"automation": true, "repo"`), "фоновая выдача включается ключом agent.automation"},
 		{"check of an application while their observation is off",
@@ -2168,7 +2170,7 @@ func TestPolicyThatCannotBeUsedBlocksTheNewActionsOfTheProject(t *testing.T) {
 	for _, tc := range []struct {
 		name, content, want string
 	}{
-		{"unknown key", withPolicy(`"repo"`, `"label": "status:ready", "repo"`), `неизвестный ключ "label"`},
+		{"unknown key", withPolicy(`"repo"`, `"lable": "status:ready", "repo"`), `неизвестный ключ "lable"`},
 		{"wrong type", withPolicy(`"repo"`, `"automation": "no", "repo"`), "ключ automation: ожидается логическое значение"},
 		{"unimplemented function", withPolicy(`"repo"`, `"human": {"spec": false}, "repo"`),
 			"ключ human.spec: собственное решение КМ"},
@@ -2284,6 +2286,337 @@ func TestCoordinatorDoesNotStartOnAConfigurationError(t *testing.T) {
 	}
 	if said := service.stderr.String(); strings.Contains(said, "Конфигурация") {
 		t.Errorf("stderr = %q; want только строки сверки", said)
+	}
+}
+
+// defaultsOfTheInstallation is the file of the defaults of change 003, section 2.
+const defaultsOfTheInstallation = `{
+	"human": {"pr": false},
+	"agent": {"automation": true},
+	"app_checks": false,
+	"label": "status:ready",
+	"merge_method": "squash",
+	"interval": "30s",
+	"model": "provider/model",
+	"worktrees": "/work"
+}`
+
+// defaultsOf writes the content as the file of the defaults of the installation next to the
+// database at db and returns the path of the file.
+func defaultsOf(t *testing.T, db, content string) string {
+	t.Helper()
+	path := policy.DefaultsPath(db)
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// sha256Of is the version of a file of the settings: the SHA-256 of its bytes.
+func sha256Of(content string) string {
+	sum := sha256.Sum256([]byte(content))
+	return hex.EncodeToString(sum[:])
+}
+
+// TestConnectReadsTheDefaultsWithThePolicy covers change 003 for connect: the command reads the
+// policy together with the file of the defaults of the installation next to the database, the
+// answer carries the path and the version of the file next to the version of the policy, and
+// the settings the project takes from the file that let the coordinator act alone are said on
+// stderr without changing the exit code. A file that cannot be used stops the connection before
+// GitHub is asked, with its path and its cause.
+func TestConnectReadsTheDefaultsWithThePolicy(t *testing.T) {
+	const repository = `{"id":123,"node_id":"R_kgDOB","full_name":"example/tp"}`
+	const issue = `{"id":456,"node_id":"I_kwD","number":7,"title":"M2-01","body":"Подключить","html_url":"https://github.com/example/tp/issues/7"}`
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if strings.HasSuffix(r.URL.Path, "/issues/7") {
+			io.WriteString(w, issue)
+			return
+		}
+		io.WriteString(w, repository)
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	root := t.TempDir()
+	repo, _ := projectClone(t, root)
+	if err := os.MkdirAll(filepath.Join(repo, "docs"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "docs", "spec.md"), []byte("# ТЗ\n\nПервая версия.\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, repo, "add", "--all")
+	gitFixture(t, repo, "commit", "--quiet", "-m", "accepted spec")
+	accepted := gitFixture(t, repo, "rev-parse", "HEAD")
+	policyPath, db := filepath.Join(root, "policy.json"), filepath.Join(root, "km.sqlite")
+	connect := func(content string) (int, map[string]json.RawMessage, string, string) {
+		t.Helper()
+		if err := os.WriteFile(policyPath, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"connect", "--repo", repo, "--path", "docs/spec.md", "--ref", accepted, "--accepted", accepted,
+			"--github", "example/tp", "--issue", "7", "--db", db, "--policy", policyPath}, &stdout, &stderr)
+		var answer map[string]json.RawMessage
+		if code == 0 {
+			if err := json.Unmarshal(stdout.Bytes(), &answer); err != nil {
+				t.Fatalf("connect() = %d, stdout = %q: %v", code, stdout.String(), err)
+			}
+		}
+		return code, answer, stdout.String(), stderr.String()
+	}
+	// readPolicy is the policy of the answer with the keys it was printed with.
+	readPolicy := func(answer map[string]json.RawMessage) (policy.Policy, map[string]json.RawMessage) {
+		t.Helper()
+		var read policy.Policy
+		printed := map[string]json.RawMessage{}
+		if err := json.Unmarshal(answer["policy"], &read); err != nil {
+			t.Fatalf("policy = %s: %v", answer["policy"], err)
+		}
+		if err := json.Unmarshal(answer["policy"], &printed); err != nil {
+			t.Fatalf("policy = %s: %v", answer["policy"], err)
+		}
+		return read, printed
+	}
+
+	// Без файла умолчаний: действуют вшитые значения, а ответ несёт путь к файлу и его версию —
+	// у отсутствующего файла она та же, что у файла {}.
+	code, answer, out, errs := connect(policyOfTheProject)
+	if code != 0 || errs != "" || answer == nil {
+		t.Fatalf("connect() без файла умолчаний = %d, stdout = %q, stderr = %q; want успех без предупреждений", code, out, errs)
+	}
+	read, printed := readPolicy(answer)
+	for _, key := range []string{"version", "defaults_path", "defaults_version"} {
+		if _, named := printed[key]; !named {
+			t.Errorf("в ответе нет policy.%s: %s", key, answer["policy"])
+		}
+	}
+	if read.DefaultsPath != policy.DefaultsPath(db) || read.DefaultsVersion != sha256Of("{}") || read.Model != "" ||
+		read.Label != "status:ready" || read.MergeMethod != "merge" || read.Interval != 30*time.Second || read.LeadsByItself() {
+		t.Errorf("policy без файла умолчаний = %+v; want путь %s, версия файла {} и вшитые значения",
+			read, policy.DefaultsPath(db))
+	}
+
+	// Файл умолчаний раздела 2 рядом с базой: ТП без перекрытий берёт значения из файла, ответ
+	// несёт версию файла, а настройки, отдавшие действие КМ, названы в stderr; код выхода прежний.
+	path := defaultsOf(t, db, defaultsOfTheInstallation)
+	code, answer, out, errs = connect(policyOfTheProject)
+	want := fmt.Sprintf("ТП example/tp: human.pr = false из файла умолчаний %s — мерж после PASS и остальных проверок "+
+		"пройдёт без одобрения владельца\nТП example/tp: agent.automation = true из файла умолчаний %s — "+
+		"служба будет вести задачи ТП сама\n", path, path)
+	if code != 0 || errs != want {
+		t.Errorf("connect() с файлом умолчаний = %d, stderr = %q; want 0 и предупреждения %q", code, errs, want)
+	}
+	if read, _ = readPolicy(answer); read.DefaultsVersion != sha256Of(defaultsOfTheInstallation) ||
+		!read.LeadsByItself() || read.WaitsForTheHuman(policy.FlagPR) || read.MergeMethod != "squash" ||
+		read.Model != "provider/model" {
+		t.Errorf("policy над файлом умолчаний = %+v; want версия файла и значения умолчаний", read)
+	}
+
+	// Политика называет свои значения: перекрытие — не ошибка, и предупреждать не о чем.
+	over := withPolicy(`"repo"`, `"human": {"pr": true}, "agent": {"automation": false}, "repo"`)
+	code, answer, out, errs = connect(over)
+	if read, _ = readPolicy(answer); code != 0 || errs != "" || read.WaitsForTheHuman(policy.FlagPR) != true ||
+		read.LeadsByItself() {
+		t.Errorf("connect() с перекрытиями = %d, stderr = %q, политика = %+v; want успех без предупреждений и значения политики",
+			code, errs, read)
+	}
+
+	// Файл, который нельзя использовать, останавливает подключение до GitHub с путём и причиной:
+	// вшитые значения молча не подставляются.
+	defaultsOf(t, db, `{"human": {"pr": false}, "lable": "status:ready"}`)
+	calls = 0
+	cause := fmt.Sprintf("умолчания %s: недействительны: неизвестный ключ %q", policy.DefaultsPath(db), "lable")
+	code, answer, out, errs = connect(policyOfTheProject)
+	if code != 1 || out != "" || answer != nil || !strings.Contains(errs, cause) || calls != 0 {
+		t.Errorf("connect() с опечаткой в умолчаниях = %d, stdout = %q, stderr = %q, GitHub calls = %d; "+
+			"want 1 с причиной %q до GitHub", code, out, errs, calls, cause)
+	}
+}
+
+// TestTheDefaultsThatCannotBeUsedRefuseTheCommandsOfTheProject covers change 003, section 6.1:
+// a file of the defaults that cannot be used — or cannot be read — blocks the new actions of
+// every registered project of the installation with its path and its cause, and the built-in
+// values do not step in. run, dispatch, admit, merge and reserve answer 1 before anything is
+// touched and neither service starts; a corrected file lifts the refusal for the next command.
+func TestTheDefaultsThatCannotBeUsedRefuseTheCommandsOfTheProject(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusNotFound)
+		io.WriteString(w, `{"message":"Not Found"}`)
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	root := t.TempDir()
+	db, task, _ := registeredProject(t, root, policyOfTheProject)
+	command := func(name string, args ...string) (int, string, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		code := run(append([]string{name, "--db", db, "--task", strconv.FormatInt(task, 10)}, args...), &stdout, &stderr)
+		return code, stdout.String(), stderr.String()
+	}
+	taskArgs := []string{"--repo", "tp", "--worktree", filepath.Join(root, "issue-11"), "--branch", "feature/11"}
+	ofTheTask := func(extra ...string) []string { return append(append([]string(nil), taskArgs...), extra...) }
+	actions := []struct {
+		name string
+		args []string
+	}{
+		{"run", ofTheTask("--role", "developer", "--model", "provider/model", "--message", "Выполни issue")},
+		{"dispatch", ofTheTask("--spec", "spec", "--model", "provider/model")},
+		{"admit", nil},
+		{"merge", nil},
+	}
+	path := defaultsOf(t, db, `{"lable": "status:ready"}`)
+	cause := fmt.Sprintf("умолчания %s: недействительны: неизвестный ключ %q", path, "lable")
+	before := attemptOf(t, db, task)
+	for _, action := range actions {
+		requests = 0
+		code, out, errs := command(action.name, action.args...)
+		if code != 1 || out != "" || !strings.Contains(errs, "Команда отклонена, состояние не изменено") ||
+			!strings.Contains(errs, cause) || requests != 0 {
+			t.Errorf("%s() = %d, stdout = %q, stderr = %q, GitHub = %d; want 1 с причиной %q до GitHub",
+				action.name, code, out, errs, requests, cause)
+		}
+	}
+	if after := attemptOf(t, db, task); after.Stage != before.Stage || after.Reason != before.Reason || after.SHA != before.SHA {
+		t.Errorf("попытка = %+v; want прежняя %+v", after, before)
+	}
+
+	// reserve отказывает так же — до обращения к GitHub.
+	reserveDB := reserveProject(t, t.TempDir(), policyWithAssignment)
+	reservePath := defaultsOf(t, reserveDB, `{"lable": "status:ready"}`)
+	var stdout, stderr bytes.Buffer
+	requests = 0
+	if code := run([]string{"reserve", "--db", reserveDB, "--project", "example/tp", "--issue", "7"}, &stdout, &stderr); code != 1 ||
+		stdout.Len() != 0 || !strings.Contains(stderr.String(), reservePath) ||
+		!strings.Contains(stderr.String(), `неизвестный ключ "lable"`) || requests != 0 {
+		t.Errorf("reserve() = %d, stdout = %q, stderr = %q, GitHub = %d; want 1 с путём умолчаний и причиной",
+			code, stdout.String(), stderr.String(), requests)
+	}
+
+	// Ни одна служба не запускается: конфигурацию проверяют первой.
+	var coordinator syncBuffer
+	if code := serveCoordinator(context.Background(), db, 10*time.Millisecond, &executorFlags{}, &coordinator); code != 1 ||
+		!strings.Contains(coordinator.String(), "Конфигурация недействительна, служба не запущена: ТП example/tp: "+cause) {
+		t.Errorf("coordinator() = %d, stderr = %q; want 1 с причиной умолчаний", code, coordinator.String())
+	}
+	var leader syncBuffer
+	lead := leadFlags{project: "example/tp", worktrees: t.TempDir(), model: "provider/model", method: github.MergeCommit,
+		slots: 1, timeout: time.Minute}
+	if code := serveLead(context.Background(), db, 10*time.Millisecond, &executorFlags{}, lead, &leader); code != 1 ||
+		!strings.Contains(leader.String(), "Конфигурация недействительна, служба не запущена: ТП example/tp: "+cause) {
+		t.Errorf("coordinator --lead = %d, stderr = %q; want 1 с причиной умолчаний", code, leader.String())
+	}
+
+	// Файл, который нельзя прочитать, отказывает так же; исправленный файл снимает отказ.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0755); err != nil {
+		t.Fatal(err)
+	}
+	unavailable := fmt.Sprintf("умолчания %s: недоступны: ", path)
+	if code, out, errs := command("admit"); code != 1 || out != "" || !strings.Contains(errs, unavailable) {
+		t.Errorf("admit() с нечитаемыми умолчаниями = %d, stdout = %q, stderr = %q; want 1 с причиной %q",
+			code, out, errs, unavailable)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	defaultsOf(t, db, "{}")
+	if code, out, errs := command("admit"); code != 0 || !strings.Contains(out, "pull request задачи ещё не найден") {
+		t.Errorf("admit() с исправленными умолчаниями = %d, stdout = %q, stderr = %q; want команда выполнена", code, out, errs)
+	}
+}
+
+// TestACommandTakesThePolicyOverTheDefaults covers change 003, section 3.3, for the commands:
+// a policy that lists a check of an application without the key app_checks is refused while
+// nobody turns the key on, is valid once the file of the defaults of the installation turns it
+// on, and is refused again when the policy names the key off over the file: the policy is
+// checked by the effective values.
+func TestACommandTakesThePolicyOverTheDefaults(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		io.WriteString(w, `{"message":"Not Found"}`)
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	root := t.TempDir()
+	guarded := withPolicy(`"name": "check"}]`,
+		`"name": "check"}, {"source": "github-app", "name": "GitGuardian", "app": "gitguardian"}]`)
+	db, task, policyPath := registeredProject(t, root, guarded)
+	admit := func() (int, string, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"admit", "--db", db, "--task", strconv.FormatInt(task, 10)}, &stdout, &stderr)
+		return code, stdout.String(), stderr.String()
+	}
+	refusal := "Команда отклонена, состояние не изменено: политика " + policyPath +
+		": недействительна: ключ app_checks: учёт проверок приложений выключен"
+	if code, out, errs := admit(); code != 1 || out != "" || !strings.Contains(errs, refusal) {
+		t.Errorf("admit() без файла умолчаний = %d, stdout = %q, stderr = %q; want 1 с причиной политики", code, out, errs)
+	}
+	defaultsOf(t, db, `{"app_checks": true}`)
+	if code, out, errs := admit(); code != 0 || !strings.Contains(out, "pull request задачи ещё не найден") {
+		t.Errorf("admit() над файлом с app_checks = %d, stdout = %q, stderr = %q; want команда выполнена", code, out, errs)
+	}
+	if err := os.WriteFile(policyPath, []byte(strings.Replace(guarded, `"repo"`, `"app_checks": false, "repo"`, 1)), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errs := admit(); code != 1 || out != "" || !strings.Contains(errs, refusal) {
+		t.Errorf("admit() с app_checks = false в политике = %d, stdout = %q, stderr = %q; want 1: политика старше файла",
+			code, out, errs)
+	}
+}
+
+// TestAnInstallationWithoutRegisteredProjectsDoesNotReadTheDefaults covers change 003, section
+// 5.2: the file of the defaults is read with the policy of a registered project and at no other
+// moment. In an installation without a registered project a file that would refuse every action
+// of the commands changes nothing: the commands take the trusted parameters from the arguments
+// as in M1, confirm reads the calls alone, and the service coordinator starts as before.
+func TestAnInstallationWithoutRegisteredProjectsDoesNotReadTheDefaults(t *testing.T) {
+	db, reserved := reservedTask(t)
+	defaultsOf(t, db, `{"lable": "status:ready"}`)
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	if settings, err := projectOf(context.Background(), st, reserved.Task.ID); err != nil || settings != nil {
+		t.Errorf("projectOf() = %+v, %v; want ни политики, ни чтения умолчаний", settings, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"confirm", "--db", db, "--task", strconv.FormatInt(reserved.Task.ID, 10)}, &stdout, &stderr); code != 0 ||
+		!strings.Contains(stdout.String(), "у задачи нет вызова с неподтверждённой остановкой") || stderr.Len() != 0 {
+		t.Errorf("confirm() = %d, stdout = %q, stderr = %q; want ответ без чтения умолчаний", code, stdout.String(), stderr.String())
+	}
+	// The service coordinator starts as in M1: without a registered project there is no policy to read the defaults with.
+	st, err = store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	unconfirmed(t, st, reserved.Attempt.ID, "остановка не подтверждена")
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	service := startService(func(stderr *syncBuffer) int {
+		return serveCoordinator(ctx, db, time.Nanosecond, &executorFlags{}, stderr)
+	})
+	awaitText(t, service.stderr, "вызов 1: ")
+	if code := service.stop(t, cancel); code != 0 {
+		t.Errorf("coordinator() завершился с кодом %d; want 0 после отмены", code)
+	}
+	if said := service.stderr.String(); strings.Contains(said, "умолчания") || strings.Contains(said, "Конфигурация") {
+		t.Errorf("stderr = %q; want строки сверки без чтения умолчаний", said)
 	}
 }
 
