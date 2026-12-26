@@ -1,5 +1,9 @@
 // Package policy loads the settings of a target project that live outside the working copy
-// of the roles, checks them and names their version.
+// of the roles, checks them and names their versions. The settings of the application — the
+// flags of the human and of the agent, the observation of the applications, the label, the
+// pause and the rest of the closed list of change 003 — come from three sources: the policy of
+// the project, the file of the defaults of the installation and the values built into the
+// program. The effective value of a key is the first one found in that order.
 package policy
 
 import (
@@ -9,10 +13,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 )
@@ -26,6 +32,37 @@ var ErrUnavailable = errors.New("недоступна")
 // application that is listed while their observation is off, or a function that is not
 // implemented yet.
 var ErrInvalid = errors.New("недействительна")
+
+// ErrDefaultsUnavailable means the file of the defaults of the installation cannot be read.
+var ErrDefaultsUnavailable = errors.New("недоступны")
+
+// ErrDefaultsInvalid means the file of the defaults of the installation cannot be used as it is
+// written: an unknown key — every key of the policy of a target project is unknown here —, a
+// value of the wrong type or a value that breaks a rule the settings share with the policy. The
+// built-in values do not step in for such a file: a typo must not change the mode of the projects
+// in silence.
+var ErrDefaultsInvalid = errors.New("недействительны")
+
+// Built-in values of the settings of the application (change 003, section 1): they act when
+// neither the policy of the project nor the file of the defaults names the key. The model has
+// no built-in value: a role is called only when a file names one.
+const (
+	DefaultLabel       = "status:ready"
+	DefaultMergeMethod = github.MergeCommit
+	DefaultInterval    = 30 * time.Second
+	DefaultWorktrees   = "/work"
+)
+
+// defaultsFile is the name of the file of the defaults of the installation, in the directory of
+// the database of the coordinator.
+const defaultsFile = "defaults.json"
+
+// DefaultsPath returns the path of the file of the defaults of the installation the database at
+// db belongs to: defaults.json next to the database. There is no flag and no variable of the
+// environment for it: every command that reads a policy knows its database.
+func DefaultsPath(db string) string {
+	return filepath.Join(filepath.Dir(db), defaultsFile)
+}
 
 // sources are the sources of the required checks the adapter of GitHub observes: the jobs of
 // GitHub Actions and the checks of third-party applications, their check runs and commit
@@ -60,8 +97,8 @@ const (
 	FlagCloseIssue = "close_issue"
 )
 
-// decided are the flags whose decision by the coordinator is implemented: the policy may turn
-// them off. By every other flag the file refuses the value off.
+// decided are the flags whose decision by the coordinator is implemented: both files may turn
+// them off. By every other flag every file refuses the value off.
 var decided = []string{FlagException, FlagPR, FlagProtected, FlagCloseIssue}
 
 // Protected are the gates of a target project: the paths a pull request may never change on
@@ -89,12 +126,24 @@ const FlagAutomation = "automation"
 // coordinator do the same or ends the attempt.
 const FlagBranchAutoupdate = "branch_autoupdate"
 
-// keys are the keys of the file of the policy. initiators, spec, owner, admins and gates are
-// optional: without them the commands of M1 work as before, the assignment of an issue refuses
-// with the cause, no answer of the discussion decides a wait for the human, and the coordinator
-// lets through no change of the gates.
-var keys = []string{"admins", "agent", "automation", "app_checks", "gates", "human", "initiators", "owner", "repo",
-	"branches", "checks", "paths", "reviewer", "spec"}
+// settingKeys are the keys of the settings of the application: the closed list of change 003,
+// section 1 — a parameter with a value that suits any target project. The policy of the project
+// and the file of the defaults of the installation name them the same way, and one code reads
+// them from both: settingsOf. Every one is optional in both files.
+var settingKeys = []string{"agent", "app_checks", "human", "interval", "label", "merge_method", "model", "worktrees"}
+
+// projectKeys are the keys only the policy of a target project names: their value needs the
+// knowledge of the project — its repository, branches, checks, paths, people and accepted spec —,
+// so in the file of the defaults of the installation they are unknown keys. initiators, spec,
+// owner, admins and gates are optional: without them the commands of M1 work as before, the
+// assignment of an issue refuses with the cause, no answer of the discussion decides a wait for
+// the human, and the coordinator lets through no change of the gates.
+var projectKeys = []string{"admins", "automation", "branches", "checks", "gates", "initiators", "owner", "paths",
+	"repo", "reviewer", "spec"}
+
+// keys are the keys of the file of the policy: the settings of the application and the keys of
+// the project.
+var keys = append(slices.Clone(settingKeys), projectKeys...)
 
 // Check is one required check of the target project with its source and, for a check of an
 // application, the application it is bound to. It is what the adapter of GitHub matches,
@@ -102,35 +151,69 @@ var keys = []string{"admins", "agent", "automation", "app_checks", "gates", "hum
 // names them.
 type Check = github.Required
 
+// Source says where the effective value of a setting of the application comes from: the policy
+// of the project, the file of the defaults of the installation, or the program — the value built
+// into it.
+type Source string
+
+// The sources of an effective value, in the order they are looked for.
+const (
+	SourcePolicy   Source = "policy"
+	SourceDefaults Source = "defaults"
+	SourceBuiltIn  Source = "built-in"
+)
+
 // Policy is one version of the settings of a target project. Version is the SHA-256 of the
-// bytes of the file: two files with the same settings have the same version, and a decision
-// taken under the policy names it. Human holds every flag of HumanFlags. AppChecks tells
-// whether the checks of the applications of the list are observed: off unless the key
-// app_checks turns them on. Initiators are the accounts of GitHub whose issue the assignment
-// takes, and Spec the accepted revision of the spec; both are nil unless their key is set.
-// Owner is the account of GitHub of the owner of the project and Admins the accounts of its
-// administrators: they are the ones whose answer decides a wait for the human; both are empty
-// unless their key is set, and then nobody decides. Gates are the changes of the gates the
-// coordinator lets through by itself while human.protected is off — it rejects every other
-// change of the gates —; they are empty unless the key is set.
+// bytes of the file of the policy: two files with the same settings have the same version, and
+// a decision taken under the policy names it. DefaultsPath and DefaultsVersion name the file of
+// the defaults of the installation the settings of the application were read with and its
+// version, the SHA-256 of the bytes of that file — of {} when there is none.
+//
+// The settings of the application hold their effective values: the one the policy names, else
+// the one the file of the defaults names, else the value built into the program — for human and
+// agent flag by flag. Source says where each of them comes from. Human holds every flag of
+// HumanFlags, and Agent the flags one of the files names. AppChecks tells whether the checks of
+// the applications of the list are observed: off until a file turns them on. Label is the label
+// of the ready issues, MergeMethod the method of the merge, Interval the pause between two
+// rounds of the service and Worktrees the directory the worktrees of the tasks are made in; Model
+// is the model of the roles, empty until a file names one.
+//
+// Initiators are the accounts of GitHub whose issue the assignment takes, and Spec the accepted
+// revision of the spec; both are nil unless the key of the policy is set. Owner is the account of
+// GitHub of the owner of the project and Admins the accounts of its administrators: they are the
+// ones whose answer decides a wait for the human; both are empty unless their key is set, and
+// then nobody decides. Gates are the changes of the gates the coordinator lets through by itself
+// while human.protected is off — it rejects every other change of the gates —; they are empty
+// unless the key is set.
 type Policy struct {
-	Path       string          `json:"path"`
-	Version    string          `json:"version"`
-	Repo       string          `json:"repo"`
-	Working    string          `json:"working_branch"`
-	Release    string          `json:"release_branch"`
-	Checks     []Check         `json:"checks"`
-	Paths      []string        `json:"paths"`
-	Gates      []string        `json:"gates,omitempty"`
-	Reviewer   string          `json:"reviewer"`
-	Automation bool            `json:"automation"`
-	AppChecks  bool            `json:"app_checks"`
-	Human      map[string]bool `json:"human"`
-	Agent      map[string]bool `json:"agent"`
-	Initiators []string        `json:"initiators,omitempty"`
-	Spec       *Spec           `json:"spec,omitempty"`
-	Owner      string          `json:"owner,omitempty"`
-	Admins     []string        `json:"admins,omitempty"`
+	Path            string          `json:"path"`
+	Version         string          `json:"version"`
+	DefaultsPath    string          `json:"defaults_path"`
+	DefaultsVersion string          `json:"defaults_version"`
+	Repo            string          `json:"repo"`
+	Working         string          `json:"working_branch"`
+	Release         string          `json:"release_branch"`
+	Checks          []Check         `json:"checks"`
+	Paths           []string        `json:"paths"`
+	Gates           []string        `json:"gates,omitempty"`
+	Reviewer        string          `json:"reviewer"`
+	Automation      bool            `json:"automation"`
+	AppChecks       bool            `json:"app_checks"`
+	Human           map[string]bool `json:"human"`
+	Agent           map[string]bool `json:"agent"`
+	Label           string          `json:"label"`
+	MergeMethod     string          `json:"merge_method"`
+	Interval        time.Duration   `json:"interval"`
+	Model           string          `json:"model"`
+	Worktrees       string          `json:"worktrees"`
+	Initiators      []string        `json:"initiators,omitempty"`
+	Spec            *Spec           `json:"spec,omitempty"`
+	Owner           string          `json:"owner,omitempty"`
+	Admins          []string        `json:"admins,omitempty"`
+
+	// from says, by the dotted name of a setting of the application, which file gave it its
+	// effective value.
+	from map[string]Source
 }
 
 // Spec is the accepted revision of the spec of the target project: the four parameters of
@@ -144,31 +227,38 @@ type Spec struct {
 	Accepted string `json:"accepted"`
 }
 
-// Load reads the policy at path, checks it and returns it with its version. A file that
-// cannot be read is ErrUnavailable; an unknown key, a value of the wrong type, a missing
+// Load reads the policy at path together with the file of the defaults of the installation —
+// defaults.json in the directory of the database at db —, checks both by the same rules and
+// returns the policy with the effective values and its version. A file that cannot be read is
+// ErrUnavailable or ErrDefaultsUnavailable; an unknown key, a value of the wrong type, a missing
 // required setting, a check of an unknown source, a check of an application listed while the
-// key app_checks is off and a function that is not implemented yet are ErrInvalid. Every
-// error names the path and the cause.
-func Load(path string) (Policy, error) {
+// effective key app_checks is off and a function that is not implemented yet are ErrInvalid, and
+// the same in the file of the defaults is ErrDefaultsInvalid. Every error names the file and the
+// cause. A file of the defaults that is not there is no error: the built-in values act.
+func Load(db, path string) (Policy, error) {
 	content, err := os.ReadFile(path)
 	if err != nil {
 		return Policy{}, fmt.Errorf("политика %s: %w: %v", path, ErrUnavailable, err)
 	}
-	loaded, err := parse(path, content)
+	def, err := readDefaults(DefaultsPath(db))
 	if err != nil {
 		return Policy{}, err
 	}
-	sum := sha256.Sum256(content)
-	loaded.Version = hex.EncodeToString(sum[:])
+	loaded, err := parse(path, content, def)
+	if err != nil {
+		return Policy{}, fmt.Errorf("политика %s: %w: %v", path, ErrInvalid, err)
+	}
+	loaded.Version = versionOf(content)
 	return loaded, nil
 }
 
-// LoadRegistered reads the policy of the registered project at path and checks that it still
-// names the repository registered under the name owner/name: the registration and the policy
-// belong together, and a file that was replaced by the policy of another project does not
-// govern the actions of this one.
-func LoadRegistered(path, name string) (Policy, error) {
-	loaded, err := Load(path)
+// LoadRegistered reads the policy of the registered project at path — together with the file of
+// the defaults next to the database at db, as Load does — and checks that it still names the
+// repository registered under the name owner/name: the registration and the policy belong
+// together, and a file that was replaced by the policy of another project does not govern the
+// actions of this one.
+func LoadRegistered(db, path, name string) (Policy, error) {
+	loaded, err := Load(db, path)
 	if err != nil {
 		return Policy{}, err
 	}
@@ -177,6 +267,16 @@ func LoadRegistered(path, name string) (Policy, error) {
 			loaded.Path, loaded.Repo, name)
 	}
 	return loaded, nil
+}
+
+// Source says where the effective value of the setting comes from, by its dotted name — human.pr,
+// agent.automation, label and so on. A setting neither file names is built in, and so is every
+// setting of a value built without the files.
+func (p Policy) Source(setting string) Source {
+	if from, named := p.from[setting]; named {
+		return from
+	}
+	return SourceBuiltIn
 }
 
 // CheckNames returns the names of the required checks in the order of the policy.
@@ -207,9 +307,8 @@ func (p Policy) Decides(login string) bool {
 }
 
 // WaitsForTheHuman reports whether the flag of the human is on: an attempt the flag is about
-// goes to the human and waits. A flag the policy does not name — the key human without it, or a
-// value built without the flags — is on, as it is in a file that omits it: omitted means the
-// human decides.
+// goes to the human and waits. A flag neither file names — the key human without it, or a value
+// built without the flags — is on: omitted means the human decides.
 func (p Policy) WaitsForTheHuman(flag string) bool {
 	if on, named := p.Human[flag]; named {
 		return on
@@ -237,117 +336,314 @@ func normalized(values []string) []string {
 	return out
 }
 
-// parse checks the content of the policy at path and returns it without its version.
-func parse(path string, content []byte) (Policy, error) {
+// settings are the settings of the application as one file names them: every key is optional,
+// so a scalar is a pointer that stays nil until the file names it, and the maps hold the flags
+// the file names alone.
+type settings struct {
+	Human       map[string]bool
+	Agent       map[string]bool
+	AppChecks   *bool
+	Label       *string
+	MergeMethod *string
+	Interval    *time.Duration
+	Model       *string
+	Worktrees   *string
+}
+
+// defaults is the file of the defaults of the installation as it was read: the settings it
+// names — none when the file is not there —, its path and its version.
+type defaults struct {
+	Path    string
+	Version string
+	settings
+}
+
+// readDefaults reads the file of the defaults of the installation at path. A file that is not
+// there is no error: it counts as the empty file {}, so the two give the projects the same values
+// and the same version of the defaults. A file that cannot be read is ErrDefaultsUnavailable,
+// and one that cannot be used is ErrDefaultsInvalid; both name the path and the cause, and the
+// built-in values do not step in.
+func readDefaults(path string) (defaults, error) {
+	content, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		content = []byte("{}")
+	} else if err != nil {
+		return defaults{}, fmt.Errorf("умолчания %s: %w: %v", path, ErrDefaultsUnavailable, err)
+	}
+	_, set, err := readSettings(content, settingKeys)
+	if err != nil {
+		return defaults{}, fmt.Errorf("умолчания %s: %w: %v", path, ErrDefaultsInvalid, err)
+	}
+	return defaults{Path: path, Version: versionOf(content), settings: set}, nil
+}
+
+// readSettings checks the content of a file of the settings — the policy of a project or the
+// defaults of an installation — whose keys must be among known, and returns it as an object with
+// the settings of the application it names. The cause of a file that cannot be used comes back
+// without the file: the reader of the file names it.
+func readSettings(content []byte, known []string) (map[string]json.RawMessage, settings, error) {
+	file, err := object(content)
+	if err != nil {
+		return nil, settings{}, err
+	}
+	for _, name := range sortedKeys(file) {
+		if !slices.Contains(known, name) {
+			return nil, settings{}, invalid("неизвестный ключ %q", name)
+		}
+	}
+	set, err := settingsOf(file)
+	if err != nil {
+		return nil, settings{}, err
+	}
+	return file, set, nil
+}
+
+// object reads the content of a file of the settings as an object with the keys. Content that
+// is not JSON, and JSON that is not an object, is refused with the type it turned out to be.
+func object(content []byte) (map[string]json.RawMessage, error) {
 	if text := bytes.TrimSpace(content); len(text) > 0 && text[0] != '{' {
-		return Policy{}, invalid(path, "ожидается объект с ключами настроек, получено %s", typeName(text))
+		return nil, invalid("ожидается объект с ключами настроек, получено %s", typeName(text))
 	}
 	var file map[string]json.RawMessage
 	if err := json.Unmarshal(content, &file); err != nil {
-		return Policy{}, invalid(path, "не удалось разобрать JSON: %v", err)
+		return nil, invalid("не удалось разобрать JSON: %v", err)
 	}
 	if file == nil {
-		return Policy{}, invalid(path, "ожидается объект с ключами настроек, получено null")
+		return nil, invalid("ожидается объект с ключами настроек, получено null")
 	}
-	for _, name := range sortedKeys(file) {
-		if !slices.Contains(keys, name) {
-			return Policy{}, invalid(path, "неизвестный ключ %q", name)
+	return file, nil
+}
+
+// settingsOf reads the settings of the application the file names. The policy of the project and
+// the file of the defaults of the installation are read here alike: the keys, the types and the
+// rules are the same, and so is the cause when one of them is broken.
+func settingsOf(file map[string]json.RawMessage) (settings, error) {
+	set := settings{Human: map[string]bool{}, Agent: map[string]bool{}}
+	if raw, ok := file["human"]; ok {
+		if err := flagsOf(raw, set.Human); err != nil {
+			return settings{}, err
 		}
+	}
+	if raw, ok := file["agent"]; ok {
+		if err := agentOf(raw, set.Agent); err != nil {
+			return settings{}, err
+		}
+	}
+	if raw, ok := file["app_checks"]; ok {
+		set.AppChecks = new(bool)
+		if err := value("app_checks", raw, set.AppChecks); err != nil {
+			return settings{}, err
+		}
+	}
+	if raw, ok := file["label"]; ok {
+		read, err := stringOf("label", raw)
+		if err != nil {
+			return settings{}, err
+		}
+		if read == "" {
+			return settings{}, invalid("ключ label: укажите метку готовых issue")
+		}
+		set.Label = &read
+	}
+	if raw, ok := file["merge_method"]; ok {
+		read, err := stringOf("merge_method", raw)
+		if err != nil {
+			return settings{}, err
+		}
+		if !slices.Contains([]string{github.MergeCommit, github.MergeSquash, github.MergeRebase}, read) {
+			return settings{}, invalid("ключ merge_method: ожидается merge, squash или rebase, а в файле %q", read)
+		}
+		set.MergeMethod = &read
+	}
+	if raw, ok := file["interval"]; ok {
+		raw = json.RawMessage(bytes.TrimSpace(raw))
+		var read string
+		if len(raw) == 0 || raw[0] == 'n' || json.Unmarshal(raw, &read) != nil {
+			return settings{}, invalid("ключ interval: ожидается положительная длительность, например 30s, а в файле %s",
+				typeName(raw))
+		}
+		interval, err := time.ParseDuration(read)
+		if err != nil || interval <= 0 {
+			return settings{}, invalid("ключ interval: ожидается положительная длительность, например 30s, а в файле %q", read)
+		}
+		set.Interval = &interval
+	}
+	if raw, ok := file["model"]; ok {
+		read, err := stringOf("model", raw)
+		if err != nil {
+			return settings{}, err
+		}
+		if read == "" {
+			return settings{}, invalid("ключ model: укажите модель ролей в виде provider/model")
+		}
+		set.Model = &read
+	}
+	if raw, ok := file["worktrees"]; ok {
+		read, err := stringOf("worktrees", raw)
+		if err != nil {
+			return settings{}, err
+		}
+		if !filepath.IsAbs(read) {
+			return settings{}, invalid("ключ worktrees: укажите абсолютный путь к каталогу worktree, получен %q", read)
+		}
+		read = filepath.Clean(read)
+		set.Worktrees = &read
+	}
+	return set, nil
+}
+
+// stringOf reads a key that is a string and returns it without the spaces at its ends.
+func stringOf(key string, raw json.RawMessage) (string, error) {
+	var read string
+	if err := value(key, raw, &read); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(read), nil
+}
+
+// apply sets the settings of the application of p to their effective values: the value the
+// policy names, else the one the defaults of the installation name, else the value built into
+// the program — for human and agent flag by flag. It remembers where every value came from and
+// the file of the defaults it was read with.
+func (p *Policy) apply(own settings, def defaults) {
+	p.DefaultsPath, p.DefaultsVersion = def.Path, def.Version
+	p.from = make(map[string]Source, len(HumanFlags)+len(AgentKeys)+6)
+	p.Human = make(map[string]bool, len(HumanFlags))
+	for _, flag := range HumanFlags {
+		p.Human[flag], p.from["human."+flag] = effectiveFlag(own.Human, def.Human, flag, true)
+	}
+	// The map of the agent holds the flags a file names, as it always did: a flag nobody names is off.
+	p.Agent = map[string]bool{}
+	for _, flag := range AgentKeys {
+		on, from := effectiveFlag(own.Agent, def.Agent, flag, false)
+		p.from["agent."+flag] = from
+		if from != SourceBuiltIn {
+			p.Agent[flag] = on
+		}
+	}
+	p.AppChecks, p.from["app_checks"] = effective(own.AppChecks, def.AppChecks, false)
+	p.Label, p.from["label"] = effective(own.Label, def.Label, DefaultLabel)
+	p.MergeMethod, p.from["merge_method"] = effective(own.MergeMethod, def.MergeMethod, DefaultMergeMethod)
+	p.Interval, p.from["interval"] = effective(own.Interval, def.Interval, DefaultInterval)
+	p.Model, p.from["model"] = effective(own.Model, def.Model, "")
+	p.Worktrees, p.from["worktrees"] = effective(own.Worktrees, def.Worktrees, DefaultWorktrees)
+}
+
+// effective returns the effective value of a setting either file may name — the one of the
+// policy, else the one of the defaults, else the value built into the program — and its source.
+func effective[T any](own, inherited *T, builtIn T) (T, Source) {
+	switch {
+	case own != nil:
+		return *own, SourcePolicy
+	case inherited != nil:
+		return *inherited, SourceDefaults
+	}
+	return builtIn, SourceBuiltIn
+}
+
+// effectiveFlag is effective for a flag of the objects human and agent, which a file names by
+// its key in the map. The order is the same, flag by flag: the policy may override one flag of
+// the object and take the rest from the defaults.
+func effectiveFlag(own, inherited map[string]bool, flag string, builtIn bool) (bool, Source) {
+	if on, named := own[flag]; named {
+		return on, SourcePolicy
+	}
+	if on, named := inherited[flag]; named {
+		return on, SourceDefaults
+	}
+	return builtIn, SourceBuiltIn
+}
+
+// versionOf is the version of a file of the settings: the SHA-256 of its bytes.
+func versionOf(content []byte) string {
+	sum := sha256.Sum256(content)
+	return hex.EncodeToString(sum[:])
+}
+
+// parse checks the content of the policy at path over the defaults of the installation and
+// returns it without its version. The cause of a policy that cannot be used comes back without
+// the file: Load names it.
+func parse(path string, content []byte, def defaults) (Policy, error) {
+	file, own, err := readSettings(content, keys)
+	if err != nil {
+		return Policy{}, err
 	}
 	p := Policy{Path: path}
 	if raw, ok := file["automation"]; ok {
-		if err := value(path, "automation", raw, &p.Automation); err != nil {
+		if err := value("automation", raw, &p.Automation); err != nil {
 			return Policy{}, err
 		}
 		if p.Automation {
-			return Policy{}, invalid(path, "ключ automation: фоновая выдача включается ключом agent.automation политики ТП; здесь оставьте false")
+			return Policy{}, invalid("ключ automation: фоновая выдача включается ключом agent.automation политики ТП; здесь оставьте false")
 		}
 	}
-	// The key is off unless it is turned on. A check of an application that is listed while it
-	// is off is refused by checksOf, with the list in hand.
-	if raw, ok := file["app_checks"]; ok {
-		if err := value(path, "app_checks", raw, &p.AppChecks); err != nil {
-			return Policy{}, err
-		}
-	}
+	// The settings of the application take their effective values before the keys of the project
+	// are read: a check of an application is judged by the effective app_checks, which the policy
+	// may leave to the defaults of the installation.
+	p.apply(own, def)
 	if raw, ok := file["initiators"]; ok {
-		if err := initiatorsOf(path, raw, &p); err != nil {
+		if err := initiatorsOf(raw, &p); err != nil {
 			return Policy{}, err
 		}
 	}
 	if raw, ok := file["owner"]; ok {
-		if err := ownerOf(path, raw, &p); err != nil {
+		if err := ownerOf(raw, &p); err != nil {
 			return Policy{}, err
 		}
 	}
 	if raw, ok := file["admins"]; ok {
-		if err := adminsOf(path, raw, &p); err != nil {
+		if err := adminsOf(raw, &p); err != nil {
 			return Policy{}, err
 		}
 	}
 	if raw, ok := file["spec"]; ok {
-		if err := specOf(path, raw, &p); err != nil {
+		if err := specOf(raw, &p); err != nil {
 			return Policy{}, err
 		}
 	}
-	p.Human = map[string]bool{}
-	for _, flag := range HumanFlags {
-		p.Human[flag] = true
-	}
-	if raw, ok := file["human"]; ok {
-		if err := flagsOf(path, raw, p.Human); err != nil {
-			return Policy{}, err
-		}
-	}
-	p.Agent = map[string]bool{}
-	if raw, ok := file["agent"]; ok {
-		if err := agentOf(path, raw, p.Agent); err != nil {
-			return Policy{}, err
-		}
-	}
-	if err := required(path, file, "repo", &p.Repo); err != nil {
+	if err := required(file, "repo", &p.Repo); err != nil {
 		return Policy{}, err
 	}
 	if owner, project, found := strings.Cut(p.Repo, "/"); !found || owner == "" || project == "" ||
 		strings.Contains(project, "/") {
-		return Policy{}, invalid(path, "ключ repo: укажите репозиторий в виде owner/name, получено %q", p.Repo)
+		return Policy{}, invalid("ключ repo: укажите репозиторий в виде owner/name, получено %q", p.Repo)
 	}
-	if err := branchesOf(path, file, &p); err != nil {
+	if err := branchesOf(file, &p); err != nil {
 		return Policy{}, err
 	}
-	if err := checksOf(path, file, &p); err != nil {
+	if err := checksOf(file, &p); err != nil {
 		return Policy{}, err
 	}
-	if err := pathsOf(path, file, &p); err != nil {
+	if err := pathsOf(file, &p); err != nil {
 		return Policy{}, err
 	}
 	if raw, ok := file["gates"]; ok {
-		if err := gatesOf(path, raw, &p); err != nil {
+		if err := gatesOf(raw, &p); err != nil {
 			return Policy{}, err
 		}
 	}
-	if err := required(path, file, "reviewer", &p.Reviewer); err != nil {
+	if err := required(file, "reviewer", &p.Reviewer); err != nil {
 		return Policy{}, err
 	}
 	if p.Reviewer = strings.TrimSpace(p.Reviewer); p.Reviewer == "" {
-		return Policy{}, invalid(path, "ключ reviewer: укажите учётную запись GitHub роли reviewer")
+		return Policy{}, invalid("ключ reviewer: укажите учётную запись GitHub роли reviewer")
 	}
 	return p, nil
 }
 
 // agentOf reads the object agent into agent: every key of AgentKeys is a boolean there. An
 // unknown key of the object and a value of the wrong type are refused with the cause.
-func agentOf(path string, raw json.RawMessage, agent map[string]bool) error {
+func agentOf(raw json.RawMessage, agent map[string]bool) error {
 	object := map[string]json.RawMessage{}
-	if err := value(path, "agent", raw, &object); err != nil {
+	if err := value("agent", raw, &object); err != nil {
 		return err
 	}
 	for _, name := range sortedKeys(object) {
 		if !slices.Contains(AgentKeys, name) {
-			return invalid(path, "неизвестный ключ %q", "agent."+name)
+			return invalid("неизвестный ключ %q", "agent."+name)
 		}
 		var on bool
-		if err := value(path, "agent."+name, object[name], &on); err != nil {
+		if err := value("agent."+name, object[name], &on); err != nil {
 			return err
 		}
 		agent[name] = on
@@ -356,38 +652,38 @@ func agentOf(path string, raw json.RawMessage, agent map[string]bool) error {
 }
 
 // LeadsByItself reports whether the service leads the tasks of the project by itself
-// (agent.automation). A policy that does not name the key does not: the commands of the command
-// line work as before, and the service passes the project by.
+// (agent.automation). A project whose policy and defaults do not name the key does not: the
+// commands of the command line work as before, and the service passes the project by.
 func (p Policy) LeadsByItself() bool {
 	return p.Agent[FlagAutomation]
 }
 
 // UpdatesTheBranch reports whether the coordinator updates the branch of the task by itself
-// when the working branch moved after the PASS (agent.branch_autoupdate). A policy that does not
-// name the key does not: the human is asked.
+// when the working branch moved after the PASS (agent.branch_autoupdate). A project whose policy
+// and defaults do not name the key does not: the human is asked.
 func (p Policy) UpdatesTheBranch() bool {
 	return p.Agent[FlagBranchAutoupdate]
 }
 
-// flagsOf reads the object of the flags of the human into human, which already holds the
-// defaults. A flag that is off turns the decision of the coordinator on; by exception, pr,
+// flagsOf reads the object of the flags of the human into human, which holds the flags the file
+// names. A flag that is off turns the decision of the coordinator on; by exception, pr,
 // protected and close_issue that decision is implemented, and by every other flag it is refused
-// with the cause.
-func flagsOf(path string, raw json.RawMessage, human map[string]bool) error {
+// with the cause — in the policy and in the defaults alike.
+func flagsOf(raw json.RawMessage, human map[string]bool) error {
 	flags := map[string]json.RawMessage{}
-	if err := value(path, "human", raw, &flags); err != nil {
+	if err := value("human", raw, &flags); err != nil {
 		return err
 	}
 	for _, name := range sortedKeys(flags) {
 		if !slices.Contains(HumanFlags, name) {
-			return invalid(path, "неизвестный ключ %q", "human."+name)
+			return invalid("неизвестный ключ %q", "human."+name)
 		}
 		var on bool
-		if err := value(path, "human."+name, flags[name], &on); err != nil {
+		if err := value("human."+name, flags[name], &on); err != nil {
 			return err
 		}
 		if !on && !slices.Contains(decided, name) {
-			return invalid(path, "ключ human.%s: собственное решение КМ по флагу %s не реализовано; оставьте true",
+			return invalid("ключ human.%s: собственное решение КМ по флагу %s не реализовано; оставьте true",
 				name, name)
 		}
 		human[name] = on
@@ -396,18 +692,18 @@ func flagsOf(path string, raw json.RawMessage, human map[string]bool) error {
 }
 
 // branchesOf reads the working and the release branch of the target project.
-func branchesOf(path string, file map[string]json.RawMessage, p *Policy) error {
+func branchesOf(file map[string]json.RawMessage, p *Policy) error {
 	var raw json.RawMessage
-	if err := required(path, file, "branches", &raw); err != nil {
+	if err := required(file, "branches", &raw); err != nil {
 		return err
 	}
 	branches := map[string]json.RawMessage{}
-	if err := value(path, "branches", raw, &branches); err != nil {
+	if err := value("branches", raw, &branches); err != nil {
 		return err
 	}
 	for _, name := range sortedKeys(branches) {
 		if name != "working" && name != "release" {
-			return invalid(path, "неизвестный ключ %q", "branches."+name)
+			return invalid("неизвестный ключ %q", "branches."+name)
 		}
 	}
 	for _, branch := range []struct {
@@ -416,19 +712,19 @@ func branchesOf(path string, file map[string]json.RawMessage, p *Policy) error {
 	}{{"working", &p.Working}, {"release", &p.Release}} {
 		raw, ok := branches[branch.key]
 		if !ok {
-			return invalid(path, "ключ branches.%s: обязательный ключ отсутствует", branch.key)
+			return invalid("ключ branches.%s: обязательный ключ отсутствует", branch.key)
 		}
-		if err := value(path, "branches."+branch.key, raw, branch.branch); err != nil {
+		if err := value("branches."+branch.key, raw, branch.branch); err != nil {
 			return err
 		}
 		if *branch.branch = strings.TrimSpace(*branch.branch); *branch.branch == "" {
-			return invalid(path, "ключ branches.%s: укажите ветку ТП", branch.key)
+			return invalid("ключ branches.%s: укажите ветку ТП", branch.key)
 		}
 	}
 	// The merge of a task goes into the working branch. With the release branch of the same name
 	// every such merge would be a merge into the release branch, whatever else the policy says.
 	if branchName(p.Working) == branchName(p.Release) {
-		return invalid(path, "ключ branches: рабочая и релизная ветки совпадают (%q и %q): "+
+		return invalid("ключ branches: рабочая и релизная ветки совпадают (%q и %q): "+
 			"мерж задачи в рабочей ветке стал бы мержем в релизную", p.Working, p.Release)
 	}
 	return nil
@@ -446,23 +742,23 @@ func branchName(branch string) string {
 
 // checksOf reads the required checks with their sources: at least one, every name once. A
 // check of an application names the application it is bound to and is observed only when the
-// key app_checks is on.
-func checksOf(path string, file map[string]json.RawMessage, p *Policy) error {
+// effective key app_checks is on.
+func checksOf(file map[string]json.RawMessage, p *Policy) error {
 	items := []json.RawMessage{}
-	if err := required(path, file, "checks", &items); err != nil {
+	if err := required(file, "checks", &items); err != nil {
 		return err
 	}
 	if len(items) == 0 {
-		return invalid(path, "ключ checks: нужна хотя бы одна обязательная проверка")
+		return invalid("ключ checks: нужна хотя бы одна обязательная проверка")
 	}
 	for i, item := range items {
 		check := map[string]json.RawMessage{}
-		if err := value(path, fmt.Sprintf("checks[%d]", i), item, &check); err != nil {
+		if err := value(fmt.Sprintf("checks[%d]", i), item, &check); err != nil {
 			return err
 		}
 		for _, name := range sortedKeys(check) {
 			if name != "source" && name != "name" && name != "app" {
-				return invalid(path, "неизвестный ключ %q", fmt.Sprintf("checks[%d].%s", i, name))
+				return invalid("неизвестный ключ %q", fmt.Sprintf("checks[%d].%s", i, name))
 			}
 		}
 		var one Check
@@ -472,29 +768,29 @@ func checksOf(path string, file map[string]json.RawMessage, p *Policy) error {
 		}{{"source", &one.Source}, {"name", &one.Name}} {
 			raw, ok := check[part.key]
 			if !ok {
-				return invalid(path, "ключ checks[%d].%s: обязательный ключ отсутствует", i, part.key)
+				return invalid("ключ checks[%d].%s: обязательный ключ отсутствует", i, part.key)
 			}
-			if err := value(path, fmt.Sprintf("checks[%d].%s", i, part.key), raw, part.to); err != nil {
+			if err := value(fmt.Sprintf("checks[%d].%s", i, part.key), raw, part.to); err != nil {
 				return err
 			}
 		}
 		if raw, ok := check["app"]; ok {
-			if err := value(path, fmt.Sprintf("checks[%d].app", i), raw, &one.App); err != nil {
+			if err := value(fmt.Sprintf("checks[%d].app", i), raw, &one.App); err != nil {
 				return err
 			}
 		}
 		if one.Source = strings.TrimSpace(one.Source); !slices.Contains(sources, one.Source) {
-			return invalid(path, "ключ checks[%d].source: источник %q не наблюдается, ожидается %s",
+			return invalid("ключ checks[%d].source: источник %q не наблюдается, ожидается %s",
 				i, one.Source, strings.Join(sources, " или "))
 		}
 		if one.Name = strings.TrimSpace(one.Name); one.Name == "" {
-			return invalid(path, "ключ checks[%d].name: укажите имя проверки", i)
+			return invalid("ключ checks[%d].name: укажите имя проверки", i)
 		}
-		if err := applicationOf(path, i, &one); err != nil {
+		if err := applicationOf(i, &one); err != nil {
 			return err
 		}
 		if slices.Contains(p.CheckNames(), one.Name) {
-			return invalid(path, "ключ checks: проверка %q повторяется", one.Name)
+			return invalid("ключ checks: проверка %q повторяется", one.Name)
 		}
 		p.Checks = append(p.Checks, one)
 	}
@@ -502,7 +798,7 @@ func checksOf(path string, file map[string]json.RawMessage, p *Policy) error {
 	// in silence: the list is set up, but nobody looks at it. Such a policy is refused, so that
 	// the mistake of the settings is seen before the first action.
 	if i := slices.IndexFunc(p.Checks, func(check Check) bool { return check.Source == github.SourceApp }); i >= 0 && !p.AppChecks {
-		return invalid(path, "ключ app_checks: учёт проверок приложений выключен, а в списке есть проверка %q источника %s (checks[%d]); "+
+		return invalid("ключ app_checks: учёт проверок приложений выключен, а в списке есть проверка %q источника %s (checks[%d]); "+
 			"включите \"app_checks\": true или уберите проверку из checks", p.Checks[i].Name, github.SourceApp, i)
 	}
 	return nil
@@ -512,18 +808,18 @@ func checksOf(path string, file map[string]json.RawMessage, p *Policy) error {
 // name one: the adapter tells its reports from the reports of other applications and of
 // Actions by it. A job of Actions takes none, and the application github-actions would turn
 // the check into a job of Actions by another source.
-func applicationOf(path string, i int, check *Check) error {
+func applicationOf(i int, check *Check) error {
 	const key = "ключ checks[%d].app: "
 	check.App = strings.TrimSpace(check.App)
 	switch {
 	case check.App != "" && check.Source != github.SourceApp:
-		return invalid(path, key+"приложение называется только для источника %s, а у проверки источник %s",
+		return invalid(key+"приложение называется только для источника %s, а у проверки источник %s",
 			i, github.SourceApp, check.Source)
 	case check.Source == github.SourceApp && check.App == "":
-		return invalid(path, key+"у проверки источника %s не названо приложение; укажите slug приложения GitHub",
+		return invalid(key+"у проверки источника %s не названо приложение; укажите slug приложения GitHub",
 			i, github.SourceApp)
 	case check.App == github.SourceActions:
-		return invalid(path, key+"приложение %q создаёт задания GitHub Actions; для них источник %s",
+		return invalid(key+"приложение %q создаёт задания GitHub Actions; для них источник %s",
 			i, check.App, github.SourceActions)
 	}
 	return nil
@@ -531,21 +827,21 @@ func applicationOf(path string, i int, check *Check) error {
 
 // pathsOf reads the paths a pull request may change: relative paths of the project, at least
 // one, every path once.
-func pathsOf(path string, file map[string]json.RawMessage, p *Policy) error {
+func pathsOf(file map[string]json.RawMessage, p *Policy) error {
 	items := []json.RawMessage{}
-	if err := required(path, file, "paths", &items); err != nil {
+	if err := required(file, "paths", &items); err != nil {
 		return err
 	}
 	if len(items) == 0 {
-		return invalid(path, "ключ paths: нужен хотя бы один разрешённый путь")
+		return invalid("ключ paths: нужен хотя бы один разрешённый путь")
 	}
 	for i, item := range items {
-		allowed, err := pathOf(path, "paths", i, item)
+		allowed, err := pathOf("paths", i, item)
 		if err != nil {
 			return err
 		}
 		if slices.Contains(p.Paths, allowed) {
-			return invalid(path, "ключ paths: путь %q повторяется", allowed)
+			return invalid("ключ paths: путь %q повторяется", allowed)
 		}
 		p.Paths = append(p.Paths, allowed)
 	}
@@ -555,22 +851,22 @@ func pathsOf(path string, file map[string]json.RawMessage, p *Policy) error {
 // gatesOf reads the changes of the gates the coordinator lets through by itself with
 // human.protected off: relative paths of the project inside the gates, every path once. A path
 // outside the gates is no change of them: the key paths allows it.
-func gatesOf(path string, raw json.RawMessage, p *Policy) error {
+func gatesOf(raw json.RawMessage, p *Policy) error {
 	items := []json.RawMessage{}
-	if err := value(path, "gates", raw, &items); err != nil {
+	if err := value("gates", raw, &items); err != nil {
 		return err
 	}
 	for i, item := range items {
-		gate, err := pathOf(path, "gates", i, item)
+		gate, err := pathOf("gates", i, item)
 		if err != nil {
 			return err
 		}
 		if !inside(gate, Protected) {
-			return invalid(path, "ключ gates[%d]: путь %q лежит вне гейтов (%s); изменения остальных путей разрешает ключ paths",
+			return invalid("ключ gates[%d]: путь %q лежит вне гейтов (%s); изменения остальных путей разрешает ключ paths",
 				i, gate, strings.Join(Protected, ", "))
 		}
 		if slices.Contains(p.Gates, gate) {
-			return invalid(path, "ключ gates: путь %q повторяется", gate)
+			return invalid("ключ gates: путь %q повторяется", gate)
 		}
 		p.Gates = append(p.Gates, gate)
 	}
@@ -579,14 +875,14 @@ func gatesOf(path string, raw json.RawMessage, p *Policy) error {
 
 // pathOf reads one path of a list of the policy: a relative path of the project without the
 // trailing slash.
-func pathOf(path, key string, i int, item json.RawMessage) (string, error) {
+func pathOf(key string, i int, item json.RawMessage) (string, error) {
 	var read string
-	if err := value(path, fmt.Sprintf("%s[%d]", key, i), item, &read); err != nil {
+	if err := value(fmt.Sprintf("%s[%d]", key, i), item, &read); err != nil {
 		return "", err
 	}
 	if read = strings.TrimSuffix(strings.TrimSpace(read), "/"); read == "" || strings.HasPrefix(read, "/") ||
 		strings.Contains(read, "..") {
-		return "", invalid(path, "ключ %s[%d]: путь должен быть относительным путём в проекте, а в файле путь %q", key, i, read)
+		return "", invalid("ключ %s[%d]: путь должен быть относительным путём в проекте, а в файле путь %q", key, i, read)
 	}
 	return read, nil
 }
@@ -603,53 +899,53 @@ func inside(file string, paths []string) bool {
 
 // initiatorsOf reads the trusted initiators of the project: the accounts of GitHub whose issue
 // the assignment takes. At least one, every account once; the names of GitHub ignore the case.
-func initiatorsOf(path string, raw json.RawMessage, p *Policy) error {
-	accounts, err := accountsOf(path, "initiators", raw, "нужен хотя бы один доверенный инициатор")
+func initiatorsOf(raw json.RawMessage, p *Policy) error {
+	accounts, err := accountsOf("initiators", raw, "нужен хотя бы один доверенный инициатор")
 	p.Initiators = accounts
 	return err
 }
 
 // ownerOf reads the account of GitHub of the owner of the project: one filled name.
-func ownerOf(path string, raw json.RawMessage, p *Policy) error {
-	if err := value(path, "owner", raw, &p.Owner); err != nil {
+func ownerOf(raw json.RawMessage, p *Policy) error {
+	if err := value("owner", raw, &p.Owner); err != nil {
 		return err
 	}
 	if p.Owner = strings.TrimSpace(p.Owner); p.Owner == "" {
-		return invalid(path, "ключ owner: укажите учётную запись GitHub владельца ТП")
+		return invalid("ключ owner: укажите учётную запись GitHub владельца ТП")
 	}
 	return nil
 }
 
 // adminsOf reads the administrators of the project beside its owner. At least one, every
 // account once; the names of GitHub ignore the case.
-func adminsOf(path string, raw json.RawMessage, p *Policy) error {
-	accounts, err := accountsOf(path, "admins", raw, "нужен хотя бы один администратор ТП")
+func adminsOf(raw json.RawMessage, p *Policy) error {
+	accounts, err := accountsOf("admins", raw, "нужен хотя бы один администратор ТП")
 	p.Admins = accounts
 	return err
 }
 
 // accountsOf reads the list of accounts of GitHub under the key: at least one, none names the
 // cause of an empty list, every account a filled name once.
-func accountsOf(path, key string, raw json.RawMessage, none string) ([]string, error) {
+func accountsOf(key string, raw json.RawMessage, none string) ([]string, error) {
 	items := []json.RawMessage{}
-	if err := value(path, key, raw, &items); err != nil {
+	if err := value(key, raw, &items); err != nil {
 		return nil, err
 	}
 	if len(items) == 0 {
-		return nil, invalid(path, "ключ %s: %s", key, none)
+		return nil, invalid("ключ %s: %s", key, none)
 	}
 	var accounts []string
 	for i, item := range items {
 		var login string
-		if err := value(path, fmt.Sprintf("%s[%d]", key, i), item, &login); err != nil {
+		if err := value(fmt.Sprintf("%s[%d]", key, i), item, &login); err != nil {
 			return nil, err
 		}
 		login = strings.TrimSpace(login)
 		if login == "" {
-			return nil, invalid(path, "ключ %s[%d]: укажите учётную запись GitHub", key, i)
+			return nil, invalid("ключ %s[%d]: укажите учётную запись GitHub", key, i)
 		}
 		if slices.ContainsFunc(accounts, func(named string) bool { return strings.EqualFold(named, login) }) {
-			return nil, invalid(path, "ключ %s: учётная запись %q повторяется", key, login)
+			return nil, invalid("ключ %s: учётная запись %q повторяется", key, login)
 		}
 		accounts = append(accounts, login)
 	}
@@ -662,14 +958,14 @@ var specKeys = []string{"accepted", "path", "ref", "repo"}
 // specOf reads the accepted revision of the spec: an object with the four parameters of
 // check-spec, everyone a filled string. The local clone is an absolute path, since the commands
 // read it from any working directory.
-func specOf(path string, raw json.RawMessage, p *Policy) error {
+func specOf(raw json.RawMessage, p *Policy) error {
 	link := map[string]json.RawMessage{}
-	if err := value(path, "spec", raw, &link); err != nil {
+	if err := value("spec", raw, &link); err != nil {
 		return err
 	}
 	for _, name := range sortedKeys(link) {
 		if !slices.Contains(specKeys, name) {
-			return invalid(path, "неизвестный ключ %q", "spec."+name)
+			return invalid("неизвестный ключ %q", "spec."+name)
 		}
 	}
 	var one Spec
@@ -685,17 +981,17 @@ func specOf(path string, raw json.RawMessage, p *Policy) error {
 	} {
 		raw, ok := link[part.key]
 		if !ok {
-			return invalid(path, "ключ spec.%s: обязательный ключ отсутствует", part.key)
+			return invalid("ключ spec.%s: обязательный ключ отсутствует", part.key)
 		}
-		if err := value(path, "spec."+part.key, raw, part.to); err != nil {
+		if err := value("spec."+part.key, raw, part.to); err != nil {
 			return err
 		}
 		if *part.to = strings.TrimSpace(*part.to); *part.to == "" {
-			return invalid(path, "ключ spec.%s: укажите %s", part.key, part.hint)
+			return invalid("ключ spec.%s: укажите %s", part.key, part.hint)
 		}
 	}
 	if !filepath.IsAbs(one.Repo) {
-		return invalid(path, "ключ spec.repo: укажите абсолютный путь к локальному репозиторию ТП, получен %q", one.Repo)
+		return invalid("ключ spec.repo: укажите абсолютный путь к локальному репозиторию ТП, получен %q", one.Repo)
 	}
 	one.Repo = filepath.Clean(one.Repo)
 	p.Spec = &one
@@ -703,22 +999,22 @@ func specOf(path string, raw json.RawMessage, p *Policy) error {
 }
 
 // required reads the key that the policy cannot do without into into.
-func required(path string, file map[string]json.RawMessage, key string, into any) error {
+func required(file map[string]json.RawMessage, key string, into any) error {
 	raw, ok := file[key]
 	if !ok {
-		return invalid(path, "ключ %s: обязательный ключ отсутствует", key)
+		return invalid("ключ %s: обязательный ключ отсутствует", key)
 	}
-	return value(path, key, raw, into)
+	return value(key, raw, into)
 }
 
 // value reads the key into into and refuses a value of another type or a missing one. The
 // keys of an object and the items of an array are read by the caller.
-func value(path, key string, raw json.RawMessage, into any) error {
+func value(key string, raw json.RawMessage, into any) error {
 	raw = json.RawMessage(bytes.TrimSpace(raw))
 	if len(raw) > 0 && raw[0] != 'n' && json.Unmarshal(raw, into) == nil {
 		return nil
 	}
-	return invalid(path, "ключ %s: ожидается %s, а в файле %s", key, expected(into), typeName(raw))
+	return invalid("ключ %s: ожидается %s, а в файле %s", key, expected(into), typeName(raw))
 }
 
 // expected names the type the key is read into for the diagnostics.
@@ -764,7 +1060,9 @@ func sortedKeys(object map[string]json.RawMessage) []string {
 	return names
 }
 
-// invalid returns ErrInvalid naming the path and the cause.
-func invalid(path, format string, args ...any) error {
-	return fmt.Errorf("политика %s: %w: %s", path, ErrInvalid, fmt.Sprintf(format, args...))
+// invalid is the cause why a file of the settings cannot be used as it is written. The cause
+// comes back without the file: the reader of the file names it, with ErrInvalid or
+// ErrDefaultsInvalid.
+func invalid(format string, args ...any) error {
+	return fmt.Errorf(format, args...)
 }
