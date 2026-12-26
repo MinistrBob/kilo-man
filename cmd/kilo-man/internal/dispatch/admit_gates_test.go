@@ -17,9 +17,10 @@ import (
 // TestAdmitJudgesTheGatesByThePolicyOfTheProject covers the part of the fourth criterion that
 // lies in the admission: without a policy every change of the gates is the decision of the
 // owner; with human.protected on it waits for a separate approval of the owner that stands for
-// the commit and the version of the policy — an approval of another commit is taken back and
-// allows nothing —; with the flag off the coordinator lets the listed changes through and
-// refuses the others. A file outside the allowed paths is never a change of the gates.
+// the commit — an approval of another commit is taken back and allows nothing, and the version
+// of the policy it was taken under takes nothing back —; with the flag off the coordinator lets
+// the listed changes through and refuses the others. A file outside the allowed paths is never a
+// change of the gates.
 func TestAdmitJudgesTheGatesByThePolicyOfTheProject(t *testing.T) {
 	const waiting = gatesWaitApprove + "Makefile"
 	const refused = gatesRefused + "Makefile"
@@ -46,14 +47,17 @@ func TestAdmitJudgesTheGatesByThePolicyOfTheProject(t *testing.T) {
 		if got := f.admit(); !got.Admitted || len(got.Reasons) != 0 || got.Gates != nil || got.Refused != nil {
 			t.Errorf("Admit() с одобрением этого коммита = %+v; want допустим", got)
 		}
-		// Политика изменилась с момента решения: оно больше не стоит.
+		// Политика изменилась с момента решения, а коммит тот же: одобрение стоит — смена политики
+		// сама по себе решение не отменяет (#173).
 		f.config.Exception.Version = "policy-2"
 		f.rebuild()
-		if got := f.admit(); got.Admitted || joined(got) != waiting {
-			t.Errorf("Admit() после смены политики = %+v; want удержан по гейтам: решение принято по прежней политике", got)
+		if got := f.admit(); !got.Admitted || len(got.Reasons) != 0 || got.Gates != nil || got.Refused != nil {
+			t.Errorf("Admit() после смены политики = %+v; want допустим: одобрение этого коммита стоит и при иной политике",
+				got)
 		}
-		if decision, err := f.st.Decision(context.Background(), standing.ID); err != nil || decision.RevokedAt.IsZero() {
-			t.Errorf("решение при другой политике = %+v, %v; want отозвано", decision, err)
+		if decision, err := f.st.Decision(context.Background(), standing.ID); err != nil || !decision.RevokedAt.IsZero() ||
+			decision.RevokedBecause != "" {
+			t.Errorf("решение при другой политике = %+v, %v; want не отозвано", decision, err)
 		}
 	})
 	t.Run("human.protected off", func(t *testing.T) {

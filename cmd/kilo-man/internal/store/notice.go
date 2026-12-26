@@ -145,9 +145,10 @@ type Answer struct {
 
 // Decision is the decision taken on a notice: everything the notice was over — the target
 // project, the kind, the object and its version —, with the action, the author, the link to
-// the comment and the version of the policy. RevokedAt is the time the decision was taken
-// back because the object or the policy changed before the action, zero while it stands;
-// RevokedBecause says why.
+// the comment and the version of the policy. PolicyVersion is the version of the policy the
+// notice was opened under; it says under which rules the owner was asked and takes the decision
+// back by itself never. RevokedAt is the time the decision was taken back because the object
+// changed before the action, zero while it stands; RevokedBecause says why.
 type Decision struct {
 	ID             int64
 	NoticeID       int64
@@ -505,9 +506,9 @@ func (s *Store) Decision(ctx context.Context, noticeID int64) (Decision, error) 
 	return decision, err
 }
 
-// RevokeDecision takes the decision back with the cause: the object or the policy changed
-// before the action the decision allowed, so it allows nothing any more. A decision that was
-// taken back already stands as it is, whatever the later cause. The record is returned.
+// RevokeDecision takes the decision back with the cause: the object changed before the action
+// the decision allowed, so it allows nothing any more. A decision that was taken back already
+// stands as it is, whatever the later cause. The record is returned.
 func (s *Store) RevokeDecision(ctx context.Context, decisionID int64, cause string) (Decision, error) {
 	if cause == "" {
 		return Decision{}, fmt.Errorf("%w: причина отмены решения должна быть заполнена", ErrInvalid)

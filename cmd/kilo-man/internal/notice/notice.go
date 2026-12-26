@@ -283,11 +283,15 @@ func offers(options []store.Option, action string) bool {
 }
 
 // Recheck reports whether the decision still stands before the action it allows, with the
-// record of the decision, the policy and the object read again: a decision on another version
-// of the object — the content or the candidate changed — or under another version of the policy
-// is taken back with the cause and allows nothing any more. A decision that was taken back
-// already stands as it is, whatever copy of its record the caller holds.
-func Recheck(ctx context.Context, st *store.Store, decision store.Decision, policyVersion, version string) (bool, error) {
+// record of the decision and the object read again: a decision on another version of the
+// object — the content or the candidate changed — is taken back with the cause and allows
+// nothing any more. The version of the policy takes nothing back by itself: the question the
+// owner answered is about the object, and it reads the same under another version of the
+// policy. A wait that goes on under another version is asked anew under the one that stands
+// now, and a flag of the policy turned off is judged by its rule where the wait is read. A
+// decision that was taken back already stands as it is, whatever copy of its record the caller
+// holds.
+func Recheck(ctx context.Context, st *store.Store, decision store.Decision, version string) (bool, error) {
 	current, err := st.Decision(ctx, decision.NoticeID)
 	if err != nil {
 		return false, err
@@ -298,17 +302,12 @@ func Recheck(ctx context.Context, st *store.Store, decision store.Decision, poli
 	if !current.RevokedAt.IsZero() {
 		return false, nil
 	}
-	var cause string
-	switch {
-	case version != current.Version:
-		cause = fmt.Sprintf("объект изменился: решение принято на %s, сейчас %s", current.Version, version)
-	case policyVersion != current.PolicyVersion:
-		cause = fmt.Sprintf("политика изменилась: решение принято по версии %s, сейчас %s", current.PolicyVersion,
-			policyVersion)
-	default:
+	if version == current.Version {
 		return true, nil
 	}
-	if _, err := st.RevokeDecision(ctx, current.ID, cause); err != nil {
+	// The object got another version: the decision was taken on content nobody acts on now.
+	if _, err := st.RevokeDecision(ctx, current.ID, fmt.Sprintf("объект изменился: решение принято на %s, сейчас %s",
+		current.Version, version)); err != nil {
 		return false, err
 	}
 	return false, nil

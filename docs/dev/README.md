@@ -36,6 +36,7 @@ Developer указывает новую заметку в описании св�
 - [kilosqlite-readonly-sample.md](kilosqlite-readonly-sample.md) — база Kilo в WAL не блокирует читателя `mode=ro`; ошибка занятости приходит из сверки формата.
 - [make-only-shell.md](make-only-shell.md) — в сессии под КМ нет gofmt и rm.
 - [merge-admission-by-policy.md](merge-admission-by-policy.md) — допуск к мержу по политике: `human.pr`, `human.protected`, ключ `gates`, защита от подмены PASS.
+- [notice-after-policy-change.md](notice-after-policy-change.md) — смена политики не делает обращение нерешаемым: ответ по прежней версии исполняется, без ответа обращение переиздаётся под действующей.
 - [panel-entry-and-readonly-store.md](panel-entry-and-readonly-store.md) — панель открывает базу на каждый запрос.
 - [ready-label-poll.md](ready-label-poll.md) — правка тела issue после метки и сверка чтения перед резервом.
 - [recover-after-restart.md](recover-after-restart.md) — сверка остановок и прерванные вызовы.
