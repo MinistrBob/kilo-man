@@ -674,10 +674,24 @@ func recheckLoop(ctx context.Context, st *store.Store, calls dispatch.Roles, int
 	}
 }
 
+// leading is the executor of the roles for the service that leads the tasks: in the container
+// mode every call is handed over to the executor of the call, and the step of the task ends
+// while the role works — the round goes on to the other tasks and as many calls run at once as
+// there are slots. The commands of the command line get the calls as they are and wait for the
+// end of every call. A stand-in that is not the executor of the runner is passed by unchanged.
+func leading(calls dispatch.Roles) dispatch.Roles {
+	if run, ok := calls.(*runner.Calls); ok {
+		return runner.Handover{Calls: run}
+	}
+	return calls
+}
+
 // serveLead serves the coordinator that leads the tasks of one registered project until SIGINT
 // or SIGTERM ends it. The storage and the configuration are checked as serveCoordinator checks
 // them, then the rounds of the service go with a pause between them: the poll of the label and
-// one step under every task with an active attempt, each under the right to the step. The calls
+// one step under every task with an active attempt, each under the right to the step. In the
+// container mode a call is handed over to the executor and the step that made it ends at once,
+// so a round takes seconds however long the calls work. The calls
 // whose stop is not confirmed keep being rechecked by their own loop, as by the coordinator
 // without --lead: the wait because of an unconfirmed stop is checked by that loop alone. Every
 // round goes to stderr as one line per task. A step that fails or a right another process holds
@@ -723,7 +737,7 @@ func serveLead(ctx context.Context, db string, interval time.Duration, executor 
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	service, err := dispatch.NewService(st, githubClient(), calls, dispatch.ServiceConfig{Project: lead.project,
+	service, err := dispatch.NewService(st, githubClient(), leading(calls), dispatch.ServiceConfig{Project: lead.project,
 		Slots: lead.slots, Label: lead.label, Worktrees: lead.worktrees, Model: lead.model, Timeout: lead.timeout,
 		Reworks: lead.reworks, MergeMethod: lead.method, RetryPause: retryPause,
 		Lease: dispatch.StepLease{Owner: processOwner, Term: lead.term}})
@@ -731,7 +745,7 @@ func serveLead(ctx context.Context, db string, interval time.Duration, executor 
 		fmt.Fprintf(stderr, "Служба не запущена: %v.\n", err)
 		return 1
 	}
-	go recheckLoop(ctx, st, calls, checkInterval, stderr)
+	go recheckLoop(ctx, st, leading(calls), checkInterval, stderr)
 	report := func(round dispatch.RoundReport, err error) {
 		switch {
 		case round.Skipped != "":

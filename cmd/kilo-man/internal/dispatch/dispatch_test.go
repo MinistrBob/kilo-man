@@ -277,6 +277,12 @@ type fakeRoles struct {
 	changes    runner.Changes
 	changesErr error
 	asked      []string
+
+	// handed makes Call hand the call over to the executor of the call, as the runner does for
+	// the service: the call comes back active and goes on until end ends it; handedCalls keeps
+	// the calls handed over, as the runner keeps them for Launched.
+	handed      bool
+	handedCalls map[int64]bool
 }
 
 func (f *fakeRoles) Assign(ctx context.Context, taskID int64, path, branch string) (store.Workspace, error) {
@@ -307,6 +313,19 @@ func (f *fakeRoles) Call(ctx context.Context, taskID int64, cmd runner.Command) 
 		if err := f.st.PostCall(ctx, call.ID); err != nil {
 			return store.Call{}, err
 		}
+	}
+	if f.handed {
+		// The executor took the call and works on it: the step that made it ends here.
+		if !f.posted {
+			if err := f.st.PostCall(ctx, call.ID); err != nil {
+				return store.Call{}, err
+			}
+		}
+		if f.handedCalls == nil {
+			f.handedCalls = map[int64]bool{}
+		}
+		f.handedCalls[call.ID] = true
+		return f.st.Call(ctx, call.ID)
 	}
 	call.State, call.Session = store.CallStopped, "ses_"+cmd.Role
 	if f.unknown {
@@ -360,6 +379,10 @@ func (f *fakeRoles) Recheck(ctx context.Context, call store.Call) (store.Call, e
 	if f.recheckSilent {
 		return call, nil
 	}
+	if f.handedCalls[call.ID] && call.State != store.CallStopped {
+		// The run that handed the call over follows it: the check leaves the call to that run.
+		return call, fmt.Errorf("%w: контейнер вызова %d не тронут", runner.ErrRoleRunning, call.ID)
+	}
 	// The executor confirms the stop and records it as the check of the runner does, with the time
 	// of the check: the call ends and the slot of its attempt goes free.
 	saved, err := f.st.Call(ctx, call.ID)
@@ -374,6 +397,41 @@ func (f *fakeRoles) Recheck(ctx context.Context, call store.Call) (store.Call, e
 		return store.Call{}, err
 	}
 	return f.st.Call(ctx, call.ID)
+}
+
+// end brings a handed-over call to its end as the run of the runner does: the report of the
+// executor goes into the record, the stop is confirmed without a check, and the slot of the
+// attempt goes free. An empty session and path make a call of a role that ended without a
+// report, as one that failed before its process.
+func (f *fakeRoles) end(call store.Call, session, output string) error {
+	ctx := context.Background()
+	saved, err := f.st.Call(ctx, call.ID)
+	if err != nil {
+		return err
+	}
+	reported := saved
+	reported.Session, reported.Output = session, output
+	if _, err := f.st.SaveCallReport(ctx, reported); err != nil {
+		return err
+	}
+	saved.State = store.CallStopped
+	if _, err := f.st.SettleCall(ctx, saved, false); err != nil {
+		return err
+	}
+	if err := f.st.ReleaseSlot(ctx, saved.AttemptID); err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	ended, err := f.st.Call(ctx, saved.ID)
+	if err != nil {
+		return err
+	}
+	f.calls = append(f.calls, ended)
+	return nil
+}
+
+// Launched reports the calls the stand-in handed over, as the runner does for the service.
+func (f *fakeRoles) Launched(callID int64) bool {
+	return f.handedCalls[callID]
 }
 
 func (f *fakeRoles) Changes(ctx context.Context, workspace store.Workspace) (runner.Changes, error) {

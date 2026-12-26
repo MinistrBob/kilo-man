@@ -678,6 +678,21 @@ func (f fixedRoles) Recheck(context.Context, store.Call) (store.Call, error) {
 	return store.Call{}, f.err
 }
 
+// TestLeadingHandsTheCallsOfTheRunnerOver checks what the service gets as the executor of the
+// roles: the executor of the runner wrapped so that every call is handed over to the executor of
+// the call, with the check of the calls still the one of the same executor; a stand-in that is
+// not the executor of the runner is passed by unchanged.
+func TestLeadingHandsTheCallsOfTheRunnerOver(t *testing.T) {
+	run := &runner.Calls{}
+	if handed, ok := leading(run).(runner.Handover); !ok || handed.Calls != run {
+		t.Errorf("leading(*runner.Calls) = %T; want runner.Handover над тем же исполнителем", leading(run))
+	}
+	standIn := fixedRoles{}
+	if got := leading(standIn); got != standIn {
+		t.Errorf("leading(двойник) = %T; want тот же двойник", got)
+	}
+}
+
 // TestDispatchBuildsTheRolesByTheExecutorFlags replaces the builder of the roles to see which
 // mode dispatch chose: with the image and the network of the executor the roles are built for
 // the containers of the calls, without them for the local Kilo CLI. The image without the
