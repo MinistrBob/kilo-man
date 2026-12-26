@@ -15,19 +15,21 @@ import (
 )
 
 // Markers of what must never leave the database: the row of the service table credential, the
-// big service table, the foreign and the child sessions, and the file auth.json of the directory.
+// big service table, the foreign sessions and the file auth.json of the directory. The child
+// sessions of the call leave it — with their number in every entry.
 const (
 	markerCredential = "метка-credential-не-для-выгрузки"
 	markerService    = "метка-служебная-таблица"
 	markerForeign    = "метка-посторонняя-сессия"
-	markerChild      = "метка-дочерняя-сессия"
 	markerAuth       = "метка-auth-json"
 )
 
-// The session of the call and the sessions around it; the window is the one of the call 131.
+// The session of the call, its child sessions — the child and the child of the child — and the
+// foreign sessions; the window is the one of the call 131.
 const (
 	callSession  = "ses_call"
 	child        = "ses_child"
+	grandchild   = "ses_grandchild"
 	foreignEarly = "ses_foreign_early"
 	foreignLate  = "ses_foreign_late"
 )
@@ -63,11 +65,14 @@ type sample struct {
 	path string
 }
 
-// sampleDB builds the database of the sample in a directory of its own, as the coordinator
-// described it on 25 December 2026: the three tables with the DDL of the database of Kilo, the
-// session of the call with messages and parts of every kind in the window, messages before and
-// after the window, a child session and two foreign sessions with markers in their texts, the
-// service table credential with a marker, a big service table and the file auth.json beside.
+// sampleDB builds the database of the sample in a directory of its own. The three tables have
+// the DDL of the database of Kilo as the coordinator copied it on 25 December 2026. The session
+// of the call has messages and parts of every kind in the window and messages before and after
+// the window; the child sessions of the call — a tree two deep — have messages before, inside
+// and after the window; two foreign sessions with markers in their texts stand aside — one of
+// them the child of the other, which makes it no child of the call —; the service table
+// credential has a marker, a big service table stands beside, and the file auth.json lies in
+// the directory.
 func sampleDB(t *testing.T) sample {
 	t.Helper()
 	dir := t.TempDir()
@@ -85,8 +90,9 @@ func sampleDB(t *testing.T) sample {
 	}
 	db.session(t, callSession, "", ms("2026-12-24T18:02:11Z"))
 	db.session(t, child, callSession, ms("2026-12-24T18:10:00Z"))
+	db.session(t, grandchild, child, ms("2026-12-24T18:20:00Z"))
 	db.session(t, foreignEarly, "", ms("2026-12-23T10:00:00Z"))
-	db.session(t, foreignLate, "", ms("2026-12-25T09:00:00Z"))
+	db.session(t, foreignLate, foreignEarly, ms("2026-12-25T09:00:00Z"))
 
 	// Before the window: a message of the former call of the developer.
 	db.message(t, callSession, "msg_before", ms("2026-12-24T17:00:00Z"), userMessage())
@@ -152,9 +158,31 @@ func sampleDB(t *testing.T) sample {
 	db.message(t, callSession, "msg_after", ms("2026-12-24T19:00:00Z"), userMessage())
 	db.part(t, callSession, "msg_after", "p_after_1", ms("2026-12-24T19:00:00Z"), textPart("замечание"))
 	db.part(t, callSession, "msg_after", "p_after_2", ms("2026-12-24T19:00:01Z"), textPart("ещё одно"))
-	// Other sessions: their texts carry markers.
+	// The child session of the call: a message of a former call before the window, the task of
+	// the subagent and its work inside the window — a reasoning and a tool, as the ones of the
+	// session of the call —, and a message after the window.
+	db.message(t, child, "msg_child_before", ms("2026-12-24T17:30:00Z"), userMessage())
+	db.part(t, child, "msg_child_before", "p_child_before", ms("2026-12-24T17:30:00Z"),
+		textPart("задание прежнего вызова подагента"))
 	db.message(t, child, "msg_child", ms("2026-12-24T18:10:00Z"), userMessage())
-	db.part(t, child, "msg_child", "p_child", ms("2026-12-24T18:10:00Z"), textPart(markerChild))
+	db.part(t, child, "msg_child", "p_child", ms("2026-12-24T18:10:00Z"), textPart("задание подагента"))
+	db.message(t, child, "msg_child_work", ms("2026-12-24T18:10:05Z"), assistantMessage())
+	db.part(t, child, "msg_child_work", "p_child_reason", ms("2026-12-24T18:10:06Z"),
+		fmt.Sprintf(`{"type":"reasoning","text":"<рассуждение подагента>","time":{"start":%d,"end":%d}}`,
+			ms("2026-12-24T18:10:06.100Z"), ms("2026-12-24T18:10:06.800Z")))
+	db.part(t, child, "msg_child_work", "p_child_tool", ms("2026-12-24T18:10:08Z"),
+		fmt.Sprintf(`{"type":"tool","callID":"call-9","tool":"ls","state":{"status":"completed",`+
+			`"input":{"path":"."},"output":"a.txt","time":{"start":%d,"end":%d}}}`,
+			ms("2026-12-24T18:10:08Z"), ms("2026-12-24T18:10:08.500Z")))
+	db.part(t, child, "msg_child_work", "p_child_text", ms("2026-12-24T18:10:09Z"), textPart("ответ подагента"))
+	db.message(t, child, "msg_child_after", ms("2026-12-24T19:00:00Z"), userMessage())
+	db.part(t, child, "msg_child_after", "p_child_after", ms("2026-12-24T19:00:00Z"),
+		textPart("замечание подагенту"))
+	// The child of the child: the tree is two deep.
+	db.message(t, grandchild, "msg_grandchild", ms("2026-12-24T18:20:00Z"), userMessage())
+	db.part(t, grandchild, "msg_grandchild", "p_grandchild", ms("2026-12-24T18:20:00Z"),
+		textPart("задание подагента подагента"))
+	// Other sessions: their texts carry markers.
 	for _, session := range []string{foreignEarly, foreignLate} {
 		db.message(t, session, "msg_"+session, ms("2026-12-24T18:05:00Z"), assistantMessage())
 		db.part(t, session, "msg_"+session, "p_"+session, ms("2026-12-24T18:05:00Z"), textPart(markerForeign))
