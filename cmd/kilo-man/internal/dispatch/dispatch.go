@@ -295,7 +295,7 @@ func (d *Dispatcher) failedFirstCall(ctx context.Context, attempt store.Attempt,
 	if d.config.Exception != nil && !d.config.Exception.Human {
 		// The coordinator decides by the rule of the policy; the label of the wait for the stop
 		// leaves the issue inside unsuccessful.
-		return d.unsuccessful(ctx, attempt, r.call, cause+coordinatorDecision(d.config.Exception.Version))
+		return d.unsuccessful(ctx, attempt, r.call, cause+d.config.Exception.coordinatorDecision())
 	}
 	if d.config.Exception != nil || !r.recorded {
 		return d.needsHuman(ctx, attempt, r.call, cause)

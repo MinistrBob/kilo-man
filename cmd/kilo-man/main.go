@@ -30,8 +30,8 @@ const connectUsage = "kilo-man connect --repo <репозиторий> --path <�
 const reserveUsage = "kilo-man reserve --db <база SQLite> --project <ТП> --issue <номер> [--slots <предел>]\n" +
 	"Для зарегистрированного ТП доверенные инициаторы (initiators) и принятая редакция ТЗ (spec) reserve берёт из его политики.\n"
 const executorFlagsUsage = "[--executor-image <образ> --executor-network <сеть> [--executor-user uid:gid] [--executor-binds host:container[:mode]]... [--executor-env-file <файл>]... [--docker <сокет>]]"
-const runUsage = "kilo-man run --db <база SQLite> --task <id> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --role <роль> --model <модель> --timeout <длительность> --message <текст> [--base <ветка ТП>] " + executorFlagsUsage + "\n"
-const dispatchUsage = "kilo-man dispatch --db <база SQLite> --task <id> [--github <owner/name>] --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --spec <ссылка> --model <модель> [--checks <имена через запятую>] [--reviewer <учётная запись>] [--base <ветка ТП>] [--timeout <длительность>] [--reworks <предел>] [--kilo <путь>] [--slots <предел>] [--recover | --recheck] " + executorFlagsUsage + "\n"
+const runUsage = "kilo-man run --db <база SQLite> --task <id> --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --role <роль> [--model <модель>] --timeout <длительность> --message <текст> [--base <ветка ТП>] " + executorFlagsUsage + "\n"
+const dispatchUsage = "kilo-man dispatch --db <база SQLite> --task <id> [--github <owner/name>] --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --spec <ссылка> [--model <модель>] [--checks <имена через запятую>] [--reviewer <учётная запись>] [--base <ветка ТП>] [--timeout <длительность>] [--reworks <предел>] [--kilo <путь>] [--slots <предел>] [--recover | --recheck] " + executorFlagsUsage + "\n"
 const admitUsage = "kilo-man admit --db <база SQLite> --task <id> [--github <owner/name>] [--checks <имена через запятую>] [--reviewer <учётная запись>] [--allow <путь>] [--base <ветка ТП>] " + executorFlagsUsage + "\n"
 const mergeUsage = "kilo-man merge --db <база SQLite> --task <id> [--github <owner/name>] [--checks <имена через запятую>] [--reviewer <учётная запись>] [--allow <путь>] [--base <ветка ТП>] [--merge-method <merge|squash|rebase>] [--repo <репозиторий ТП>] " + executorFlagsUsage + "\n"
 const executorUsage = "kilo-man executor --listen <адрес> --logs <каталог> [--kilo <путь>] [--sessions-only]\n" +
@@ -46,8 +46,11 @@ const sessionUsage = "kilo-man session --db <база SQLite> --call <id> [--for
 	"Результат бывает большим — перенаправляйте в файл на хосте. Рассуждения модели в GitHub не публикуются.\n"
 const webUsage = "kilo-man web --db <база SQLite> --listen <адрес> --user <имя> --password-file <файл> [--slots <предел>]\n"
 
-// policyUsage says where the arguments in square brackets come from for a registered project.
-const policyUsage = "\nДля зарегистрированного ТП репозиторий, рабочая ветка, обязательные проверки, reviewer и разрешённые пути берутся из его политики: аргумент в квадратных скобках принимается, когда совпадает с ней или опущен, и отклоняется, когда расходится.\n"
+// policyUsage says where the arguments in square brackets come from for a registered project: the
+// trusted parameters from its policy, and the settings of the application — the model of the roles
+// and the method of the merge — from their effective values, as change 003 says. Without a
+// registered project the flags are free, as in M1.
+const policyUsage = "\nДля зарегистрированного ТП репозиторий, рабочая ветка, обязательные проверки, reviewer и разрешённые пути берутся из его политики: аргумент в квадратных скобках принимается, когда совпадает с ней или опущен, и отклоняется, когда расходится. Модель ролей и метод мержа берутся из действующих значений — политики ТП, иначе файла умолчаний установки: опущенный флаг берёт действующее значение, совпавший принимается, расходящийся отклоняет команду с именем файла, где оно задано.\n"
 
 // usage is the general text of the usage with the line of every command of run. A merge lost
 // web from it in PR #38; TestUsageListsEveryCommand catches such a loss.
@@ -496,7 +499,7 @@ func runCall(args []string, stdout, stderr io.Writer) int {
 	worktree := flags.String("worktree", "", "абсолютный путь worktree задачи")
 	branch := flags.String("branch", "", "ветка задачи")
 	role := flags.String("role", "", "роль, например developer или reviewer")
-	model := flags.String("model", "", "модель в виде provider/model")
+	model := flags.String("model", "", "модель в виде provider/model; для зарегистрированного ТП — действующее значение политики или файла умолчаний установки")
 	variant := flags.String("variant", "", "поддерживаемый моделью уровень рассуждения")
 	timeout := flags.Duration("timeout", roleTimeout, "предел времени вызова")
 	message := flags.String("message", "", "сообщение по issue")
@@ -510,8 +513,10 @@ func runCall(args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
+	// The model is required from the command line alone for an installation without a
+	// registered project; the project of the task decides below.
 	if flags.NArg() != 0 || *db == "" || *task <= 0 || *repo == "" || *worktree == "" || *branch == "" ||
-		*role == "" || *model == "" || *message == "" {
+		*role == "" || *message == "" {
 		fmt.Fprintln(stderr, "Укажите --db, положительный --task, --repo, --worktree, --branch, --role, --model и --message без позиционных аргументов.")
 		flags.Usage()
 		return 2
@@ -528,17 +533,22 @@ func runCall(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer st.Close()
-	// For a registered project the working branch comes from its policy: an argument that
-	// names another branch refuses the call before the worktree is touched.
+	// For a registered project the working branch and the model come from their effective
+	// values: an argument that names another one refuses the call before the worktree is
+	// touched. The model has no value built in: without one in the policy or the file of the
+	// defaults the call needs the flag, as an installation without a registered project does.
 	settings, err := projectOf(context.Background(), st, *task)
 	if err != nil {
 		return refused(stderr, err)
 	}
 	if settings != nil {
-		if *base != "" && prBranch(*base) != prBranch(settings.Working) {
-			return refused(stderr, substitution(settings, "--base", *base, settings.Working))
+		if err := (governed{base: base, model: model}).take(settings); err != nil {
+			return refused(stderr, err)
 		}
-		*base = settings.Working
+	} else if *model == "" {
+		fmt.Fprintln(stderr, "Укажите --db, положительный --task, --repo, --worktree, --branch, --role, --model и --message без позиционных аргументов.")
+		flags.Usage()
+		return 2
 	}
 	if *base == "" {
 		*base = defaultBase
@@ -1063,7 +1073,7 @@ func runDispatch(args []string, stdout, stderr io.Writer) int {
 	spec := flags.String("spec", "", "ссылка на принятую редакцию ТЗ")
 	checks := flags.String("checks", "", "имена обязательных проверок через запятую")
 	reviewer := flags.String("reviewer", "", "учётная запись GitHub роли reviewer")
-	model := flags.String("model", "", "модель в виде provider/model")
+	model := flags.String("model", "", "модель в виде provider/model; для зарегистрированного ТП — действующее значение политики или файла умолчаний установки")
 	timeout := flags.Duration("timeout", roleTimeout, "предел времени вызова")
 	reworks := flags.Int("reworks", 0, "предел доработок задачи, по умолчанию 3")
 	kilo := flags.String("kilo", "kilo", "путь к Kilo CLI")
@@ -1100,19 +1110,19 @@ func runDispatch(args []string, stdout, stderr io.Writer) int {
 	}
 	defer st.Close()
 	ctx := context.Background()
-	// For a registered project the trusted parameters come from its policy; the installation
-	// without one takes them from the arguments as in M1.
+	// For a registered project the trusted parameters come from its policy and the model from
+	// its effective value; the installation without one takes them from the arguments as in M1.
 	settings, err := projectOf(ctx, st, *task)
 	if err != nil {
 		return refused(stderr, err)
 	}
 	if settings != nil {
-		if *repo == "" || *worktree == "" || *branch == "" || *spec == "" || *model == "" {
+		if *repo == "" || *worktree == "" || *branch == "" || *spec == "" {
 			fmt.Fprintln(stderr, dispatchProjectParams)
 			flags.Usage()
 			return 2
 		}
-		if err := (governed{repo: githubRepo, base: base, checks: checks, reviewer: reviewer}).take(settings); err != nil {
+		if err := (governed{repo: githubRepo, base: base, checks: checks, reviewer: reviewer, model: model}).take(settings); err != nil {
 			return refused(stderr, err)
 		}
 	} else {
@@ -1263,7 +1273,7 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 	base := flags.String("base", "", "рабочая ветка ТП в виде origin/develop или develop; с «/» в имени — вместе с удалённым хранилищем, как origin/e2e/m1; по умолчанию origin/develop, для зарегистрированного ТП — из политики")
 	checks := flags.String("checks", "", "имена обязательных проверок через запятую")
 	reviewer := flags.String("reviewer", "", "учётная запись GitHub роли reviewer")
-	method := flags.String("merge-method", github.MergeCommit, "метод мержа: merge, squash или rebase")
+	method := flags.String("merge-method", "", "метод мержа: merge, squash или rebase; по умолчанию merge, для зарегистрированного ТП — действующее значение политики или файла умолчаний установки")
 	var allowed []string
 	flags.Func("allow", "разрешённый путь ТП, файл или каталог; повторяется для каждого пути", func(path string) error {
 		allowed = append(allowed, path)
@@ -1297,8 +1307,12 @@ func runMerge(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return refused(stderr, err)
 	}
+	// For a registered project the trusted parameters come from its policy and the method of
+	// the merge from its effective value; the installation without one takes them from the
+	// arguments as in M1, where the method without a flag is a merge commit.
 	if settings != nil {
-		if err := (governed{repo: githubRepo, base: base, checks: checks, reviewer: reviewer, allowed: &allowed}).take(settings); err != nil {
+		if err := (governed{repo: githubRepo, base: base, checks: checks, reviewer: reviewer, allowed: &allowed,
+			method: method}).take(settings); err != nil {
 			return refused(stderr, err)
 		}
 	} else if names := checkNames(*checks); *githubRepo == "" || *reviewer == "" || len(names) == 0 {
@@ -1386,50 +1400,111 @@ func prBranch(base string) string {
 const defaultBase = "origin/develop"
 
 const dispatchParams = "Укажите --db, положительный --task, --github, --repo, --worktree, --branch, --spec, --checks, --reviewer и --model без позиционных аргументов."
-const dispatchProjectParams = "Укажите --repo, --worktree, --branch, --spec и --model без позиционных аргументов: --github, --base, --checks и --reviewer зарегистрированный ТП берёт из своей политики."
+const dispatchProjectParams = "Укажите --repo, --worktree, --branch и --spec без позиционных аргументов: --github, --base, --checks и --reviewer зарегистрированный ТП берёт из своей политики, --model — из политики ТП или файла умолчаний установки."
 const admitParams = "Укажите --db, положительный --task, --github, --checks и --reviewer без позиционных аргументов."
 
 // governed are the arguments of the commands of the dispatcher that the policy of a
 // registered project sets: the repository, the working branch, the names of the required
-// checks, the account of the reviewer and the paths a pull request may change. The last one
-// is nil for a command without --allow.
+// checks, the account of the reviewer and the paths a pull request may change; and the
+// settings of the application a flag repeats — the model of the roles and the method of the
+// merge —, whose effective values the policy, the file of the defaults of the installation or
+// the program names. Every pointer is nil for a command without that flag: run passes the
+// branch and the model alone, merge the method, and only dispatch and merge pass them all.
 type governed struct {
 	repo     *string
 	base     *string
 	checks   *string
 	reviewer *string
 	allowed  *[]string
+	model    *string
+	method   *string
 }
 
 // take fills the arguments the command left out with the values of the policy and refuses an
 // argument that names another value: the policy is the source, and the command line can only
 // repeat it. An argument that repeats the policy in another form — another case of the name,
-// the branch without its remote, another order of the names — counts as the same.
+// the branch without its remote, another order of the names — counts as the same. The model of
+// the roles and the method of the merge follow the rule of the trusted arguments over their
+// effective values, as setting says.
 func (g governed) take(pol *policy.Policy) error {
-	if *g.repo != "" && !strings.EqualFold(*g.repo, pol.Repo) {
-		return substitution(pol, "--github", *g.repo, pol.Repo)
+	if g.repo != nil {
+		if *g.repo != "" && !strings.EqualFold(*g.repo, pol.Repo) {
+			return substitution(pol, "--github", *g.repo, pol.Repo)
+		}
+		*g.repo = pol.Repo
 	}
-	*g.repo = pol.Repo
-	if *g.base != "" && prBranch(*g.base) != prBranch(pol.Working) {
-		return substitution(pol, "--base", *g.base, pol.Working)
+	if g.base != nil {
+		if *g.base != "" && prBranch(*g.base) != prBranch(pol.Working) {
+			return substitution(pol, "--base", *g.base, pol.Working)
+		}
+		*g.base = pol.Working
 	}
-	*g.base = pol.Working
-	if *g.checks != "" && !policy.SameSet(checkNames(*g.checks), pol.CheckNames()) {
-		return substitution(pol, "--checks", *g.checks, strings.Join(pol.CheckNames(), ", "))
+	if g.checks != nil {
+		if *g.checks != "" && !policy.SameSet(checkNames(*g.checks), pol.CheckNames()) {
+			return substitution(pol, "--checks", *g.checks, strings.Join(pol.CheckNames(), ", "))
+		}
+		*g.checks = strings.Join(pol.CheckNames(), ", ")
 	}
-	*g.checks = strings.Join(pol.CheckNames(), ", ")
-	if *g.reviewer != "" && !strings.EqualFold(*g.reviewer, pol.Reviewer) {
-		return substitution(pol, "--reviewer", *g.reviewer, pol.Reviewer)
+	if g.reviewer != nil {
+		if *g.reviewer != "" && !strings.EqualFold(*g.reviewer, pol.Reviewer) {
+			return substitution(pol, "--reviewer", *g.reviewer, pol.Reviewer)
+		}
+		*g.reviewer = pol.Reviewer
 	}
-	*g.reviewer = pol.Reviewer
-	if g.allowed == nil {
+	if g.allowed != nil {
+		if len(*g.allowed) != 0 && !policy.SameSet(*g.allowed, pol.Paths) {
+			return substitution(pol, "--allow", strings.Join(*g.allowed, ", "), strings.Join(pol.Paths, ", "))
+		}
+		*g.allowed = pol.Paths
+	}
+	if g.model != nil {
+		if err := setting(pol, "--model", "model", g.model, pol.Model); err != nil {
+			return err
+		}
+		if *g.model == "" {
+			return fmt.Errorf("не задана модель ролей: назовите model в файле умолчаний %s или в политике ТП %s",
+				pol.DefaultsPath, pol.Path)
+		}
+	}
+	if g.method != nil {
+		return setting(pol, "--merge-method", "merge_method", g.method, pol.MergeMethod)
+	}
+	return nil
+}
+
+// setting is the rule of the trusted arguments for a flag that repeats a setting of the
+// application — the model of the roles by the key model, the method of the merge by
+// merge_method — over its effective value for the registered project: the one the policy names,
+// else the one the file of the defaults of the installation names, else the value built into the
+// program. A flag left out takes the effective value; one that names it counts as the same; one
+// that names another value refuses the command and names the file the effective value is set in.
+// The model has no value built in: while nobody names it, the flag acts for this run alone.
+func setting(pol *policy.Policy, flag, key string, given *string, effective string) error {
+	switch {
+	case *given == "":
+		*given = effective
+		return nil
+	case effective == "", *given == effective:
 		return nil
 	}
-	if len(*g.allowed) != 0 && !policy.SameSet(*g.allowed, pol.Paths) {
-		return substitution(pol, "--allow", strings.Join(*g.allowed, ", "), strings.Join(pol.Paths, ", "))
+	return divergence(pol, flag, key, *given, effective)
+}
+
+// divergence is the refusal of a flag that repeats a setting of the application with another
+// value than the effective one for the registered project. The cause names the file the
+// effective value is set in; for the value built into the program it names both files where the
+// project can set it instead.
+func divergence(pol *policy.Policy, flag, key, given, effective string) error {
+	switch pol.Source(key) {
+	case policy.SourceDefaults:
+		return fmt.Errorf("аргумент %s %q расходится с умолчаниями установки для ТП %s: в файле умолчаний %s задано %q",
+			flag, given, pol.Repo, pol.DefaultsPath, effective)
+	case policy.SourcePolicy:
+		return substitution(pol, flag, given, effective)
 	}
-	*g.allowed = pol.Paths
-	return nil
+	return fmt.Errorf("аргумент %s %q расходится с действующим для ТП %s значением %q, вшитым в программу: "+
+		"назовите %s в политике %s или в файле умолчаний %s, чтобы его изменить",
+		flag, given, pol.Repo, effective, key, pol.Path, pol.DefaultsPath)
 }
 
 // substitution is the refusal of an argument of the command line that names another value

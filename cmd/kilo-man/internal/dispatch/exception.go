@@ -65,23 +65,36 @@ type Exception struct {
 	// answer decides for the project. The policy of the project satisfies it.
 	Version  string
 	Deciders notice.Deciders
+
+	// From says, by the flag of the human, where its effective value comes from — the policy of
+	// the project, the file of the defaults of the installation or the program —, and
+	// DefaultsVersion is the version of that file. The reason of an attempt names the file the
+	// decision of the coordinator was taken by. A rule built without them, as the tests of the
+	// dispatcher build it, names the policy alone.
+	From            map[string]policy.Source
+	DefaultsVersion string
 }
 
 // CoordinatorDecision starts the part of a reason that names the source of a decision of the
-// coordinator: a flag of the policy of the project that is turned off, not a human. The panel
-// reads the flag of it.
+// coordinator: a flag of the human that is turned off, not a human. The panel reads the flag and
+// the file of it.
 const CoordinatorDecision = "решение КМ: human."
 
-// decidedBy names the source of the decision of the coordinator by a flag of the policy of the
-// project that is turned off: not a human.
-func decidedBy(flag, version string) string {
-	return "; " + CoordinatorDecision + flag + " = false (политика " + version + ")"
+// decidedBy names the source of the decision of the coordinator by a flag of the human that is
+// turned off — not a human —, by the file the effective value of the flag comes from: the file
+// of the defaults of the installation or the policy of the project, each by its version. The
+// value built into the program is on for every flag of the human, so it decides nothing here.
+func (e *Exception) decidedBy(flag string) string {
+	if e.From[flag] == policy.SourceDefaults {
+		return "; " + CoordinatorDecision + flag + " = false (умолчания " + e.DefaultsVersion + ")"
+	}
+	return "; " + CoordinatorDecision + flag + " = false (политика " + e.Version + ")"
 }
 
 // coordinatorDecision names the source of the decision that ends an attempt without success:
-// the coordinator by the flag human.exception of the policy of the project, not a human.
-func coordinatorDecision(version string) string {
-	return decidedBy(policy.FlagException, version)
+// the coordinator by the flag human.exception, not a human.
+func (e *Exception) coordinatorDecision() string {
+	return e.decidedBy(policy.FlagException)
 }
 
 // versionOf is the version of the object of the notice of the attempt: the commit of the pull
@@ -191,7 +204,7 @@ func (d *Dispatcher) needsHuman(ctx context.Context, attempt store.Attempt, call
 		return Result{}, err
 	}
 	if d.config.Exception != nil && !d.config.Exception.Human {
-		return d.unsuccessful(ctx, attempt, call, cause+coordinatorDecision(d.config.Exception.Version))
+		return d.unsuccessful(ctx, attempt, call, cause+d.config.Exception.coordinatorDecision())
 	}
 	if err := d.github.AddLabels(ctx, d.config.Repo, task.Number, []string{store.LabelNeedsHuman}); err != nil {
 		return Result{}, fmt.Errorf("переход к ожиданию человека не сохранён, задача %d: %w", task.ID, err)
@@ -330,7 +343,7 @@ func (d *Dispatcher) waited(ctx context.Context, attempt store.Attempt) (Result,
 		if err != nil {
 			return Result{}, err
 		}
-		return d.unsuccessful(ctx, attempt, call, attempt.Reason+coordinatorDecision(d.config.Exception.Version))
+		return d.unsuccessful(ctx, attempt, call, attempt.Reason+d.config.Exception.coordinatorDecision())
 	}
 	task, err := d.store.TaskByID(ctx, attempt.TaskID)
 	if err != nil {

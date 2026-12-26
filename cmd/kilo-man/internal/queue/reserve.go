@@ -55,7 +55,8 @@ type Checked struct {
 // its issue and the common limit of the simultaneously running agents. Label is the label of
 // the background path, empty for the command of the command line: with a label the issue has
 // to carry it right before the reserve, or the start is cancelled. Checked belongs to the
-// background path too: the reserve compares its own reading with it.
+// background path too: the reserve compares its own reading with it, and a reserve of that
+// path that names no label takes the effective label of the project.
 type Input struct {
 	Project string
 	Issue   int
@@ -79,15 +80,16 @@ type Reservation struct {
 // the policy is checked against the local clone before GitHub is asked, as the connection
 // does; the issue must belong to the registered repository, be open and be written by a
 // trusted initiator of the policy. With the label of the background path the issue has to
-// carry the label at the reserve, as change 001 says; when it carries it no more, the start
-// is cancelled with ErrLabelRemoved — unless the task has an active attempt already, which
-// the label no longer concerns. With Checked the reserve reads the issue and its predecessors
-// again and refuses with ErrInputChanged what differs from the verified reading, so that the
-// attempt keeps exactly the body that was confirmed. A refusal names its cause and reserves
-// nothing, and a busy slot leaves no partial reservation. When the task has an active attempt
-// already — a repeated command or a race with the background poll —, the identifiers of that
-// attempt are returned: no second attempt is created, and the slot is reported as absent when
-// the attempt released it for a wait.
+// carry the label at the reserve, as change 001 says — the label the input names, or the
+// effective label of the project for a reserve of that path that names none —; when it carries
+// it no more, the start is cancelled with ErrLabelRemoved — unless the task has an active
+// attempt already, which the label no longer concerns. With Checked the reserve reads the issue
+// and its predecessors again and refuses with ErrInputChanged what differs from the verified
+// reading, so that the attempt keeps exactly the body that was confirmed. A refusal names its
+// cause and reserves nothing, and a busy slot leaves no partial reservation. When the task has
+// an active attempt already — a repeated command or a race with the background poll —, the
+// identifiers of that attempt are returned: no second attempt is created, and the slot is
+// reported as absent when the attempt released it for a wait.
 func Reserve(ctx context.Context, st *store.Store, gh IssueReader, in Input) (Reservation, error) {
 	if in.Issue <= 0 {
 		return Reservation{}, fmt.Errorf("%w: номер issue должен быть положительным, получен %d", store.ErrInvalid, in.Issue)
@@ -98,6 +100,9 @@ func Reserve(ctx context.Context, st *store.Store, gh IssueReader, in Input) (Re
 	project, settings, err := prepare(ctx, st, in.Project)
 	if err != nil {
 		return Reservation{}, err
+	}
+	if in.Checked != nil {
+		in.Label = labelOf(in.Label, settings)
 	}
 	issue, err := gh.Issue(ctx, project.Name, in.Issue)
 	if err != nil {
@@ -161,6 +166,17 @@ func prepare(ctx context.Context, st *store.Store, name string) (store.Project, 
 		return store.Project{}, policy.Policy{}, err
 	}
 	return project, settings, nil
+}
+
+// labelOf names the label of the background path of the project: the one the input names — as
+// the flag of the service does —, else the effective label of the project: the one its policy
+// names, else the one the file of the defaults of the installation names, else the value built
+// into the program.
+func labelOf(named string, settings policy.Policy) string {
+	if named != "" {
+		return named
+	}
+	return settings.Label
 }
 
 // admitted refuses the issue the registered project does not issue: one of another repository,

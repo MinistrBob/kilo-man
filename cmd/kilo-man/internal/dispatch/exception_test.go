@@ -853,3 +853,148 @@ func TestNewMergerTakesThePauseAndTheException(t *testing.T) {
 		}
 	}
 }
+
+// TestTheDecisionOfTheCoordinatorNamesTheFileTheFlagComesFrom covers change 003, section 7.6, in
+// the dispatcher: the reason of an attempt the coordinator decided names the file the effective
+// value of the flag comes from. A flag the project takes from the file of the defaults of the
+// installation is named with that file and its version — «решение КМ: human.exception = false
+// (умолчания <версия>)» —; a flag the policy of the project names keeps «(политика <версия>)»,
+// as does a rule that knows no source. It holds for the exception that ends the attempt without
+// success and for the wait for the approval of the merge that the flag turned off ends.
+func TestTheDecisionOfTheCoordinatorNamesTheFileTheFlagComesFrom(t *testing.T) {
+	const defaultsVersion = "defaults-7"
+	// overTheDefaults is the rule of withPolicy(false) of a project that takes the flag from
+	// the file of the defaults of the installation.
+	overTheDefaults := func(flag string) *Exception {
+		return &Exception{Human: false, AutoMerge: true, Version: policyVersion, Deciders: theOwner,
+			DefaultsVersion: defaultsVersion, From: map[string]policy.Source{flag: policy.SourceDefaults}}
+	}
+	if got, want := overTheDefaults(ExceptionKind).coordinatorDecision(),
+		"; "+CoordinatorDecision+"exception = false (умолчания "+defaultsVersion+")"; got != want {
+		t.Errorf("решение КМ по исключению из умолчаний = %q; want %q", got, want)
+	}
+	if got, want := overTheDefaults(PRKind).decidedBy(PRKind),
+		"; "+CoordinatorDecision+"pr = false (умолчания "+defaultsVersion+")"; got != want {
+		t.Errorf("решение КМ по мержу из умолчаний = %q; want %q", got, want)
+	}
+	// Флаг, названный политикой, и правило без источника называют политику.
+	if got, want := overTheDefaults(ExceptionKind).decidedBy(PRKind),
+		"; "+CoordinatorDecision+"pr = false (политика "+policyVersion+")"; got != want {
+		t.Errorf("решение КМ по флагу из политики = %q; want %q", got, want)
+	}
+	if got, want := (&Exception{Version: policyVersion}).coordinatorDecision(),
+		"; "+CoordinatorDecision+"exception = false (политика "+policyVersion+")"; got != want {
+		t.Errorf("решение КМ правила без источника = %q; want %q", got, want)
+	}
+
+	// Исключение задачи: попытка завершается решением КМ с источником — умолчания установки.
+	f := newFixture(t, 1)
+	f.config.Exception = overTheDefaults(ExceptionKind)
+	f.rebuild()
+	ended := f.exhaustTheReview()
+	tail := "; решение КМ: human.exception = false (умолчания " + defaultsVersion + ")"
+	if ended.Stage != store.StageUnsuccessful || !strings.HasSuffix(ended.Reason, tail) ||
+		strings.Contains(ended.Reason, "(политика ") || len(noticesOf(t, f)) != 0 {
+		t.Fatalf("Step() = %+v, обращения %+v; want попытка без успеха с причиной, кончающейся %q, и без обращения",
+			ended, noticesOf(t, f), tail)
+	}
+	f.expectStage(store.StageUnsuccessful, headA, tail)
+
+	// Ожидание одобрения мержа, пока флаг пришёл из умолчаний: обращение отозвано, попытка
+	// вернулась в reviewed с решением КМ, называющим умолчания, и шаг мержа мержит по правилу.
+	g := newFixture(t, 0)
+	g.approvalPolicy(false, false)
+	g.reviewedOn(headB, commentB, fixedOnB)
+	g.asksFor(PRKind)
+	g.config.Exception.AutoMerge = true
+	g.config.Exception.DefaultsVersion = defaultsVersion
+	g.config.Exception.From = map[string]policy.Source{PRKind: policy.SourceDefaults}
+	g.rebuild()
+	back := g.step()
+	if back.Stage != store.StageReviewed || back.SHA != headB ||
+		!strings.Contains(back.Reason, "решение КМ: human.pr = false (умолчания "+defaultsVersion+")") ||
+		strings.Contains(back.Reason, "(политика "+policyVersion+")") || len(g.gh.unlabeled) != 1 {
+		t.Fatalf("Step() после выключения флага = %+v, снятий %d; want reviewed с решением КМ из умолчаний и снятой меткой",
+			back, len(g.gh.unlabeled))
+	}
+	g.setCI(mergeM, notStarted)
+	if merged := g.merge(); merged.Stage != store.StageTargetCI || merged.Merge != mergeM {
+		t.Errorf("Merge() после выключения флага = %+v; want мерж по правилу политики", merged)
+	}
+}
+
+// TestTheRuleOfTwoProjectsLeadsTheAttemptByTheirOwnFlags covers the examples of the two projects
+// of change 003, section 4, through the rule the commands and the service take from the policy
+// (ExceptionOf). Project A, whose policy has no key human, keeps human.exception built in: its
+// exception goes to the human with a notice. Project B, whose policy turns human.exception off
+// and agent.branch_autoupdate on, ends the attempt by the decision of the coordinator that names
+// the policy by its version; after the PASS its merge waits for the approval of the owner —
+// human.pr is on in its policy —, and the working branch that moved after the PASS is updated by
+// the coordinator without a notice of the kind base-moved, within change 002.
+func TestTheRuleOfTwoProjectsLeadsTheAttemptByTheirOwnFlags(t *testing.T) {
+	projectA := policy.Policy{Path: "/data/km/tp-a.json", Version: "policy-a", Owner: "MinistrBob"}
+	projectB := policy.Policy{Path: "/data/km/tp-b.json", Version: "policy-b", Owner: "MinistrBob",
+		Human: map[string]bool{policy.FlagPR: true, policy.FlagException: false},
+		Agent: map[string]bool{policy.FlagBranchAutoupdate: true}}
+
+	t.Run("project A goes to the human", func(t *testing.T) {
+		f := newFixture(t, 1)
+		f.config.Exception = ExceptionOf(&projectA)
+		f.rebuild()
+		if rule := f.config.Exception; !rule.Human || rule.AutoMerge || rule.AutoUpdate ||
+			rule.From[ExceptionKind] != policy.SourceBuiltIn {
+			t.Fatalf("правило ТП A = %+v; want ожидание человека по вшитому human.exception", rule)
+		}
+		ended := f.exhaustTheReview()
+		if ended.Stage != store.StageNeedsHuman || len(noticesOf(t, f)) != 1 || len(f.gh.labeled) != 1 {
+			t.Fatalf("Step() = %+v, обращения %+v, метки %+v; want ожидание человека с обращением и меткой",
+				ended, noticesOf(t, f), f.gh.labeled)
+		}
+	})
+	t.Run("project B ends the attempt by the decision of the coordinator", func(t *testing.T) {
+		f := newFixture(t, 1)
+		f.config.Exception = ExceptionOf(&projectB)
+		f.rebuild()
+		// The sources of the flags are read by policy.Load from the files; a policy built by
+		// hand knows none, and the reason then names the policy — as the files of project B do.
+		if rule := f.config.Exception; rule.Human || rule.AutoMerge || !rule.AutoUpdate {
+			t.Fatalf("правило ТП B = %+v; want решение КМ по исключению, вопрос о мерже и обновление ветки КМ", rule)
+		}
+		ended := f.exhaustTheReview()
+		if tail := "; решение КМ: human.exception = false (политика policy-b)"; ended.Stage != store.StageUnsuccessful ||
+			!strings.HasSuffix(ended.Reason, tail) || len(noticesOf(t, f)) != 0 || len(f.gh.labeled) != 0 {
+			t.Fatalf("Step() = %+v, обращения %+v, метки %+v; want попытка без успеха с причиной, кончающейся %q, "+
+				"без обращения и метки", ended, noticesOf(t, f), f.gh.labeled, tail)
+		}
+	})
+	t.Run("project B waits for the approval and updates the moved branch by itself", func(t *testing.T) {
+		f := newFixture(t, 0)
+		f.config.Exception = ExceptionOf(&projectB)
+		f.rebuild()
+		f.reviewedOn(headB, commentB, fixedOnB)
+		f.gh.branch = newBase
+		f.updateTo(head(3))
+		got := f.merge()
+		if got.Stage != store.StageWaitingPRCI || got.SHA != head(3) || len(f.gh.merges) != 0 || len(f.gh.labeled) != 0 ||
+			len(f.roles.updates) != 1 || f.roles.updates[0] != branch+"<-origin/develop" || len(noticesOf(t, f)) != 0 {
+			t.Fatalf("Merge() с ушедшей базой = %+v, запросы %+v, метки %+v, обновления %+v, обращения %+v; want новый цикл "+
+				"на %s после одного обновления ветки КМ, без обращения base-moved и без запроса мержа", got, f.gh.merges,
+				f.gh.labeled, f.roles.updates, noticesOf(t, f), head(3))
+		}
+		// Новый коммит прошёл ревью: мерж ждёт одобрения владельца — human.pr включён в политике ТП B.
+		if reviewed := f.step(); reviewed.Stage != store.StageReviewing || reviewed.SHA != head(3) {
+			t.Fatalf("Step() = %+v; want %s на %s: новое ревью", reviewed, store.StageReviewing, head(3))
+		}
+		passedOn(f, head(3), prURL+"#issuecomment-97", commentA+"#1 | FIXED | тест TestSecond проходит на "+head(3))
+		if reviewed := f.step(); reviewed.Stage != store.StageReviewed || reviewed.SHA != head(3) {
+			t.Fatalf("Step() после PASS = %+v; want %s на %s", reviewed, store.StageReviewed, head(3))
+		}
+		asked := f.merge()
+		if asked.Stage != store.StageNeedsHuman || asked.SHA != head(3) || len(f.gh.merges) != 0 ||
+			!strings.Contains(asked.Reason, "нужно одобрение владельца (human.pr = true, политика policy-b)") ||
+			len(noticesOf(t, f)) != 1 || noticesOf(t, f)[0].Kind != PRKind {
+			t.Fatalf("Merge() после PASS = %+v, запросы %+v, обращения %+v; want ожидание одобрения владельца по human.pr "+
+				"из политики ТП B и без запроса мержа", asked, f.gh.merges, noticesOf(t, f))
+		}
+	})
+}

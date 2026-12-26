@@ -167,8 +167,9 @@ type Attempts struct {
 // written. While the attempt waits for the owner, Source names the wait and Link the discussion
 // the owner answers in. An attempt that ended without success names the owner and the action in
 // the comment Link points to — the refusal to continue the task or the refusal of the approval
-// of the merge —, or the coordinator deciding by the flag of the policy of the project the
-// reason names, human.exception when it names none; then Link is the issue of the task.
+// of the merge —, or the coordinator deciding by the flag of the human the reason names —
+// human.exception when it names none —, with where the value of the flag comes from: the policy
+// of the project or the defaults of the application; then Link is the issue of the task.
 type Resolution struct {
 	Source string
 	Link   string
@@ -396,7 +397,8 @@ func (r *Reader) card(ctx context.Context, st *store.Store, taskID int64) (Card,
 // and the action when a decision of the owner stands — the latest notice of the exception, or
 // the latest notice of an approval of the merge the owner refused; an approval of the merge
 // alone ended nothing — with a decision that was not taken back —, and the coordinator by the
-// flag of the policy otherwise: no notice was ever made, or the wait ended without a decision.
+// flag of the human otherwise, with the file the value of the flag comes from: no notice was
+// ever made, or the wait ended without a decision.
 // Any other attempt has none.
 func (r *Reader) resolution(ctx context.Context, st *store.Store, attempt store.Attempt, issueURL string,
 	question *Question) (*Resolution, error) {
@@ -433,22 +435,35 @@ func (r *Reader) resolution(ctx context.Context, st *store.Store, attempt store.
 		}
 		break
 	}
-	return &Resolution{Source: "решение КМ по правилу human." + decidedBy(attempt.Reason) + " = false политики ТП",
-		Link: issueURL}, nil
+	flag, from := decidedBy(attempt.Reason)
+	return &Resolution{Source: "решение КМ по правилу human." + flag + " = false " + from, Link: issueURL}, nil
 }
 
-// decidedBy names the flag of the policy the coordinator decided by, as the reason of the
-// attempt names it after the lead the dispatcher writes; the exception when it names none.
-func decidedBy(reason string) string {
+// Sources of a decision of the coordinator as the card names them: the policy of the project or
+// the file of the defaults of the installation — the panel reads it out of the text of the reason
+// and does not read the file of the defaults itself.
+const (
+	ofThePolicy   = "политики ТП"
+	ofTheDefaults = "умолчаний приложения"
+)
+
+// decidedBy names the flag of the human the coordinator decided by, as the reason of the attempt
+// names it after the lead the dispatcher writes, and where the effective value of the flag comes
+// from: the file of the defaults of the installation when the reason names it so, the policy of
+// the project otherwise. The flag is the exception when the reason names none.
+func decidedBy(reason string) (flag, from string) {
 	_, rest, found := strings.Cut(reason, dispatch.CoordinatorDecision)
 	if !found {
-		return dispatch.ExceptionKind
+		return dispatch.ExceptionKind, ofThePolicy
 	}
-	flag, _, off := strings.Cut(rest, " = false")
+	flag, tail, off := strings.Cut(rest, " = false")
 	if !off || flag == "" {
-		return dispatch.ExceptionKind
+		return dispatch.ExceptionKind, ofThePolicy
 	}
-	return flag
+	if strings.HasPrefix(tail, " (умолчания ") {
+		return flag, ofTheDefaults
+	}
+	return flag, ofThePolicy
 }
 
 // sync returns what the store knows about the sync with GitHub. An access that began and was

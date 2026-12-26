@@ -205,7 +205,7 @@ func (d *Dispatcher) mergePull(ctx context.Context, attempt store.Attempt) (Merg
 		// human.protected = false: the change of the gates is not among the operations the policy
 		// lists, and the coordinator rejects it: the pull request is not merged.
 		done, err := d.unsuccessful(ctx, attempt, store.Call{}, strings.Join(decision.Reasons, "; ")+
-			decidedBy(policy.FlagProtected, d.config.Exception.Version))
+			d.config.Exception.decidedBy(policy.FlagProtected))
 		return MergeResult{Result: done, Admission: &decision}, err
 	}
 	kind, err := d.approvalWaiting(ctx, attempt.ID, decision)
