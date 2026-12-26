@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/policy"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/runner"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
@@ -79,7 +80,8 @@ func TestTheServiceLeadsAProjectOnlyUnderAgentAutomation(t *testing.T) {
 // TestTheServiceStopsLeadingAProjectWhosePolicyTurnsTheLeadingOff covers the policy that changes
 // while the service runs: the service reads it anew before every round, so a project whose key
 // is turned off is passed by from the next round on — the task in flight is left where it
-// stands —, and a policy that cannot be read keeps the round from acting with its cause.
+// stands —, a policy that cannot be read keeps the round from acting with its cause, and so does
+// a file of the defaults of the installation that cannot be used.
 func TestTheServiceStopsLeadingAProjectWhosePolicyTurnsTheLeadingOff(t *testing.T) {
 	s := serviceFixtureOf(t, autoPolicy, false)
 	f := s.fixture
@@ -119,6 +121,28 @@ func TestTheServiceStopsLeadingAProjectWhosePolicyTurnsTheLeadingOff(t *testing.
 	if err != nil || round.Poll != nil || !strings.Contains(round.PollError, "политика") || len(round.Steps) != 0 {
 		t.Fatalf("раунд с нечитаемой политикой = %+v, %v; want без действий с причиной", round, err)
 	}
+
+	// The file of the defaults of the installation is read anew in the same moment: a file that
+	// cannot be used keeps the round with its path and its cause, and a corrected file lets the
+	// round act again from the next one on.
+	if err := os.WriteFile(path, content, 0644); err != nil {
+		t.Fatal(err)
+	}
+	defaults := policy.DefaultsPath(s.dbPath)
+	if err := os.WriteFile(defaults, []byte(`{"lable": "status:ready"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cause := "умолчания " + defaults + `: недействительны: неизвестный ключ "lable"`
+	round, err = s.svc.Round(ctx)
+	if err != nil || round.Poll != nil || !strings.Contains(round.PollError, cause) || len(round.Steps) != 0 ||
+		len(f.roles.commands) != 1 {
+		t.Fatalf("раунд с недействительными умолчаниями = %+v, %v, вызовов %d; want без действий с причиной умолчаний",
+			round, err, len(f.roles.commands))
+	}
+	if err := os.WriteFile(defaults, []byte("{}"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	stepOf(t, s.round())
 }
 
 // TestServePassesAProjectByWithoutFailing covers the command coordinator --lead with a project
