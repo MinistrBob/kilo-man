@@ -156,6 +156,70 @@ func TestRolesRunThroughOneSlot(t *testing.T) {
 	}
 }
 
+func TestCallPutsTheSessionIntoTheRecordAtTheFirstEvent(t *testing.T) {
+	// The local mode follows the rule of the container mode: the number of the session goes into
+	// the record of the call as soon as the events of the run name it, while the role works, and
+	// another process of the coordinator reads the record with the number. The number is no
+	// report: the record stays unconfirmed and without an error until the end, and the session
+	// of the task is saved with the end alone.
+	f := newFixture(t, 1)
+	scenario(t, f.dir, "mode", "gate")
+	t.Cleanup(func() { _ = os.WriteFile(filepath.Join(f.dir, "release"), []byte("yes"), 0644) })
+	ctx := context.Background()
+	task, attempt := f.reserved.Task.ID, f.reserved.Attempt.ID
+	other := f.reopen() // another process of the coordinator over the same database
+	done := make(chan callOf, 1)
+	go func() {
+		call, err := f.calls.Call(ctx, task, f.command)
+		done <- callOf{call: call, err: err}
+	}()
+	var running store.Call
+	for start := time.Now(); ; time.Sleep(5 * time.Millisecond) {
+		active, err := other.store.UnconfirmedCall(ctx, attempt)
+		if err == nil && active.Session != "" {
+			running = active
+			break
+		}
+		if time.Since(start) > 10*time.Second {
+			t.Fatalf("запись вызова за 10 с не получила номер сессии: %+v, %v", active, err)
+		}
+	}
+	// The path of the log and the end come with the end of the call (FinishCall); the number
+	// does not wait for them.
+	if running.State != store.CallActive || !strings.HasPrefix(running.Session, "ses_") || running.Err != "" ||
+		!running.FinishedAt.IsZero() {
+		t.Errorf("Call() во время роли = %+v; want активный вызов с номером сессии, без причины и конца", running)
+	}
+	if saved, err := f.store.Session(ctx, task, RoleDeveloper); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("Session(developer) во время роли = %+v, %v; want %v: сессия задачи меняется только итоговым отчётом",
+			saved, err, store.ErrNotFound)
+	}
+	if slot, err := f.store.Slot(ctx, attempt); err != nil || slot.Number != f.reserved.Slot.Number {
+		t.Errorf("слот = %+v, %v; want удержанный %d, пока роль работает", slot, err, f.reserved.Slot.Number)
+	}
+
+	// The role ended without an error: its record is finished with the same number.
+	scenario(t, f.dir, "release", "yes")
+	var got callOf
+	select {
+	case got = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("Call() не вернулся после конца роли")
+	}
+	call := got.call
+	if got.err != nil || call.State != store.CallStopped || call.Err != "" || call.Session != running.Session ||
+		call.Output != filepath.Join(f.logs, fmt.Sprintf("call-%d.log", call.ID)) {
+		t.Errorf("Call() = %+v, %v; want остановленный вызов без ошибки с тем же номером %q и путём лога",
+			call, got.err, running.Session)
+	}
+	if saved, err := f.store.Session(ctx, task, RoleDeveloper); err != nil || saved.ID != running.Session {
+		t.Errorf("Session(developer) = %+v, %v; want %s из итога вызова", saved, err, running.Session)
+	}
+	if _, err := f.store.Slot(ctx, attempt); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("слот не освобождён после подтверждённой остановки: %v", err)
+	}
+}
+
 func TestUnavailableSessionStartsNewCallInFormerWorktree(t *testing.T) {
 	f := newFixture(t, 1)
 	ctx := context.Background()

@@ -123,14 +123,20 @@ func runArgs(cmd Command, session string) []string {
 // process seen outside the group that has ended by the time the reason is assembled does not
 // keep the call unconfirmed. After a restart nothing confirms the stop: a search that finds
 // nothing is not a confirmation, the call stays unconfirmed until a human decides.
-func (k *Kilo) Run(ctx context.Context, mark, dir string, args []string, output io.Writer) (Outcome, error) {
+// onSession is told the session ID while the process runs, as soon as an event of the run names
+// it and again when a later event names another one; nil tells nobody. The calls come from the
+// goroutine that reads the output — the function has to be safe for concurrent use — and stop
+// before Run returns. The outcome carries the number the events named last, as it does without
+// onSession.
+func (k *Kilo) Run(ctx context.Context, mark, dir string, args []string, output io.Writer,
+	onSession func(session string)) (Outcome, error) {
 	if err := ctx.Err(); err != nil {
 		return Outcome{}, fmt.Errorf("kilo run не начат: %w", err)
 	}
 	if err := adopt(); err != nil {
 		return Outcome{}, err
 	}
-	track := &events{}
+	track := &events{onSession: onSession}
 	// Both streams go through one pipe of the runner. The process gets the write end as a file, so
 	// os/exec copies nothing and Wait ends with the process; a descendant that keeps the write
 	// end is noticed by the end of the stream that does not come.
@@ -294,11 +300,14 @@ func failure(errs []string, waited error, outcome Outcome) string {
 }
 
 // events reads the JSON lines of `kilo run --format json`: every event carries the session ID,
-// an event of type error carries the failure.
+// an event of type error carries the failure. onSession, when set, is told the session ID at
+// once, while the process runs: by the first event that names it and by every later event that
+// names another one. The session of the events is the number the last event named.
 type events struct {
-	pending []byte
-	session string
-	errs    []string
+	pending   []byte
+	session   string
+	errs      []string
+	onSession func(session string)
 }
 
 func (e *events) Write(p []byte) (int, error) {
@@ -331,8 +340,11 @@ func (e *events) take(line []byte) {
 	if json.Unmarshal(line, &event) != nil {
 		return // a line that is not an event, such as a warning of the CLI
 	}
-	if event.SessionID != "" {
+	if event.SessionID != "" && event.SessionID != e.session {
 		e.session = event.SessionID
+		if e.onSession != nil {
+			e.onSession(e.session)
+		}
 	}
 	if event.Type == "error" {
 		e.errs = append(e.errs, errorText(event.Error))

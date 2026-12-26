@@ -27,6 +27,7 @@ Developer указывает новую заметку в описании св�
 - [app-checks-vs-actions-check-runs.md](app-checks-vs-actions-check-runs.md) — задание Actions и проверка приложения различаются по источнику.
 - [call-output-verdict.md](call-output-verdict.md) — полный вывод вызова читается как JSON-строки событий.
 - [call-timeout-counts-from-start.md](call-timeout-counts-from-start.md) — таймаут вызова идёт с начала вызова: под нагрузкой стенд-роль не успевает запустить потомка.
+- [check-red-before-the-edit.md](check-red-before-the-edit.md) — make check красен до правок: на хосте заняты пути тестов deploy_test.go и нет docker.
 - [coordinator-token.md](coordinator-token.md) — токен координатора: у агентов нет учётных данных КМ.
 - [exception-and-limited-retry.md](exception-and-limited-retry.md) — флаг `human.exception`, ограниченный повтор, смысл `approve` и `reject`, комментарии вызовов ролей.
 - [exec-shared-writer.md](exec-shared-writer.md) — один буфер на Stdout и Stderr теряет вывод.
