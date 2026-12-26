@@ -58,7 +58,7 @@ func TestCardShowsTheWaitForTheClosingOfTheIssue(t *testing.T) {
 	body := page.Body.String()
 	for _, want := range []string{"Ожидание решения владельца", "#1 (close_issue)",
 		"Закрыть issue #17 как выполненную после результата на",
-		`<a href="` + link + `">открыть issue в GitHub</a>`, "Ответ — само закрытие issue как выполненной"} {
+		`<a href="` + link + `" target="_blank" rel="noopener noreferrer">открыть issue в GitHub</a>`, "Ответ — само закрытие issue как выполненной"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("карточка не содержит %q:\n%s", want, body)
 		}

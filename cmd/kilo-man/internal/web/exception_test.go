@@ -169,9 +169,9 @@ func TestCardPageShowsTheStageWithoutSuccessWithTheResolutionAndTheAttempts(t *t
 	ways := []ended{
 		{name: "by the rule of the policy", shown: []string{
 			"решение КМ по правилу human.exception = false политики ТП",
-			`<a href="https://github.com/example/tp/issues/17">открыть в GitHub</a>`}},
+			`<a href="https://github.com/example/tp/issues/17" target="_blank" rel="noopener noreferrer">открыть в GitHub</a>`}},
 		{name: "by the refusal of the owner", refused: true, shown: []string{
-			"решение владельца MinistrBob: reject", `<a href="` + refused17 + `">открыть в GitHub</a>`,
+			"решение владельца MinistrBob: reject", `<a href="` + refused17 + `" target="_blank" rel="noopener noreferrer">открыть в GitHub</a>`,
 			"На ревью (решение владельца)"}},
 	}
 	for _, tc := range ways {
@@ -214,7 +214,7 @@ func TestCardPageShowsTheStageWithoutSuccessWithTheResolutionAndTheAttempts(t *t
 					t.Errorf("список по стадии unsuccessful не содержит %q", want)
 				}
 			}
-			for _, unwanted := range []string{`pull/35">#35`, "#18"} {
+			for _, unwanted := range []string{`pull/35" target="_blank" rel="noopener noreferrer">#35`, "#18"} {
 				if strings.Contains(list, unwanted) {
 					t.Errorf("список по стадии unsuccessful содержит %q", unwanted)
 				}
