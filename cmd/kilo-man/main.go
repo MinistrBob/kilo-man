@@ -40,6 +40,10 @@ const coordinatorUsage = "kilo-man coordinator --db <база SQLite> [--interva
 	"kilo-man coordinator --db <база SQLite> --lead --project <ТП> --worktrees <каталог> --model <модель> [--interval <длительность>] [--label <метка>] [--slots <предел>] [--timeout <длительность>] [--reworks <предел>] [--merge-method <merge|squash|rebase>] [--step-term <длительность>] " + executorFlagsUsage + "\n" +
 	"С --lead служба ведёт задачи ТП, в политике которого agent.automation = true: опрашивает метку готовых issue, выполняет шаги диспетчера, допуск и мерж; репозиторий, рабочая ветка, проверки, reviewer, разрешённые пути, принятое ТЗ и флаги участия человека — из политики ТП. ТП с выключенным или не указанным agent.automation служба пропускает, ручные команды работают.\n"
 const confirmUsage = "kilo-man confirm --db <база SQLite> --task <id> " + executorFlagsUsage + "\n"
+const sessionUsage = "kilo-man session --db <база SQLite> --call <id> [--format <text|json|summary>] " + executorFlagsUsage + "\n" +
+	"Печатает полную сессию вызова — с рассуждениями модели — из хранилища самого агента: базу КМ команда только читает, к GitHub не обращается. " +
+	"С флагами исполнителя сессию читает контейнер выгрузки, без них — сама команда. " +
+	"Результат бывает большим — перенаправляйте в файл на хосте. Рассуждения модели в GitHub не публикуются.\n"
 const webUsage = "kilo-man web --db <база SQLite> --listen <адрес> --user <имя> --password-file <файл> [--slots <предел>]\n"
 
 // policyUsage says where the arguments in square brackets come from for a registered project.
@@ -49,7 +53,7 @@ const policyUsage = "\nДля зарегистрированного ТП реп
 // web from it in PR #38; TestUsageListsEveryCommand catches such a loss.
 const usage = "kilo-man — координатор разработки\n\nkilo-man [--help]\n" + checkSpecUsage + connectUsage +
 	runUsage + dispatchUsage + admitUsage + mergeUsage + executorUsage + coordinatorUsage +
-	confirmUsage + webUsage + reserveUsage + policyUsage
+	confirmUsage + sessionUsage + webUsage + reserveUsage + policyUsage
 
 // githubAPIEnv overrides the GitHub REST API base URL.
 const githubAPIEnv = "KILO_MAN_GITHUB_API_URL"
@@ -161,6 +165,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runCoordinator(args[1:], stdout, stderr)
 	case "confirm":
 		return runConfirm(args[1:], stdout, stderr)
+	case "session":
+		return runSession(args[1:], stdout, stderr)
 	case "web":
 		return runWeb(args[1:], stdout, stderr)
 	}
@@ -197,11 +203,9 @@ func parseExecutorFlags(flags *flag.FlagSet) *executorFlags {
 // boundary returns the containers of the calls and the settings of the executor, or nil when no
 // image is named: the coordinator runs the roles itself.
 func (e *executorFlags) boundary() (runner.Containers, runner.ExecutorSpec, error) {
-	if e.image == "" {
-		return nil, runner.ExecutorSpec{}, nil
-	}
-	if e.network == "" {
-		return nil, runner.ExecutorSpec{}, fmt.Errorf("с --executor-image нужен --executor-network")
+	containers, spec, err := e.boundaryOf()
+	if err != nil || containers == nil {
+		return containers, spec, err
 	}
 	var env []string
 	for _, name := range e.envFiles {
@@ -216,8 +220,23 @@ func (e *executorFlags) boundary() (runner.Containers, runner.ExecutorSpec, erro
 		}
 		env = append(env, values...)
 	}
+	spec.Env = env
+	return containers, spec, nil
+}
+
+// boundaryOf returns the containers and the settings of the executor without the environment of
+// the role, or nil when no image is named. The command of the export of a session uses it: the
+// values of --executor-env-file are accepted so that one set of the flags serves every command,
+// but neither read nor passed on — the container of the export gets no credentials of a role.
+func (e *executorFlags) boundaryOf() (runner.Containers, runner.ExecutorSpec, error) {
+	if e.image == "" {
+		return nil, runner.ExecutorSpec{}, nil
+	}
+	if e.network == "" {
+		return nil, runner.ExecutorSpec{}, fmt.Errorf("с --executor-image нужен --executor-network")
+	}
 	return runner.NewDocker(e.docker), runner.ExecutorSpec{Image: e.image, User: e.user, Network: e.network,
-		Binds: e.binds, Env: env}, nil
+		Binds: e.binds}, nil
 }
 
 // callsOf returns the calls of the coordinator for the store: through the containers of the calls

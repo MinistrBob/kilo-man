@@ -44,7 +44,7 @@ func TestHelp(t *testing.T) {
 // checks only the first line. A new command goes into commands together with its case in run.
 func TestUsageListsEveryCommand(t *testing.T) {
 	commands := []string{
-		"check-spec", "connect", "reserve", "run", "dispatch", "admit", "merge", "executor", "coordinator", "confirm", "web",
+		"check-spec", "connect", "reserve", "run", "dispatch", "admit", "merge", "executor", "coordinator", "confirm", "session", "web",
 	}
 	for _, args := range [][]string{nil, {"--help"}, {"-h"}} {
 		var stdout, stderr bytes.Buffer
