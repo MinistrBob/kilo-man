@@ -160,12 +160,13 @@ func (d *Dispatcher) askApproval(ctx context.Context, attempt store.Attempt, pul
 // waitedApproval is the step of an attempt that waits for an approval of the merge. The question
 // is about the HEAD of the pull request: a HEAD that moved ends the wait — the checks of the new
 // commit start, and nothing of the former one covers it —, and a pull request merged by hand
-// ends it as well, since the merge step confirms what stands. While the flag of the kind was
-// turned off the coordinator decides: the notice is withdrawn and the attempt returns to the
-// reviewed stage, where the merge step judges by the rule of the policy. Otherwise the discussion
-// of the pull request is read for the answer as the exception of the task reads the issue
-// (notice.Answer): without a valid answer the wait stands and Cause says why none was taken,
-// with one the decision is applied (decidedApproval).
+// ends it as well, since the merge step confirms what stands. A pull request closed by hand ends
+// the attempt without success: the question is withdrawn, and nobody is asked any more. While
+// the flag of the kind was turned off the coordinator decides: the notice is withdrawn and the
+// attempt returns to the reviewed stage, where the merge step judges by the rule of the policy.
+// Otherwise the discussion of the pull request is read for the answer as the exception of the
+// task reads the issue (notice.Answer): without a valid answer the wait stands and Cause says why
+// none was taken, with one the decision is applied (decidedApproval).
 func (d *Dispatcher) waitedApproval(ctx context.Context, attempt store.Attempt, latest store.Notice,
 	saved Result) (Result, error) {
 	pull, err := d.store.PullRequest(ctx, attempt.ID)
@@ -188,6 +189,11 @@ func (d *Dispatcher) waitedApproval(ctx context.Context, attempt store.Attempt, 
 	if current.Merged {
 		return d.backToReview(ctx, attempt, latest,
 			fmt.Sprintf("PR #%d слит вне КМ: вопрос об одобрении снят, мерж подтверждается шагом мержа", pull.Number))
+	}
+	if current.State != "open" {
+		// Closed by hand while the approval was waited for: nothing is left to approve or to
+		// merge. The open question is withdrawn and the attempt ends without success.
+		return d.unsuccessful(ctx, attempt, store.Call{}, pullClosedOutside(pull, current, d.config.Base))
 	}
 	if d.coordinatorDecides(latest.Kind) {
 		return d.backToReview(ctx, attempt, latest, latest.Reason+decidedBy(latest.Kind,
