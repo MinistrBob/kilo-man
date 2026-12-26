@@ -52,3 +52,9 @@
 4. Есть ли `docker` на хосте, показывает сама make без команд оболочки — как в
    [make-only-shell.md](make-only-shell.md), пункт 6:
    `make --eval='$(info DOCKER=$(wildcard /usr/bin/docker /usr/local/bin/docker))' -n deps`.
+5. Остальное на таком хосте подтверждают пропуском двух хостовых тестов — имена через `|`
+   одним аргументом в кавычках, как `-run` в пункте 7 заметки про make:
+   `make test "GOFLAGS=-skip=TestDispatchSendsTheFirstCallTheExecutorEndedBeforeItsProcessToTheHuman|TestComposePublishesThePanelPortOfTheEnvironment"`.
+   Цель `check` останавливается на `test`, поэтому `make build` и `make secrets` запускают
+   отдельно. Так сделано в issue #138: оба хостовых теста падали до правок и после, все прочие
+   пакеты и три остальные цели зелёные.

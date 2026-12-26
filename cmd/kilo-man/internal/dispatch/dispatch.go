@@ -623,8 +623,12 @@ func (d *Dispatcher) review(ctx context.Context, attempt store.Attempt) (Result,
 
 // callReviewer calls the reviewer in a fresh session on the current HEAD and checks the verdict
 // of the call. spent is how many calls of the reviewer ended without a confirmed verdict on the
-// HEAD before. After such a call the stage reviewing follows the start of the new one, as it
-// does after the checks: without a free slot the attempt waits for one.
+// HEAD before this one. After such a call the stage reviewing follows the start of the new one, as
+// it does after the checks: without a free slot the attempt waits for one. The repeat is written
+// to the journal before the call starts — the entry names no call and spends no repeat —, so the
+// journal says that the repeat was issued, and while the call runs the cause of the attempt names
+// the repeat and not the call whose verdict is not confirmed. A repeat the executor did not make
+// leaves in the cause why it did not, apart from the ways that go to the human with their cause.
 func (d *Dispatcher) callReviewer(ctx context.Context, attempt store.Attempt, pull store.PullRequest,
 	spent int) (Result, error) {
 	if spent > 0 {
@@ -647,13 +651,40 @@ func (d *Dispatcher) callReviewer(ctx context.Context, attempt store.Attempt, pu
 	what := "вызов reviewer"
 	if spent > 0 {
 		what = fmt.Sprintf("вызов reviewer, повтор ревью %d из %d", spent+1, d.config.Reworks)
+		if err := d.noted(ctx, &attempt, what); err != nil {
+			return Result{}, err
+		}
 	}
 	call, done, err := d.issued(ctx, attempt, what,
 		d.command(runner.RoleReviewer, reviewMessage(task, pull, attempt.SHA, d.config), workspace))
 	if err != nil || call.ID == 0 {
+		if err != nil && spent > 0 && done.Stage == "" {
+			// The repeat was not made and no way to the human was taken with its own cause: the
+			// step fails with the cause of the executor, and the cause of the attempt names the
+			// repeat that was not made and why — not the verdict that is not confirmed.
+			if noteErr := d.noted(ctx, &attempt, what+" не выдан: "+err.Error()); noteErr != nil {
+				return Result{}, noteErr
+			}
+		}
 		return done, err
 	}
 	return d.verdictOf(ctx, attempt, pull, call, spent, false)
+}
+
+// noted moves the attempt to the reviewing stage with the cause unless it stands there with the
+// cause already: a step that comes to the same entry again leaves the journal as it is. The
+// entry names no call: it is the issue of a call and not a call that ended, so it spends no
+// repeat of the review. attempt is the attempt as the step read it; it gets the stage and the
+// cause the entry made, for the entries that follow in the same step.
+func (d *Dispatcher) noted(ctx context.Context, attempt *store.Attempt, cause string) error {
+	if attempt.Stage == store.StageReviewing && attempt.Reason == cause {
+		return nil
+	}
+	if _, err := d.setStage(ctx, *attempt, store.StageReviewing, cause, store.Call{}); err != nil {
+		return err
+	}
+	attempt.Stage, attempt.Reason = store.StageReviewing, cause
+	return nil
 }
 
 // verdictOf checks the verdict of the call of the reviewer against GitHub and moves the attempt
