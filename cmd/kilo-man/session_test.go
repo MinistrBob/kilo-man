@@ -310,12 +310,29 @@ func TestSessionRefusesWrongArguments(t *testing.T) {
 }
 
 // TestSessionRefusesTheUnavailableStore covers the database of the coordinator that cannot be
-// opened: the cause names itself, the code is 1, as at the other commands.
+// opened: the cause names itself, the code is 1, as at the other commands. The command only
+// reads: a base that does not exist is not created — in a directory that exists alike — and the
+// database is opened for reading only, whatever the command does.
 func TestSessionRefusesTheUnavailableStore(t *testing.T) {
+	dir := t.TempDir()
+	absent := filepath.Join(dir, "km.sqlite")
 	var stdout, stderr bytes.Buffer
-	args := []string{"session", "--db", filepath.Join(t.TempDir(), "absent", "km.sqlite"), "--call", "1"}
-	if code := run(args, &stdout, &stderr); code != 1 || stdout.Len() != 0 || stderr.String() == "" {
-		t.Errorf("session без базы = %d, stdout = %q, stderr = %q; want 1 и причину", code, stdout.String(), stderr.String())
+	if code := run([]string{"session", "--db", absent, "--call", "1"}, &stdout, &stderr); code != 1 || stdout.Len() != 0 ||
+		stderr.String() == "" || !strings.Contains(stderr.String(), absent) {
+		t.Errorf("session без базы = %d, stdout = %q, stderr = %q; want 1 и причину с путём базы", code, stdout.String(), stderr.String())
+	}
+	if _, err := os.Stat(absent); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("после команды база %s существует: %v; want не создана: команда только читает", absent, err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Errorf("в каталоге базы остались файлы %v, %v; want ни одного", entries, err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	missing := filepath.Join(dir, "absent", "km.sqlite")
+	if code := run([]string{"session", "--db", missing, "--call", "1"}, &stdout, &stderr); code != 1 || stdout.Len() != 0 ||
+		stderr.String() == "" {
+		t.Errorf("session с базой в отсутствующем каталоге = %d, stdout = %q, stderr = %q; want 1 и причину", code, stdout.String(), stderr.String())
 	}
 }
 
@@ -333,6 +350,9 @@ func TestSessionRefusesByTheRecordOfTheCall(t *testing.T) {
 	}{
 		{name: "reported without a session", record: record{role: "reviewer", state: store.CallStopped,
 			finished: finishedAt, reported: finishedAt, reason: "kilo run: exit status 1"},
+			want: "сессии нет — роль не дошла до модели"},
+		{name: "reported and handed over: the report comes before the handover", record: record{role: "developer",
+			state: store.CallStopped, finished: finishedAt, posted: startedAt, reported: finishedAt},
 			want: "сессии нет — роль не дошла до модели"},
 		{name: "handed over, not a developer", record: record{role: "reviewer", state: store.CallStopped,
 			finished: finishedAt, posted: startedAt},

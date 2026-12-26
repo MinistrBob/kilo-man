@@ -59,7 +59,9 @@ func runSession(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	st, err := store.Open(*db)
+	// The command only reads: the database is opened for reading only — a base that is missing is
+	// not created, and one of a former schema is not migrated here.
+	st, err := store.OpenReadonly(*db)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -122,21 +124,24 @@ func runSession(args []string, stdout, stderr io.Writer) int {
 		Role: call.Role, Session: session, State: call.State, Error: call.Err, StartedAt: call.StartedAt,
 		FinishedAt: call.FinishedAt, Log: call.Output}, now)
 	var document agentsession.Document
+	// The warnings name what stayed in Docker — a container of the export not confirmed stopped.
+	// They are printed whatever came of the request: the coordinator must learn of the container
+	// when the request failed as well.
+	var warnings []string
 	if containers == nil {
 		var stores *agentsession.Registry
 		if stores, err = runner.SessionStores(""); err == nil {
 			document, err = agentsession.Export(ctx, stores, head, now)
 		}
 	} else {
-		var warnings []string
 		request := runner.SessionRequest{Call: call.ID, Task: attempt.TaskID, Attempt: call.AttemptID, Role: call.Role,
 			From: head.Window.From, To: head.Window.To, State: call.State, Error: call.Err,
 			FinishedAt: head.Outcome.FinishedAt, Log: head.Log, Summary: *format == "summary"}
 		document, warnings, err = exportSession(ctx, containers, spec, call, session, request)
-		notes = append(notes, warnings...)
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "вызов %d: %v\n", call.ID, err)
+		printLines(stderr, warnings)
 		return 1
 	}
 	var body string
@@ -153,12 +158,21 @@ func runSession(args []string, stdout, stderr io.Writer) int {
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "Вызов %d: не удалось вывести результат: %v\n", call.ID, err)
+		printLines(stderr, warnings)
 		return 1
 	}
-	for _, note := range notes {
-		fmt.Fprintln(stderr, note)
-	}
+	// The note about the session of the task goes with the export alone: it tells where the
+	// printed document came from.
+	printLines(stderr, notes)
+	printLines(stderr, warnings)
 	return 0
+}
+
+// printLines writes every line to stderr.
+func printLines(stderr io.Writer, lines []string) {
+	for _, line := range lines {
+		fmt.Fprintln(stderr, line)
+	}
 }
 
 // sessionRefused writes the cause of a call without a session as one line and returns the code of

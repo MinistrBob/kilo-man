@@ -196,11 +196,13 @@ func TestSessionKeepsTheResultWhenTheExportContainerIsNotStopped(t *testing.T) {
 		t.Errorf("session() без подтверждения остановки = %d, stdout = %q, stderr = %q; want 0, документ и предупреждение",
 			code, stdout, stderr)
 	}
-	stand.err = errors.New("контейнер выгрузки не запущен: Docker Engine API: статус 500: driver failed")
-	stand.warnings = nil
-	if code, stdout, stderr = f.session(id, append([]string{"--format", "json"}, executorFlagsOf...)...); code != 1 ||
-		stdout != "" || stderr != "вызов "+strconv.FormatInt(id, 10)+": "+stand.err.Error()+"\n" {
-		t.Errorf("session() при отказе с неподтверждённой остановкой = %d, stdout = %q, stderr = %q; want 1, причина и предупреждение",
+	// The request failed and the killed container runs on: the code is 1, nothing is printed on
+	// stdout, and stderr names the cause and then the container that stayed in Docker — the
+	// coordinator learns of it whatever came of the request.
+	stand.err = errors.New("исполнитель http://kilo-man-session-1:8080: /v1/sessions/ses_1: ответ 500: хранилище kilo-sqlite недоступно: /no/kilo.db")
+	code, stdout, stderr = f.session(id, append([]string{"--format", "json"}, executorFlagsOf...)...)
+	if code != 1 || stdout != "" || stderr != "вызов "+strconv.FormatInt(id, 10)+": "+stand.err.Error()+"\n"+warning+"\n" {
+		t.Errorf("session() при отказе с неподтверждённой остановкой = %d, stdout = %q, stderr = %q; want 1, пустой stdout, причина и предупреждение",
 			code, stdout, stderr)
 	}
 }
