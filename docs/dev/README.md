@@ -34,7 +34,7 @@ Developer указывает новую заметку в описании св�
 - [human-decision-answer-format.md](human-decision-answer-format.md) — строка решения и её разбор.
 - [issue-closing-after-merge.md](issue-closing-after-merge.md) — закрытие issue после мержа: стадия `closing`, событие закрытия после результата, флаг `human.close_issue`, ссылки закрытия в PR.
 - [kilosqlite-readonly-sample.md](kilosqlite-readonly-sample.md) — база Kilo в WAL не блокирует читателя `mode=ro`; ошибка занятости приходит из сверки формата.
-- [make-only-shell.md](make-only-shell.md) — в сессии под КМ нет gofmt и rm.
+- [make-only-shell.md](make-only-shell.md) — в сессии под КМ нет gofmt и rm; отклонённые `sh`, `grep`, `python3` не обходят, а проверку описывают фактически; отступы при правке блока.
 - [merge-admission-by-policy.md](merge-admission-by-policy.md) — допуск к мержу по политике: `human.pr`, `human.protected`, ключ `gates`, защита от подмены PASS.
 - [panel-entry-and-readonly-store.md](panel-entry-and-readonly-store.md) — панель открывает базу на каждый запрос.
 - [ready-label-poll.md](ready-label-poll.md) — правка тела issue после метки и сверка чтения перед резервом.
