@@ -143,9 +143,11 @@ type toolState struct {
 }
 
 // message is a row of the table message of the session: its time — nil when the row has none —,
-// the parsed data and the warnings of what it did not export.
+// the parsed data and the warnings of what it did not export. Session names the child session
+// the message belongs to and stays empty for a message of the session of the call itself.
 type message struct {
 	id       string
+	session  string
 	at       *time.Time
 	data     messageData
 	warnings map[string]int
