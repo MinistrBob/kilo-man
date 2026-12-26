@@ -34,7 +34,8 @@ const runUsage = "kilo-man run --db <база SQLite> --task <id> --repo <реп
 const dispatchUsage = "kilo-man dispatch --db <база SQLite> --task <id> [--github <owner/name>] --repo <репозиторий ТП> --worktree <путь> --branch <ветка> --spec <ссылка> --model <модель> [--checks <имена через запятую>] [--reviewer <учётная запись>] [--base <ветка ТП>] [--timeout <длительность>] [--reworks <предел>] [--kilo <путь>] [--slots <предел>] [--recover | --recheck] " + executorFlagsUsage + "\n"
 const admitUsage = "kilo-man admit --db <база SQLite> --task <id> [--github <owner/name>] [--checks <имена через запятую>] [--reviewer <учётная запись>] [--allow <путь>] [--base <ветка ТП>] " + executorFlagsUsage + "\n"
 const mergeUsage = "kilo-man merge --db <база SQLite> --task <id> [--github <owner/name>] [--checks <имена через запятую>] [--reviewer <учётная запись>] [--allow <путь>] [--base <ветка ТП>] [--merge-method <merge|squash|rebase>] [--repo <репозиторий ТП>] " + executorFlagsUsage + "\n"
-const executorUsage = "kilo-man executor --listen <адрес> --logs <каталог> [--kilo <путь>]\n"
+const executorUsage = "kilo-man executor --listen <адрес> --logs <каталог> [--kilo <путь>] [--sessions-only]\n" +
+	"С --sessions-only исполнитель только читает сессии — это режим контейнера выгрузки: роли он не запускает и не останавливает, Kilo CLI не запускает, пути /v1/calls отвечают 404, в покое завершается сам.\n"
 const coordinatorUsage = "kilo-man coordinator --db <база SQLite> [--interval <длительность>] " + executorFlagsUsage + "\n" +
 	"kilo-man coordinator --db <база SQLite> --lead --project <ТП> --worktrees <каталог> --model <модель> [--interval <длительность>] [--label <метка>] [--slots <предел>] [--timeout <длительность>] [--reworks <предел>] [--merge-method <merge|squash|rebase>] [--step-term <длительность>] " + executorFlagsUsage + "\n" +
 	"С --lead служба ведёт задачи ТП, в политике которого agent.automation = true: опрашивает метку готовых issue, выполняет шаги диспетчера, допуск и мерж; репозиторий, рабочая ветка, проверки, reviewer, разрешённые пути, принятое ТЗ и флаги участия человека — из политики ТП. ТП с выключенным или не указанным agent.automation служба пропускает, ручные команды работают.\n"
@@ -515,7 +516,9 @@ func runExecutor(args []string, stdout, stderr io.Writer) int {
 }
 
 // serveExecutor serves the internal HTTP interface of the executor over the Kilo CLI at listen
-// and writes the full outputs of the calls to the log directory, until ctx ends.
+// and writes the full outputs of the calls to the log directory, until ctx ends. With
+// --sessions-only it is the executor of the export: it reads the sessions alone and ends by
+// itself once it served no request for executorIdle.
 func serveExecutor(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("executor", flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -523,6 +526,7 @@ func serveExecutor(ctx context.Context, args []string, stdout, stderr io.Writer)
 	listen := flags.String("listen", "", "адрес интерфейса, например :8080")
 	logs := flags.String("logs", "", "каталог полных логов вызовов")
 	kilo := flags.String("kilo", kiloPath(), "путь к Kilo CLI; без флага — из "+kiloPathEnv+", иначе kilo")
+	sessionsOnly := flags.Bool("sessions-only", false, "только чтение сессий: роли не запускаются, Kilo CLI не запускается")
 	if err := flags.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
@@ -534,23 +538,41 @@ func serveExecutor(ctx context.Context, args []string, stdout, stderr io.Writer)
 		flags.Usage()
 		return 2
 	}
-	executor, err := runner.NewExecutor(runner.NewKilo(*kilo), *logs)
+	var executor *runner.Executor
+	var err error
+	if *sessionsOnly {
+		executor, err = runner.NewSessionsOnly("", *logs, executorIdle)
+	} else {
+		executor, err = runner.NewExecutor(runner.NewKilo(*kilo), *logs)
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
 	server := &http.Server{Addr: *listen, Handler: executor}
 	go func() {
-		<-ctx.Done()
+		select {
+		case <-ctx.Done():
+		case <-executor.Idle():
+		}
 		_ = server.Close()
 	}()
-	fmt.Fprintf(stderr, "Исполнитель слушает %s, Kilo CLI %s, полные логи в %s\n", *listen, *kilo, *logs)
+	if *sessionsOnly {
+		fmt.Fprintf(stderr, "Исполнитель слушает %s, только чтение сессий, полные логи в %s\n", *listen, *logs)
+	} else {
+		fmt.Fprintf(stderr, "Исполнитель слушает %s, Kilo CLI %s, полные логи в %s\n", *listen, *kilo, *logs)
+	}
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintf(stderr, "Исполнитель на %s: %v\n", *listen, err)
 		return 1
 	}
 	return 0
 }
+
+// executorIdle is how long the executor of the export serves no request before it ends by itself
+// with the code 0 — from its start when there was no request: a container left by a broken
+// command does not live forever.
+var executorIdle = 10 * time.Minute
 
 // runCoordinator serves the coordinator until SIGINT or SIGTERM ends it: without --lead it
 // rechecks the calls whose stop is not confirmed; with --lead it also leads the tasks of one
