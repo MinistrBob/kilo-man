@@ -32,7 +32,18 @@ var SessionTimeout = 5 * time.Minute
 // container of the call is reached by its name. A test replaces it to serve the executor of every
 // call from an address of its own.
 var ExecutorAddress = func(callID int64) string {
-	return fmt.Sprintf("http://kilo-man-call-%d:%d", callID, executorPort)
+	return containerAddress(ContainerName(callID))
+}
+
+// ExportAddress returns the address of the executor of the export in the internal network: the
+// container of the export of the call is reached by its name. A test replaces it alike.
+var ExportAddress = func(callID int64) string {
+	return containerAddress(SessionContainerName(callID))
+}
+
+// containerAddress is the address of the interface of the executor inside the container of the name.
+func containerAddress(name string) string {
+	return fmt.Sprintf("http://%s:%d", name, executorPort)
 }
 
 // ExecutorClient calls the internal HTTP interface of the executor of one call.

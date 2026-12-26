@@ -365,7 +365,15 @@ func (c *Calls) vanished(ctx context.Context, callID int64, ask error) (note str
 // awaitExecutor waits until the executor of the started container answers: it reports the call
 // or does not know it yet (ErrNoCall). Any other outcome means it is not up yet.
 func (c *Calls) awaitExecutor(ctx context.Context, executor *ExecutorClient, callID int64) (CallState, error) {
-	deadline := time.Now().Add(c.pace.ready)
+	return awaitReady(ctx, executor, callID, c.pace)
+}
+
+// awaitReady waits until the executor of a started container answers within the readiness wait of
+// the pace: it reports the call or does not know it yet (ErrNoCall) — as the executor of the
+// export answers every path of the calls. Any other outcome means the executor is not up yet;
+// past the wait the last error comes back.
+func awaitReady(ctx context.Context, executor *ExecutorClient, callID int64, p pace) (CallState, error) {
+	deadline := time.Now().Add(p.ready)
 	for {
 		reported, err := executor.State(ctx, callID)
 		if err == nil || errors.Is(err, ErrNoCall) {
@@ -374,7 +382,7 @@ func (c *Calls) awaitExecutor(ctx context.Context, executor *ExecutorClient, cal
 		if !time.Now().Before(deadline) {
 			return CallState{ID: callID}, err
 		}
-		time.Sleep(c.pace.poll)
+		time.Sleep(p.poll)
 	}
 }
 
@@ -384,60 +392,68 @@ func (c *Calls) executorOf(callID int64) *ExecutorClient {
 	return NewExecutorClient(c.address(callID), c.pace.request)
 }
 
-// haltContainer stops the container of the call and inspects it. The label of the container is
-// checked before anything is killed: a container of another call under the name of this one is
-// not ours to stop, and a container Docker cannot describe is not killed blindly. The stop is
-// confirmed only when the inspection succeeded and the container does not run and carries the
-// number of the call, or when Docker has no container of the call: nothing of the call ran.
-// Every other outcome leaves the stop unconfirmed. The verdict names the outcome.
+// haltContainer stops the container of the call and inspects it by halt: the stop is confirmed
+// by the inspection alone, and the verdict names the outcome.
 func (c *Calls) haltContainer(ctx context.Context, callID int64) (confirmed bool, verdict string) {
-	name := ContainerName(callID)
+	return halt(ctx, c.containers, c.pace, ContainerName(callID), callID, "вызова")
+}
+
+// halt stops the container under the name — of the call, as haltContainer does, or of the export
+// of the call — and inspects it; kind names whose container it is in the verdict: вызова or
+// выгрузки. The label of the container is checked before anything is killed: a container of
+// another call under the name is not ours to stop — a missing label counts as another one —, and
+// a container Docker cannot describe is not killed blindly. The stop is confirmed only when the
+// inspection succeeded and the container does not run and carries the number of the call, or when
+// Docker has no container of the name: nothing of the call ran. Every other outcome leaves the
+// stop unconfirmed. The verdict names the outcome.
+func halt(ctx context.Context, containers Containers, p pace, name string, callID int64, kind string) (
+	confirmed bool, verdict string) {
 	number := strconv.FormatInt(callID, 10)
-	state, err := c.containers.Inspect(ctx, name)
+	state, err := containers.Inspect(ctx, name)
 	switch {
 	case errors.Is(err, ErrContainerMissing):
-		return true, "контейнера вызова " + name + " нет в Docker"
+		return true, "контейнера " + kind + " " + name + " нет в Docker"
 	case err == nil && state.Call != number:
 		return false, "контейнер " + name + " помечен kilo-man.call=" + state.Call + " вместо номера вызова"
 	case err != nil:
-		return false, "осмотр контейнера вызова не удался: " + err.Error()
+		return false, "осмотр контейнера " + kind + " не удался: " + err.Error()
 	}
 	if !state.Running {
-		return true, "контейнер вызова " + name + " не работает"
+		return true, "контейнер " + kind + " " + name + " не работает"
 	}
-	killErr := c.containers.Kill(ctx, name)
+	killErr := containers.Kill(ctx, name)
 	if errors.Is(killErr, ErrContainerMissing) {
 		killErr = nil // the container is gone: the inspection tells the same
 	}
-	state, err = c.awaitStopped(ctx, name)
+	state, err = waitStopped(ctx, containers, p, name)
 	unkilled := ""
 	if killErr != nil {
 		unkilled = "остановить контейнер не удалось: " + killErr.Error()
 	}
 	switch {
 	case errors.Is(err, ErrContainerMissing):
-		return true, "контейнера вызова " + name + " нет в Docker"
+		return true, "контейнера " + kind + " " + name + " нет в Docker"
 	case err != nil:
-		return false, text("осмотр контейнера вызова не удался: "+err.Error(), unkilled)
+		return false, text("осмотр контейнера "+kind+" не удался: "+err.Error(), unkilled)
 	case state.Running:
-		return false, text("контейнер вызова "+name+" работает", unkilled)
+		return false, text("контейнер "+kind+" "+name+" работает", unkilled)
 	case state.Call != number:
 		return false, "контейнер " + name + " помечен kilo-man.call=" + state.Call + " вместо номера вызова"
 	}
-	return true, "контейнер вызова " + name + " не работает"
+	return true, "контейнер " + kind + " " + name + " не работает"
 }
 
-// awaitStopped inspects the container until it does not run, Docker has no more of it, the
+// waitStopped inspects the container until it does not run, Docker has no more of it, the
 // coordinator is stopped or the bound passes. It returns the last inspection and its error.
-func (c *Calls) awaitStopped(ctx context.Context, name string) (ContainerState, error) {
-	deadline := time.Now().Add(c.pace.stop)
+func waitStopped(ctx context.Context, containers Containers, p pace, name string) (ContainerState, error) {
+	deadline := time.Now().Add(p.stop)
 	for {
-		state, err := c.containers.Inspect(ctx, name)
+		state, err := containers.Inspect(ctx, name)
 		if errors.Is(err, ErrContainerMissing) || (err == nil && !state.Running) || ctx.Err() != nil ||
 			!time.Now().Before(deadline) {
 			return state, err
 		}
-		time.Sleep(c.pace.poll)
+		time.Sleep(p.poll)
 	}
 }
 

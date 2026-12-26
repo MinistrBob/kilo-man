@@ -44,13 +44,22 @@ func ContainerName(callID int64) string {
 	return fmt.Sprintf("kilo-man-call-%d", callID)
 }
 
+// SessionContainerName returns the name of the container of the export of the call: the executor
+// in the mode --sessions-only that reads the session of the call for one request. The name is
+// apart from the name of the container of the call, so the export neither takes the place of a
+// container of a call nor touches one that runs under the same number.
+func SessionContainerName(callID int64) string {
+	return fmt.Sprintf("kilo-man-session-%d", callID)
+}
+
 // The image contract of the executor: ENTRYPOINT kilo-man executor with CMD --listen :8080
 // --logs /var/log/kilo-man and the workdir /work. The container of a call runs with the
 // hardening of the executor template of compose.yml: no capabilities at all and no way to
-// gain them.
+// gain them. The container of the export runs the same contract with --sessions-only.
 var (
 	executorEntrypoint = []string{"kilo-man", "executor"}
 	executorCommand    = []string{"--listen", fmt.Sprintf(":%d", executorPort), "--logs", executorLogs}
+	exportCommand      = []string{"--listen", fmt.Sprintf(":%d", executorPort), "--logs", executorLogs, "--sessions-only"}
 	executorCapDrop    = []string{"ALL"}
 	executorSecurity   = []string{"no-new-privileges:true"}
 )
@@ -70,12 +79,17 @@ type ExecutorSpec struct {
 	Env     []string // KEY=VALUE, the credentials of the role
 }
 
-// ContainerSpec is the container of one call: the executor with the identity of the call.
+// ContainerSpec is the container of one call: the executor with the identity of the call. With
+// Export it is the container of the export of the call instead (SessionContainerName): the
+// executor in the mode --sessions-only, with the image, the user, the network and the mounts of
+// the containers of the calls and never the environment of the role — such a container takes no
+// call, and the credentials of a task must not reach a plain executor of the network.
 type ContainerSpec struct {
 	Executor ExecutorSpec
 	Call     int64
 	Mark     string
 	Attempt  int64
+	Export   bool
 }
 
 // ContainerState is what an inspection tells about the container of a call.
@@ -89,7 +103,8 @@ type ContainerState struct {
 
 // Containers creates, starts, inspects, stops and removes the containers of the calls.
 type Containers interface {
-	// Create makes the container of the call without starting it and returns the ID Docker gave it.
+	// Create makes the container of the call — or of its export, by the spec — without starting
+	// it and returns the ID Docker gave it. ErrNameTaken means Docker refused the name.
 	Create(ctx context.Context, spec ContainerSpec) (string, error)
 	Start(ctx context.Context, name string) error
 	// Inspect reports the state of the container; ErrContainerMissing when Docker has none.
@@ -131,8 +146,12 @@ func NewDocker(address string) *Docker {
 // Create makes the container of the call: the image of the executor with the entrypoint and the
 // command of the image contract, the user, the mounts and the environment from the settings of
 // the coordinator, the labels of the call, the internal network, a fresh start only, and without
-// capabilities or a way to gain them as the executor template of compose.yml.
+// capabilities or a way to gain them as the executor template of compose.yml. The container of
+// the export (Export) is made the same way under its own name, with the command of --sessions-only
+// and without the environment of the role, whatever environment the spec brings: the export runs
+// no role.
 func (d *Docker) Create(ctx context.Context, spec ContainerSpec) (string, error) {
+	name := ContainerName(spec.Call)
 	body := createBody{
 		Image:      spec.Executor.Image,
 		User:       spec.Executor.User,
@@ -149,16 +168,19 @@ func (d *Docker) Create(ctx context.Context, spec ContainerSpec) (string, error)
 			SecurityOpt:   executorSecurity,
 		},
 	}
+	if spec.Export {
+		name, body.Env, body.Cmd = SessionContainerName(spec.Call), nil, exportCommand
+	}
 	if spec.Executor.Network != "" {
 		body.NetworkingConfig = &networkingConfig{EndpointsConfig: map[string]endpointConfig{spec.Executor.Network: {}}}
 	}
-	status, data, err := d.do(ctx, http.MethodPost, "/containers/create?name="+url.QueryEscape(ContainerName(spec.Call)), body)
+	status, data, err := d.do(ctx, http.MethodPost, "/containers/create?name="+url.QueryEscape(name), body)
 	if err != nil {
 		return "", err
 	}
 	if err := refused(status, data, false); err != nil {
 		if status == http.StatusConflict {
-			return "", fmt.Errorf("%w %s: %w", ErrNameTaken, ContainerName(spec.Call), err)
+			return "", fmt.Errorf("%w %s: %w", ErrNameTaken, name, err)
 		}
 		return "", err
 	}
@@ -167,7 +189,7 @@ func (d *Docker) Create(ctx context.Context, spec ContainerSpec) (string, error)
 		Warnings []string `json:"Warnings"`
 	}
 	if err := json.Unmarshal(data, &created); err != nil || created.ID == "" {
-		return "", fmt.Errorf("Docker не назвал ID контейнера %s: ответ %q", ContainerName(spec.Call), data)
+		return "", fmt.Errorf("Docker не назвал ID контейнера %s: ответ %q", name, data)
 	}
 	return created.ID, nil
 }
