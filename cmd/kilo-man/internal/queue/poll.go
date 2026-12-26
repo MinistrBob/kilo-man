@@ -12,8 +12,11 @@ import (
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
 
-// DefaultLabel is the label the poll takes the issues by when the input names none.
-const DefaultLabel = "status:ready"
+// DefaultLabel is the label of the ready issues built into the program (policy.DefaultLabel). The
+// poll takes the issues by the effective label of the project when the input names none: the one
+// its policy names, else the one the file of the defaults of the installation names, else this
+// one.
+const DefaultLabel = policy.DefaultLabel
 
 // Source is what the poll reads from GitHub: the issue and its labels, the open issues with
 // the label, the events of the issue and its predecessors. The adapter of GitHub is a Source.
@@ -26,8 +29,8 @@ type Source interface {
 }
 
 // PollInput selects one poll of the label: the registered project by its name owner/name,
-// the label — DefaultLabel when empty — and the common limit of the simultaneously running
-// agents, as for a reserve.
+// the label — the effective label of the project when empty — and the common limit of the
+// simultaneously running agents, as for a reserve.
 type PollInput struct {
 	Project string
 	Slots   int
@@ -68,7 +71,8 @@ type Report struct {
 
 // Poll reads the whole list of the open issues with the label of the registered project and
 // issues each of them through Reserve, the operation of the command of the command line: the
-// policy decides, the label does not. Before the reserve the poll checks what change 001 asks
+// policy decides, the label does not. The label is the effective one of the project when the
+// input names none. Before the reserve the poll checks what change 001 asks
 // of the background path: the label was put by a trusted initiator of the policy, the issue
 // was not changed after that — a change of the task needs a new confirmation —, and no
 // predecessor stands in the way. The reserve then reads the issue, its labels and its
@@ -82,14 +86,11 @@ func Poll(ctx context.Context, st *store.Store, gh Source, in PollInput) (Report
 	if in.Slots < 1 {
 		return Report{}, fmt.Errorf("%w: предел слотов должен быть положительным, получен %d", store.ErrInvalid, in.Slots)
 	}
-	label := in.Label
-	if label == "" {
-		label = DefaultLabel
-	}
 	project, settings, err := prepare(ctx, st, in.Project)
 	if err != nil {
 		return Report{}, err
 	}
+	label := labelOf(in.Label, settings)
 	issues, err := gh.LabeledIssues(ctx, project.Name, label)
 	if err != nil {
 		return Report{}, err

@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/policy"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
 
@@ -271,6 +273,77 @@ func TestPollTakesTheIssuesByTheLabelOfTheProject(t *testing.T) {
 	if input, err := f.st.Input(context.Background(), "R_kgDOB", "I_7", "tp:go"); err != nil ||
 		input.State != store.InputReserved || input.Label != "tp:go" {
 		t.Errorf("Input(7, tp:go) = %+v, %v; want зарезервированный вход по метке tp:go", input, err)
+	}
+}
+
+// TestThePollTakesTheIssuesByTheEffectiveLabelOfTheProject covers change 003, sections 1 and 3,
+// for the label: the poll takes the issues by the effective label of the project when the input
+// names none — the one its policy names, else the one the file of the defaults of the
+// installation names, else the value built into the program —. The list is asked by it, the issue
+// is confirmed by an event of it, the reserve checks it right before the task is created, and the
+// record of the input names it alone. The label the input names stands over both files, as the
+// flag of the service does.
+func TestThePollTakesTheIssuesByTheEffectiveLabelOfTheProject(t *testing.T) {
+	// withTheLabel adds the key label to the policy of the project.
+	withTheLabel := func(label string) func(string) string {
+		return func(content string) string {
+			return strings.Replace(content, `"reviewer": "reviewer-bot",`,
+				`"reviewer": "reviewer-bot",`+"\n\t"+`"label": "`+label+`",`, 1)
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		policy   string // the label the policy of the project names; empty for no key
+		defaults string // the content of the file of the defaults; empty for no file
+		named    string // the label the input names; empty for none
+		want     string
+	}{
+		{name: "the policy names it over the defaults", policy: "km:ready", defaults: `{"label": "km:defaults"}`,
+			want: "km:ready"},
+		{name: "the defaults name it", defaults: `{"label": "km:defaults"}`, want: "km:defaults"},
+		{name: "neither file names it", want: DefaultLabel},
+		{name: "the input names it over both", policy: "km:ready", defaults: `{"label": "km:defaults"}`, named: "tp:go",
+			want: "tp:go"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var edit func(string) string
+			if tc.policy != "" {
+				edit = withTheLabel(tc.policy)
+			}
+			f := reserveFixture(t, edit)
+			if tc.defaults != "" {
+				if err := os.WriteFile(policy.DefaultsPath(f.db), []byte(tc.defaults), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			gh := pollStandInOf(f)
+			// The issue carries the label that acts and was confirmed by its event alone.
+			gh.labels = map[int][]string{7: {tc.want}}
+			gh.events[7] = []github.Event{labeled(1, "MinistrBob", tc.want, putAt)}
+			in := PollInput{Project: "example/tp", Slots: 1, Label: tc.named}
+
+			report, err := Poll(context.Background(), f.st, gh, in)
+			if err != nil || gh.asked != tc.want || report.Label != tc.want || len(report.Outcomes) != 1 ||
+				report.Outcomes[0].State != OutcomeReserved || gh.labelCalls != 1 {
+				t.Fatalf("Poll() = %+v, %v по метке %q, чтений меток %d; want отчёт по метке %q и issue 7, зарезервированная "+
+					"после проверки метки перед резервом", report, err, gh.asked, gh.labelCalls, tc.want)
+			}
+			input, err := f.st.Input(context.Background(), "R_kgDOB", "I_7", tc.want)
+			if err != nil || input.State != store.InputReserved || input.Label != tc.want || input.EventID != "LE_1" {
+				t.Errorf("Input(7, %s) = %+v, %v; want зарезервированный вход по метке %q с событием LE_1", tc.want, input, err, tc.want)
+			}
+			for _, other := range []string{"km:ready", "km:defaults", DefaultLabel} {
+				if other == tc.want {
+					continue
+				}
+				if _, err := f.st.Input(context.Background(), "R_kgDOB", "I_7", other); !errors.Is(err, store.ErrNotFound) {
+					t.Errorf("Input(7, %s) error = %v; want %v: запись входа одна — по действующей метке", other, err, store.ErrNotFound)
+				}
+			}
+			if tasks, _, _, _ := counts(t, f.db); tasks != 1 {
+				t.Errorf("задачи %d; want 1", tasks)
+			}
+		})
 	}
 }
 

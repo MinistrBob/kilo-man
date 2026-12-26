@@ -578,3 +578,56 @@ func TestTheReserveAndThePollReadTheDefaultsWithThePolicy(t *testing.T) {
 		t.Errorf("Reserve() с проверкой приложения над файлом = %+v, %v; want резервация", got, err)
 	}
 }
+
+// TestTheReserveOfTheBackgroundPathTakesTheEffectiveLabel covers the label for the reserve, as
+// change 003, section 3, gives it to the project: the reserve of the command line asks for no
+// label, whatever the project names; the reserve of the background path that names no label
+// takes the effective label of the project — here the one its policy names — and the issue has
+// to carry it right before the reserve, or the start is cancelled; the one that names a label
+// checks that label.
+func TestTheReserveOfTheBackgroundPathTakesTheEffectiveLabel(t *testing.T) {
+	f := reserveFixture(t, func(content string) string {
+		return strings.Replace(content, `"reviewer": "reviewer-bot",`,
+			`"reviewer": "reviewer-bot",`+"\n\t"+`"label": "km:ready",`, 1)
+	})
+	ctx := context.Background()
+	// Команда командной строки: метка не нужна и не читается — адаптер без чтения меток проходит.
+	command, err := Reserve(ctx, f.st, f.gh, f.in)
+	if err != nil || command.Task < 1 || command.Slot == nil {
+		t.Fatalf("Reserve() команды = %+v, %v; want резервация без метки", command, err)
+	}
+	if err := f.st.ReleaseSlot(ctx, command.Attempt); err != nil {
+		t.Fatalf("ReleaseSlot() error = %v", err)
+	}
+	// Фоновый путь без метки во входе: действует метка политики km:ready, а issue несёт только
+	// вшитую status:ready — запуск отменён, ничего не зарезервировано.
+	f.gh.updated = putAt
+	gh := &pollStandIn{standIn: f.gh, labels: map[int][]string{8: {DefaultLabel}}}
+	background := Input{Project: "example/tp", Issue: 8, Slots: 1,
+		Checked: &Checked{Body: "## Критерии приёмки", EventID: "LE_1", EventAt: putAt}}
+	before := stored(t, f.db)
+	if got, err := Reserve(ctx, f.st, gh, background); got != (Reservation{}) || !errors.Is(err, ErrLabelRemoved) ||
+		!strings.Contains(err.Error(), `меткой "km:ready"`) || gh.labelCalls != 1 {
+		t.Errorf("Reserve() без метки km:ready = %+v, %v, чтений меток %d; want отмена с ErrLabelRemoved о метке km:ready",
+			got, err, gh.labelCalls)
+	}
+	if got := stored(t, f.db); got != before {
+		t.Errorf("после отмены %s; want %s", got, before)
+	}
+	// Issue несёт метку политики: резерв фонового пути проходит, метка прочитана перед ним.
+	gh.labels[8] = []string{"km:ready"}
+	reserved, err := Reserve(ctx, f.st, gh, background)
+	if err != nil || reserved.Task < 1 || reserved.Slot == nil || gh.labelCalls != 2 {
+		t.Fatalf("Reserve() с меткой km:ready = %+v, %v, чтений меток %d; want резервация после чтения метки", reserved, err,
+			gh.labelCalls)
+	}
+	if err := f.st.ReleaseSlot(ctx, reserved.Attempt); err != nil {
+		t.Fatalf("ReleaseSlot() error = %v", err)
+	}
+	// Вход, называющий метку, проверяет её: метка входа — как флаг службы — старше политики.
+	named := Input{Project: "example/tp", Issue: 9, Slots: 1, Label: DefaultLabel}
+	if got, err := Reserve(ctx, f.st, gh, named); err != nil || got.Task < 1 || gh.labelCalls != 3 {
+		t.Errorf("Reserve() с меткой %s = %+v, %v, чтений меток %d; want резервацию: метка входа стоит над меткой политики",
+			DefaultLabel, got, err, gh.labelCalls)
+	}
+}
