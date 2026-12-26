@@ -511,6 +511,31 @@ func TestTheExecutorOfTheExportSavesTheFileOfTheExport(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(f.logs, ".call-133.session.jsonl.tmp")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("временный файл не удалён: %v", err)
 	}
+
+	// The path of the temporary file is taken by a directory, and the file of the export lies
+	// there with its former content: nothing is written over it — the answer is 500, the former
+	// content stands and the path of the temporary file is free again. A write straight into the
+	// file would replace the content and answer 200.
+	kept := f.request(134)
+	kept.Save = true
+	former := "прежняя выгрузка\n"
+	if err := os.WriteFile(filepath.Join(f.logs, "call-134.session.jsonl"), []byte(former), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(f.logs, ".call-134.session.jsonl.tmp"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body = f.send(http.MethodPost, "/v1/sessions/ses_kilo", sessionBody(t, kept))
+	stored, readErr := os.ReadFile(filepath.Join(f.logs, "call-134.session.jsonl"))
+	if status != http.StatusInternalServerError ||
+		!strings.Contains(refusalMessage(t, body), "файл выгрузки "+filepath.Join(f.logs, "call-134.session.jsonl")+" не записан") ||
+		readErr != nil || string(stored) != former {
+		t.Errorf("занятый путь временного файла = %d %q, файл = %q, %v; want 500 и прежнее содержимое на месте",
+			status, body, stored, readErr)
+	}
+	if _, err := os.Stat(filepath.Join(f.logs, ".call-134.session.jsonl.tmp")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("путь временного файла не освобождён: %v; want каталог убран", err)
+	}
 }
 
 // TestTheExecutorOfTheExportTellsWhatNoStoreKeepsAndWhatFailsToRead covers the 404 of a session
