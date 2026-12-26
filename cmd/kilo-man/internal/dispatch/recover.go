@@ -93,10 +93,11 @@ type recovery struct {
 // unsettled returns the call of the attempt the journal does not tell the end of. check says
 // the executor still has to confirm its stop. Without check the call is already stopped and
 // nothing says the restart cut it off: either an earlier check confirmed the stop and failed
-// before it saved its decision, or the call ended and the step that followed it failed before
-// its entry. The call is then the last one of its role that started after the last entry of
-// the journal and got no entry. A call without a
-// confirmed stop is looked for in every stage; a confirmed one only where the dispatcher
+// before it saved its decision, the call ended and the step that followed it failed before
+// its entry, or the executor was handed the call over and its run ended it (Launched) — the
+// step takes that one up as the result of a call it made. The call is then the last one of
+// its role that started after the last entry of the journal and got no entry. A call without
+// a confirmed stop is looked for in every stage; a confirmed one only where the dispatcher
 // issues the role of the stage, since the reviewer without an entry is checked with its
 // verdict. A call of ID 0 means the attempt has none.
 func (d *Dispatcher) unsettled(ctx context.Context, attempt store.Attempt) (store.Call, bool, error) {

@@ -52,9 +52,12 @@ type GitHub interface {
 }
 
 // Roles is what the dispatcher needs from the executor of the roles. Call continues the saved
-// session of the developer and starts the reviewer in a fresh one. Recheck checks the stop of
-// the process of the call: it returns the call in the state CallStopped when the stop is
-// confirmed and keeps the call stopped in the store with its slot free; an error with
+// session of the developer and starts the reviewer in a fresh one, and comes back with the call
+// stopped when the call ran to its end. An executor that hands the call over to the executor of
+// the call — as the runner does for the service — comes back with the call active at once: the
+// step is over, and a later step takes the result up by the record (Launched). Recheck checks
+// the stop of the process of the call: it returns the call in the state CallStopped when the stop
+// is confirmed and keeps the call stopped in the store with its slot free; an error with
 // store.ErrCallActive or runner.ErrNoContainer when the stop is not confirmed and only a human
 // can confirm it; an error with runner.ErrRoleRunning when the role still works; and another
 // error when the state of the process did not become known.
@@ -69,6 +72,23 @@ type Roles interface {
 // satisfies it; a stand-in that does not leaves the snapshot of the attempt without the diff.
 type Changes interface {
 	Changes(ctx context.Context, workspace store.Workspace) (runner.Changes, error)
+}
+
+// Launched is what the dispatcher asks of the executor of the roles, apart from Roles, to tell
+// a call the executor handed over to the executor of the call — a step of this process made it
+// and went on while the role worked — from a call another process found without its entry. The
+// record of the first is taken up as the result of a call the step made itself; the second is
+// settled as an interrupted call with an entry about the interruption. The executor of the
+// runner satisfies it for the service; an executor without it handed nothing over.
+type Launched interface {
+	Launched(callID int64) bool
+}
+
+// launched reports whether the executor of the roles handed the call over and its result is to be
+// taken up by the step that found it.
+func (d *Dispatcher) launched(call store.Call) bool {
+	executor, ok := d.roles.(Launched)
+	return ok && executor.Launched(call.ID)
 }
 
 // Config is how one task is led.
@@ -181,7 +201,10 @@ func New(st *store.Store, gh GitHub, roles Roles, config Config) (*Dispatcher, e
 // branch —, and needs-human reads the discussion for the decision of the human (waited). A call
 // of the attempt whose stop nobody confirmed is checked first, as after a restart: no role is
 // issued before the check, and the attempt goes to the human only when the check did not
-// confirm the stop. A failure because GitHub is unavailable is repeated with a limit (retried).
+// confirm the stop. A call the executor of the roles was handed over and still works ends the
+// step at once with the reason that the role still works, as a running role does; the call that
+// ended since is taken up as the result of the call this step made. A failure because GitHub is
+// unavailable is repeated with a limit (retried).
 func (d *Dispatcher) Step(ctx context.Context, taskID int64) (Result, error) {
 	return d.retried(ctx, taskID, func() (Result, error) { return d.step(ctx, taskID) })
 }
@@ -205,12 +228,14 @@ func (d *Dispatcher) step(ctx context.Context, taskID int64) (Result, error) {
 	case call.ID == 0:
 	case check:
 		return d.settle(ctx, attempt, call)
-	default:
+	case !d.launched(call):
 		return d.settled(ctx, attempt, recovery{call: call})
 	}
+	// A call an earlier step handed over to the executor and that ended since is taken up here as
+	// the result of a call the step made itself; without one call is empty.
 	switch attempt.Stage {
 	case store.StageDeveloping:
-		return d.develop(ctx, attempt)
+		return d.develop(ctx, attempt, call)
 	case store.StageWaitingPR:
 		return d.findPull(ctx, attempt, store.Call{})
 	case store.StageWaitingPRCI, store.StageWaitingReview:
@@ -219,7 +244,7 @@ func (d *Dispatcher) step(ctx context.Context, taskID int64) (Result, error) {
 	case store.StageReviewing:
 		return d.review(ctx, attempt)
 	case store.StageRework:
-		return d.rework(ctx, attempt)
+		return d.rework(ctx, attempt, call)
 	case store.StageTargetCI:
 		// The wait for the checks of the push to the working branch goes on, as after a restart.
 		result, err := d.targetCI(ctx, attempt, nil)
@@ -233,10 +258,11 @@ func (d *Dispatcher) step(ctx context.Context, taskID int64) (Result, error) {
 }
 
 // develop assigns the worktree of the task and calls the developer with the first assignment.
-// A call that failed before the role produced anything, as when the worktree could not be
-// prepared, sends the attempt to the human: another step would fail the same way, and no pull
-// request will appear.
-func (d *Dispatcher) develop(ctx context.Context, attempt store.Attempt) (Result, error) {
+// handed is the call of that assignment an earlier step handed over to the executor: it is taken
+// up instead of a new call, running or ended as its record says. A call that failed before the
+// role produced anything, as when the worktree could not be prepared, sends the attempt to the
+// human: another step would fail the same way, and no pull request will appear.
+func (d *Dispatcher) develop(ctx context.Context, attempt store.Attempt, handed store.Call) (Result, error) {
 	task, err := d.store.TaskByID(ctx, attempt.TaskID)
 	if err != nil {
 		return Result{}, err
@@ -245,7 +271,7 @@ func (d *Dispatcher) develop(ctx context.Context, attempt store.Attempt) (Result
 	if err != nil {
 		return Result{}, fmt.Errorf("задача %d: %w", task.ID, err)
 	}
-	call, done, err := d.issued(ctx, attempt, "вызов developer первой выдачи",
+	call, done, err := d.issued(ctx, attempt, handed, "вызов developer первой выдачи",
 		d.command(runner.RoleDeveloper, firstMessage(task, d.config), workspace))
 	if err != nil || call.ID == 0 {
 		return done, err
@@ -655,7 +681,7 @@ func (d *Dispatcher) callReviewer(ctx context.Context, attempt store.Attempt, pu
 			return Result{}, err
 		}
 	}
-	call, done, err := d.issued(ctx, attempt, what,
+	call, done, err := d.issued(ctx, attempt, store.Call{}, what,
 		d.command(runner.RoleReviewer, reviewMessage(task, pull, attempt.SHA, d.config), workspace))
 	if err != nil || call.ID == 0 {
 		if err != nil && spent > 0 && done.Stage == "" {
@@ -832,8 +858,10 @@ func (d *Dispatcher) currentPull(ctx context.Context, pull store.PullRequest) (g
 // worktree, pull request and session, up to the limit of reworks. A new HEAD of the pull
 // request starts the checks of the new cycle; the same HEAD leaves the attempt in the rework.
 // A rework the restart interrupted continues as the issue it already was: the call is made
-// again without a new issue, and its result is journalled as a continuation.
-func (d *Dispatcher) rework(ctx context.Context, attempt store.Attempt) (Result, error) {
+// again without a new issue, and its result is journalled as a continuation. handed is the
+// call of the rework an earlier step handed over to the executor: it was issued under the
+// limit, and its result is taken up instead of a new call.
+func (d *Dispatcher) rework(ctx context.Context, attempt store.Attempt, handed store.Call) (Result, error) {
 	pull, err := d.store.PullRequest(ctx, attempt.ID)
 	if err != nil {
 		return Result{}, err
@@ -844,7 +872,7 @@ func (d *Dispatcher) rework(ctx context.Context, attempt store.Attempt) (Result,
 		return Result{}, err
 	}
 	if current.HeadSHA != attempt.SHA {
-		return d.newCycle(ctx, attempt, current, store.Call{})
+		return d.newCycle(ctx, attempt, current, handed)
 	}
 	// A rework the restart interrupted continues in the same branch, pull request and session:
 	// it is the issue that was already counted, not a new one.
@@ -857,15 +885,17 @@ func (d *Dispatcher) rework(ctx context.Context, attempt store.Attempt) (Result,
 	if err != nil {
 		return Result{}, err
 	}
-	granted, err := d.granted(ctx, attempt)
-	if err != nil {
-		return Result{}, err
-	}
-	if !resuming && reworks >= d.config.Reworks && !granted {
-		// The reworks of the task are spent, and nobody granted another one by an explicit
-		// decision: another step would spend nothing and change nothing.
-		return d.needsHuman(ctx, attempt, store.Call{}, fmt.Sprintf("исчерпан предел доработок: %d из %d",
-			reworks, d.config.Reworks))
+	if handed.ID == 0 {
+		granted, err := d.granted(ctx, attempt)
+		if err != nil {
+			return Result{}, err
+		}
+		if !resuming && reworks >= d.config.Reworks && !granted {
+			// The reworks of the task are spent, and nobody granted another one by an explicit
+			// decision: another step would spend nothing and change nothing.
+			return d.needsHuman(ctx, attempt, store.Call{}, fmt.Sprintf("исчерпан предел доработок: %d из %d",
+				reworks, d.config.Reworks))
+		}
 	}
 	var workspace store.Workspace
 	if workspace, err = d.store.Workspace(ctx, attempt.TaskID); err != nil {
@@ -879,7 +909,7 @@ func (d *Dispatcher) rework(ctx context.Context, attempt store.Attempt) (Result,
 	if resuming {
 		what = fmt.Sprintf("продолжение доработки %d developer после прерывания (вызов %d)", reworks, pending)
 	}
-	call, done, err := d.issued(ctx, attempt, what,
+	call, done, err := d.issued(ctx, attempt, handed, what,
 		d.command(runner.RoleDeveloper, reworkMessage(pull, attempt.SHA, verdict, remarks, failed, d.config), workspace))
 	if err != nil || call.ID == 0 {
 		return done, err
@@ -1000,24 +1030,44 @@ func (d *Dispatcher) cycle(ctx context.Context, attempt store.Attempt, pull gith
 	return Result{Stage: store.StageWaitingPRCI, Reason: reason, SHA: pull.HeadSHA}, nil
 }
 
-// issued calls the role for the task. When the call is refused because the attempt has a call
-// whose stop is not confirmed, or when the call ends without a confirmed stop, the attempt goes
-// to the human with the cause: no call comes back, and the slot and the worktree stay held.
-func (d *Dispatcher) issued(ctx context.Context, attempt store.Attempt, what string, cmd runner.Command) (store.Call, Result, error) {
-	call, err := d.roles.Call(ctx, attempt.TaskID, cmd)
-	if errors.Is(err, store.ErrCallActive) {
-		done, err := d.needsHuman(ctx, attempt, store.Call{}, what+" не выдан: "+err.Error())
-		return store.Call{}, done, err
+// issued calls the role for the task, or takes up handed — the call of that role an earlier
+// step handed over to the executor and that ended since: the step goes on from its result as
+// from a call it made itself. When the executor hands a new call over instead of waiting for
+// its end, the call comes back active and the step is over: no call comes back, only a result
+// that says the role still works, as a check of a running call says. When the call is refused
+// because the attempt has a call whose stop is not confirmed, or when the call ends without a
+// confirmed stop, the attempt goes to the human with the cause: no call comes back, and the slot
+// and the worktree stay held.
+func (d *Dispatcher) issued(ctx context.Context, attempt store.Attempt, handed store.Call, what string,
+	cmd runner.Command) (store.Call, Result, error) {
+	call := handed
+	if call.ID == 0 {
+		var err error
+		if call, err = d.roles.Call(ctx, attempt.TaskID, cmd); errors.Is(err, store.ErrCallActive) {
+			done, err := d.needsHuman(ctx, attempt, store.Call{}, what+" не выдан: "+err.Error())
+			return store.Call{}, done, err
+		} else if err != nil {
+			return store.Call{}, Result{}, err
+		}
+		if call.State == store.CallActive {
+			// The call goes on at the executor: the step ends here, and a later step takes the
+			// call up by its record.
+			return store.Call{}, running(attempt), nil
+		}
 	}
-	if err != nil {
-		return store.Call{}, Result{}, err
-	}
+	// A handed call comes here stopped: step leaves a call that still works to the check (settle).
 	if call.State != store.CallStopped {
 		// The entry of the interruption lets a later Recheck tell this wait from one for another reason.
 		done, err := d.toHuman(ctx, attempt, call, what+" завершён без подтверждения остановки: "+call.Err)
 		return store.Call{}, done, err
 	}
 	return call, Result{}, nil
+}
+
+// running is the result of a step that found the call of the role still working: the stage of the
+// attempt and its reason stand as they are, and nothing is entered in the journal.
+func running(attempt store.Attempt) Result {
+	return Result{Stage: attempt.Stage, Reason: RoleRunning, SHA: attempt.SHA}
 }
 
 // unverifiedReview returns the call of the reviewer whose verdict the attempt has to check on

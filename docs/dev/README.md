@@ -43,7 +43,7 @@ Developer указывает новую заметку в описании св�
 - [reserve-repeat-keeps-identifiers.md](reserve-repeat-keeps-identifiers.md) — повтор резервирования и ключи политики.
 - [review-without-verdict.md](review-without-verdict.md) — вызов reviewer без вердикта.
 - [role-prompt-outside-its-commands.md](role-prompt-outside-its-commands.md) — задание роли вышло за пределы её команд.
-- [service-leading-the-task.md](service-leading-the-task.md) — служба сама ведёт задачу: право на шаг в SQLite, раунды, слот вызова, барьер ветки, обращения при удержаниях допуска.
+- [service-leading-the-task.md](service-leading-the-task.md) — служба сама ведёт задачу: право на шаг в SQLite, раунды, слот вызова, барьер ветки, обращения при удержаниях допуска; вызов передаётся исполнителю, и раунд не ждёт его конца (`runner.Handover`).
 - [runner-tests-parallel.md](runner-tests-parallel.md) — параллельные прогоны тестов runner.
 - [stopped-developer-without-pr.md](stopped-developer-without-pr.md) — таймаут ожидания PR и снимок диффа.
 - [unconfirmed-stop.md](unconfirmed-stop.md) — пустой поиск по /proc не подтверждает остановку.

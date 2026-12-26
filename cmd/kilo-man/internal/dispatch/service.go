@@ -62,7 +62,9 @@ type Service struct {
 // and the config. The registered project and its policy are read before the service starts: a
 // project that is not registered, or a policy that cannot be read, is the error. A project
 // whose policy does not turn the leading over to the service (agent.automation off or absent)
-// is no error: the service starts and passes the project by in every round.
+// is no error: the service starts and passes the project by in every round. An executor of the
+// roles that hands its calls over (Launched) lets the service lead the tasks in parallel; one
+// whose Call waits for the end of the call leads them one call at a time.
 func NewService(st *store.Store, gh ServiceGitHub, roles Roles, config ServiceConfig) (*Service, error) {
 	switch {
 	case st == nil || gh == nil || roles == nil:
@@ -137,8 +139,12 @@ type RoundReport struct {
 // read and written in short transactions, and the right to the step is a record, not an open
 // transaction. A task whose right another process holds is left to that process and reported as
 // held. A step that fails names its cause and changes nothing: the attempt stands where it
-// stood, and the next round asks again. Only a storage that cannot be read ends the round with
-// an error.
+// stood, and the next round asks again. With an executor of the roles that hands its calls over
+// to the executor of the call — as the runner does for the service —, a step that issued a call
+// ends at once while the role works: the round goes on to the other tasks and to the next poll,
+// and as many calls work at once as there are slots. A later round takes the result of the call
+// up by its record. An executor whose Call waits for the end of the call leads the tasks one
+// call at a time. Only a storage that cannot be read ends the round with an error.
 func (s *Service) Round(ctx context.Context) (RoundReport, error) {
 	report := RoundReport{}
 	if err := s.reload(ctx); err != nil {

@@ -75,8 +75,8 @@ func NewContainerCalls(st *store.Store, containers Containers, executor Executor
 // worktree with the same message, as the local mode does. Every call gets its own container: the
 // stop of the one before is confirmed by its inspection before the next one starts. The slot of
 // the attempt is released once every call is confirmed stopped.
-func (c *Calls) callsInContainer(ctx context.Context, taskID, attemptID int64, cmd Command, session string,
-	took bool) (store.Call, error) {
+func (c *Calls) callsInContainer(ctx context.Context, started prepared, cmd Command) (store.Call, error) {
+	attemptID, session, took := started.attemptID, started.session, started.took
 	var call store.Call
 	for {
 		var unavailable bool
@@ -100,14 +100,9 @@ func (c *Calls) callsInContainer(ctx context.Context, taskID, attemptID int64, c
 }
 
 // callInContainer runs one call through the executor in the container of the call and records
-// it. The call is recorded first. Then the container is created and started, the executor gets
-// the call and reports its end within the timeout of the command and a margin, the report of the
-// executor is saved, the call is stopped in the executor whatever came of it, and the container
-// is stopped and inspected. The stop is confirmed only by the inspection (haltContainer). While
-// the container runs or Docker cannot tell, the call stays unknown and keeps the slot and the
-// worktree. A record that another check confirmed in the meantime stands as it is. unavailable
-// reports that the executor could not continue the saved session; the slot stays for a repeated
-// call.
+// it, from its record to the confirmation of its stop. A failure before a call is recorded
+// gives the slot this call took back. unavailable reports that the executor could not continue
+// the saved session; the slot stays for a repeated call.
 func (c *Calls) callInContainer(ctx context.Context, attemptID int64, cmd Command, session string,
 	took bool) (call store.Call, unavailable bool, err error) {
 	mark, err := newMark()
@@ -119,11 +114,22 @@ func (c *Calls) callInContainer(ctx context.Context, attemptID int64, cmd Comman
 		return store.Call{}, false, c.giveBack(ctx, attemptID, took, err)
 	}
 	reported, notes := c.runInContainer(ctx, call.ID, mark, attemptID, cmd, session)
-	// The report of the executor goes into the record before anything is stopped: the check of
-	// the service may stop the same container a moment later and knows nothing then. A call the
-	// executor left running brings no report, only the number of its session: the poll put it
-	// into the record as well as it could, and a record that cannot take it does not keep the
-	// container of the call from being stopped.
+	return c.endCall(ctx, call, reported, notes)
+}
+
+// endCall records the end of the call as its run learned it: reported is what the executor
+// told and notes name the steps of the run that failed. The report of the executor goes into the
+// record before anything is stopped: the check of the service may stop the same container a
+// moment later and knows nothing then. A call the executor left running brings no report, only
+// the number of its session: the poll put it into the record as well as it could, and a record
+// that cannot take it does not keep the container of the call from being stopped. The container
+// of the call is then stopped and inspected, and the stop is confirmed only by that inspection
+// (haltContainer). While the container runs or Docker cannot tell, the call stays unknown and
+// keeps the slot and the worktree. A record that another check confirmed in the meantime stands
+// as it is. unavailable reports that the executor could not continue the saved session; the slot
+// stays for a repeated call.
+func (c *Calls) endCall(ctx context.Context, call store.Call, reported CallState, notes string) (
+	settled store.Call, unavailable bool, err error) {
 	if err := c.learn(ctx, call.ID, reported); err != nil && reported.State != store.CallActive {
 		return call, false, err
 	}
@@ -131,7 +137,7 @@ func (c *Calls) callInContainer(ctx context.Context, attemptID int64, cmd Comman
 	if confirmed {
 		_ = c.containers.Remove(ctx, ContainerName(call.ID))
 	}
-	settled, err := c.settle(ctx, call.ID, reported, confirmed, verdict, notes, false)
+	settled, err = c.settle(ctx, call.ID, reported, confirmed, verdict, notes, false)
 	if err != nil {
 		return settled, false, err
 	}
@@ -226,32 +232,44 @@ func (c *Calls) settle(ctx context.Context, callID int64, reported CallState, co
 	return c.store.Call(ctx, callID)
 }
 
-// runInContainer creates and starts the container of the call and runs the call in its executor.
-// It returns what the executor last reported, empty when it never answered, and the notes about
-// the steps that failed.
+// runInContainer creates and starts the container of the call, hands the call to the executor
+// of the container and waits for the end of the call: handIn and followCall. It returns what
+// the executor last reported, empty when it never answered, and the notes about the steps that
+// failed.
 func (c *Calls) runInContainer(ctx context.Context, callID int64, mark string, attemptID int64, cmd Command,
 	session string) (CallState, string) {
-	spec := ContainerSpec{Executor: c.executor, Call: callID, Mark: mark, Attempt: attemptID}
-	if _, err := c.containers.Create(ctx, spec); err != nil {
-		return CallState{ID: callID}, "контейнер вызова не создан: " + err.Error()
+	executor, reported, note := c.handIn(ctx, callID, mark, attemptID, cmd, session)
+	if note != "" {
+		return reported, note
 	}
-	if err := c.containers.Start(ctx, ContainerName(callID)); err != nil {
-		return CallState{ID: callID}, "контейнер вызова не запущен: " + err.Error()
-	}
-	cmd.Session = session
-	reported, note := c.askExecutor(ctx, callID, CallRequest{ID: callID, Mark: mark, Repo: c.workspace.Repo,
-		Base: c.workspace.Base, Command: cmd})
-	return reported, note
+	return c.followCall(ctx, executor, callID, cmd.Timeout, reported)
 }
 
-// askExecutor waits for the executor of the started container, posts the call, asks its state
-// until the end within the timeout of the command and the grace, and stops the call in the
-// executor whatever came of it. A transport error of the poll is checked against the container
-// of the call: a container that does not run or is gone ends the poll at once, and a running one
-// lets the poll go on no longer than the readiness wait of such errors in a row. It returns what
-// the executor last reported and a note about a step that failed.
-func (c *Calls) askExecutor(ctx context.Context, callID int64, request CallRequest) (CallState, string) {
+// handIn creates and starts the container of the call, waits for its executor to answer and
+// posts the call to it. It returns the client of the executor, what the executor answered when
+// it took the call and a note about a step that failed: then no role could start, and the caller
+// ends the call at once instead of waiting for its end.
+func (c *Calls) handIn(ctx context.Context, callID int64, mark string, attemptID int64, cmd Command,
+	session string) (*ExecutorClient, CallState, string) {
+	spec := ContainerSpec{Executor: c.executor, Call: callID, Mark: mark, Attempt: attemptID}
+	if _, err := c.containers.Create(ctx, spec); err != nil {
+		return nil, CallState{ID: callID}, "контейнер вызова не создан: " + err.Error()
+	}
+	if err := c.containers.Start(ctx, ContainerName(callID)); err != nil {
+		return nil, CallState{ID: callID}, "контейнер вызова не запущен: " + err.Error()
+	}
 	executor := c.executorOf(callID)
+	cmd.Session = session
+	reported, note := c.postCall(ctx, executor, callID, CallRequest{ID: callID, Mark: mark, Repo: c.workspace.Repo,
+		Base: c.workspace.Base, Command: cmd})
+	return executor, reported, note
+}
+
+// postCall waits for the executor of the started container, posts the call to it and records
+// the moment it took the call. It returns what the executor answered and a note about a step
+// that failed: then the call did not reach its executor, or the record cannot tell that it did.
+func (c *Calls) postCall(ctx context.Context, executor *ExecutorClient, callID int64,
+	request CallRequest) (CallState, string) {
 	reported, err := c.awaitExecutor(ctx, executor, callID)
 	if err != nil {
 		return CallState{ID: callID}, "исполнитель не ответил: " + err.Error()
@@ -266,10 +284,21 @@ func (c *Calls) askExecutor(ctx context.Context, callID int64, request CallReque
 	if err := c.store.PostCall(ctx, callID); err != nil {
 		return reported, "передача вызова исполнителю не записана: " + err.Error()
 	}
+	return reported, ""
+}
+
+// followCall asks the state of the call until the executor reports its end within the timeout
+// of the command and the grace, and stops the call in the executor whatever came of it. A
+// transport error of the poll is checked against the container of the call: a container that
+// does not run or is gone ends the poll at once, and a running one lets the poll go on no longer
+// than the readiness wait of such errors in a row. It returns what the executor last reported
+// and a note about a step that failed.
+func (c *Calls) followCall(ctx context.Context, executor *ExecutorClient, callID int64, timeout time.Duration,
+	reported CallState) (CallState, string) {
 	var notes []string
 	var unanswered time.Time // when the series of the transport errors began
 	silent := false          // the series ended the poll before the timeout
-	deadline := time.Now().Add(request.Command.Timeout + c.pace.grace)
+	deadline := time.Now().Add(timeout + c.pace.grace)
 poll:
 	for reported.State == store.CallActive && time.Now().Before(deadline) {
 		time.Sleep(c.pace.poll)
@@ -415,10 +444,11 @@ func (c *Calls) awaitStopped(ctx context.Context, name string) (ContainerState, 
 // Recheck confirms the stop of the call by the boundary of its container and records what it
 // found. A call the executor still runs is left alone: its role works and the slot stays. An
 // active call the executor does not know yet is left alone as well inside the window of its
-// start (starting): the one-shot run may not have posted it. Any other call has its container
-// killed and inspected within the bound, and the inspection alone confirms the stop; the reason
-// already stored stays in the text of the call. In the local mode nothing confirms the stop: a
-// repeated search is not a confirmation either.
+// start (starting): the one-shot run may not have posted it. A call a run of this coordinator
+// follows — one it handed over to the executor, as Handover does — is left to that run alike.
+// Any other call has its container killed and inspected within the bound, and the inspection
+// alone confirms the stop; the reason already stored stays in the text of the call. In the local
+// mode nothing confirms the stop: a repeated search is not a confirmation either.
 func (c *Calls) Recheck(ctx context.Context, call store.Call) (store.Call, error) {
 	// The record decides, not the copy the caller holds: a repeated check of a settled call is a no-op.
 	stored, err := c.store.Call(ctx, call.ID)
@@ -440,6 +470,14 @@ func (c *Calls) Recheck(ctx context.Context, call store.Call) (store.Call, error
 	var notes []string
 	var reported CallState // what the executor said about the end of the call, when it did
 	if call.State == store.CallActive {
+		if c.followed.has(call.AttemptID) {
+			// A run of this coordinator follows the call it handed over and brings it to its end,
+			// as the one-shot run brings its own: the check leaves the call to that run, as it
+			// leaves a role that still works. A stop confirmed here would make the dispatcher take
+			// the call for one a restart cut off.
+			return call, fmt.Errorf("%w: вызов %s ведёт его собственный запуск, контейнер не тронут",
+				ErrRoleRunning, ContainerName(call.ID))
+		}
 		var err error
 		reported, err = c.executorOf(call.ID).State(ctx, call.ID)
 		switch {
