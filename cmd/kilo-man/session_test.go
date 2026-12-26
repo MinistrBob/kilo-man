@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/agentsession"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/runner"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
 
@@ -112,17 +115,21 @@ func newSessionFixture(t *testing.T) *sessionFixture {
 		t.Fatal(err)
 	}
 	t.Setenv("XDG_DATA_HOME", data)
-	kiloStore(t, filepath.Join(data, "kilo", "kilo.db"), map[string]string{"ses_1": "", "ses_child": "ses_1"},
+	kiloStore(t, filepath.Join(data, "kilo", "kilo.db"), map[string]string{"ses_1": "", "ses_child": "ses_1",
+		"ses_cut": ""},
 		kiloMessage{id: "m_1", session: "ses_1", role: "user", at: startedAt.Add(time.Minute),
 			parts: []kiloPart{{id: "p_1", data: `{"type":"text","text":"задание роли"}`}}},
 		kiloMessage{id: "m_2", session: "ses_1", role: "assistant", at: startedAt.Add(2 * time.Minute),
 			parts: []kiloPart{{id: "p_2", data: `{"type":"reasoning","text":"<рассуждение модели>"}`}}},
 		kiloMessage{id: "m_3", session: "ses_child", role: "user", at: startedAt.Add(3 * time.Minute),
 			parts: []kiloPart{{id: "p_3", data: `{"type":"text","text":"работа подагента"}`}}},
-		kiloMessage{id: "m_4", session: "ses_1", role: "user", at: finishedAt.Add(time.Hour),
+		kiloMessage{id: "m_4", session: "ses_1", role: "user", at: time.Now().Add(time.Hour),
 			parts: []kiloPart{{id: "p_4", data: `{"type":"text","text":"после окна"}`}}},
 		kiloMessage{id: "m_5", session: "ses_1", role: "user", at: startedAt.Add(-time.Hour),
 			parts: []kiloPart{{id: "p_5", data: `{"type":"text","text":"до окна"}`}}},
+		// The session ses_cut keeps messages outside the window alone: the export of it is empty.
+		kiloMessage{id: "m_6", session: "ses_cut", role: "user", at: startedAt.Add(-time.Hour),
+			parts: []kiloPart{{id: "p_6", data: `{"type":"text","text":"до окна"}`}}},
 	)
 	db := filepath.Join(root, "km.sqlite")
 	st, err := store.Open(db)
@@ -364,5 +371,306 @@ func TestSessionRefusesByTheRecordOfTheCall(t *testing.T) {
 	// A call that does not exist is refused by its number.
 	if code, stdout, stderr := f.session(131); code != 1 || stdout != "" || stderr != "вызов 131: не найден\n" {
 		t.Errorf("session(131) = %d, stdout = %q, stderr = %q; want 1 и «вызов 131: не найден»", code, stdout, stderr)
+	}
+}
+
+// stopped is the record of a call that ended with the report of its executor: the session is in
+// the record, and the window is closed by the time of the end.
+var stopped = record{role: "developer", state: store.CallStopped, session: "ses_1", finished: finishedAt,
+	reported: finishedAt, output: "/var/log/kilo-man/call-1.log"}
+
+// TestSessionReadsTheCallAndTouchesNothing covers the tenth criterion: the command reads the
+// record and writes nothing — every table of the database of the coordinator is the same before
+// and after, the slot of the attempt stays as it was, no right to the step is taken, GitHub is
+// asked for nothing, and the text of the session never reaches the database of the coordinator.
+func TestSessionReadsTheCallAndTouchesNothing(t *testing.T) {
+	f := newSessionFixture(t)
+	id := f.saved(t, stopped)
+	before := tablesOf(t, f.db)
+	code, stdout, stderr := f.session(id)
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "<рассуждение модели>") {
+		t.Fatalf("session() = %d, stderr = %q; want 0 и текст сессии с рассуждением модели", code, stderr)
+	}
+	if after := tablesOf(t, f.db); !reflect.DeepEqual(after, before) {
+		t.Errorf("таблицы базы КМ изменились после команды:\nбыло %v\nстало %v", before, after)
+	}
+	if f.asked.Load() != 0 {
+		t.Errorf("обращений к GitHub %d; want 0", f.asked.Load())
+	}
+	content, err := os.ReadFile(f.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{f.db + "-wal", f.db + "-shm"} {
+		if extra, err := os.ReadFile(path); err == nil {
+			content = append(content, extra...)
+		}
+	}
+	if bytes.Contains(content, []byte("<рассуждение модели>")) || bytes.Contains(content, []byte("задание роли")) {
+		t.Errorf("текст сессии попал в базу КМ")
+	}
+	ctx := context.Background()
+	if _, err := f.st.Slot(ctx, f.attempt(t)); err != nil {
+		t.Errorf("Slot() после команды error = %v; want слот попытки на месте", err)
+	}
+	if _, err := f.st.StepHold(ctx, f.attempt(t)); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("StepHold() после команды error = %v; want %v: команда не берёт право на шаг", err, store.ErrNotFound)
+	}
+}
+
+// TestSessionTakesTheWindowOfTheRecord covers the second criterion on a stopped, a running and
+// an unconfirmed call: from is started_at; to is finished_at of a stopped call and the time of
+// the command otherwise; outcome.finished_at is finished_at of the record or null.
+func TestSessionTakesTheWindowOfTheRecord(t *testing.T) {
+	f := newSessionFixture(t)
+	for _, tc := range []struct {
+		name   string
+		record record
+		ended  bool // the record keeps the end of the call
+	}{
+		{name: "stopped", record: stopped, ended: true},
+		{name: "running", record: record{role: "developer", state: store.CallActive, session: "ses_1"}},
+		{name: "not confirmed", record: record{role: "developer", state: store.CallUnknown, session: "ses_1",
+			finished: finishedAt}, ended: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := f.saved(t, tc.record)
+			before := time.Now()
+			code, stdout, stderr := f.session(id, "--format", "summary")
+			after := time.Now()
+			head := headerOf(t, stdout)
+			if code != 0 || stderr != "" {
+				t.Fatalf("session() = %d, stderr = %q; want 0", code, stderr)
+			}
+			if !head.Window.From.Equal(startedAt) || head.Outcome.State != tc.record.state ||
+				(head.Outcome.FinishedAt != nil) != tc.ended || !head.Outcome.StartedAt.Equal(startedAt) {
+				t.Errorf("заголовок = %+v; want окно от %s, состояние %s, finished_at %v", head, startedAt,
+					tc.record.state, tc.ended)
+			}
+			if tc.ended && !head.Outcome.FinishedAt.Equal(finishedAt) {
+				t.Errorf("outcome.finished_at = %v; want %s — время записи", head.Outcome.FinishedAt, finishedAt)
+			}
+			if tc.record.state == store.CallStopped && !head.Window.To.Equal(finishedAt) {
+				t.Errorf("конец окна = %s; want %s — конец записи остановленного вызова", head.Window.To, finishedAt)
+			}
+			if tc.record.state != store.CallStopped &&
+				(head.Window.To.Before(before.Add(-time.Second)) || head.Window.To.After(after.Add(time.Second))) {
+				t.Errorf("конец окна = %s; want время команды между %s и %s", head.Window.To, before, after)
+			}
+		})
+	}
+}
+
+// TestSessionSnapshotsTheRunningCall covers the fourth criterion: the call that runs is exported
+// as a snapshot with the same flags — code 0, the state other than stopped, outcome.finished_at
+// null and the end of the window at the time of the command; the entries written later stay out
+// and are counted after the window; the call is not touched.
+func TestSessionSnapshotsTheRunningCall(t *testing.T) {
+	f := newSessionFixture(t)
+	id := f.saved(t, record{role: "developer", state: store.CallActive, session: "ses_1"})
+	before, err := f.st.Call(context.Background(), id)
+	if err != nil {
+		t.Fatalf("Call() error = %v", err)
+	}
+	code, stdout, stderr := f.session(id, "--format", "json")
+	document, readErr := agentsession.Read(strings.NewReader(stdout))
+	if code != 0 || stderr != "" || readErr != nil {
+		t.Fatalf("session() = %d, stderr = %q, %v; want 0 и документ", code, stderr, readErr)
+	}
+	head := document.Header
+	if head.Outcome.State != store.CallActive || head.Outcome.FinishedAt != nil || head.Window.To.Before(time.Now().Add(-time.Minute)) {
+		t.Errorf("заголовок = %+v; want состояние %s, finished_at null, конец окна — время команды", head, store.CallActive)
+	}
+	if strings.Contains(stdout, "после окна") || head.Outside != (agentsession.Outside{Before: 1, After: 1}) {
+		t.Errorf("в выгрузке есть записи после окна: outside = %+v", head.Outside)
+	}
+	after, err := f.st.Call(context.Background(), id)
+	if err != nil || after != before {
+		t.Errorf("вызов изменился: было %+v, стало %+v, %v", before, after, err)
+	}
+}
+
+// TestSessionFormatsChangeTheStdoutAlone covers --format: text is the text view, json the
+// document as JSON lines and summary the header line alone; stderr is the same for the three.
+func TestSessionFormatsChangeTheStdoutAlone(t *testing.T) {
+	f := newSessionFixture(t)
+	id := f.saved(t, record{role: "developer", state: store.CallStopped, finished: finishedAt, posted: startedAt})
+	if err := f.st.SaveSession(context.Background(), f.task, "developer", "ses_1"); err != nil {
+		t.Fatalf("SaveSession() error = %v", err)
+	}
+	textCode, text, textErr := f.session(id)
+	jsonCode, jsonLines, jsonErr := f.session(id, "--format", "json")
+	summaryCode, summary, summaryErr := f.session(id, "--format", "summary")
+	if textCode != 0 || jsonCode != 0 || summaryCode != 0 || textErr != jsonErr || jsonErr != summaryErr || textErr == "" {
+		t.Fatalf("коды %d, %d, %d, stderr %q, %q, %q; want 0 и одна заметка", textCode, jsonCode, summaryCode,
+			textErr, jsonErr, summaryErr)
+	}
+	// exported_at is the time of the command: it differs from run to run and is left out here.
+	withoutStamp := func(document string) string {
+		lines := strings.Split(document, "\n")
+		for i, line := range lines {
+			if strings.HasPrefix(line, "exported_at: ") {
+				lines[i] = "exported_at:"
+			}
+			if start := strings.Index(line, `"exported_at":"`); start >= 0 {
+				value := start + len(`"exported_at":"`)
+				end := value + strings.Index(line[value:], `"`)
+				lines[i] = line[:value] + line[end:]
+			}
+		}
+		return strings.Join(lines, "\n")
+	}
+	document, err := agentsession.Read(strings.NewReader(jsonLines))
+	if err != nil {
+		t.Fatalf("json не читается: %v", err)
+	}
+	if want := document.Text(); withoutStamp(text) != withoutStamp(want) {
+		t.Errorf("text отличается от текстового вида документа:\n%s\nwant\n%s", text, want)
+	}
+	if lines := strings.Split(strings.TrimSuffix(summary, "\n"), "\n"); len(lines) != 1 ||
+		!strings.HasPrefix(summary, `{"format":"kilo-man.session/1","kind":"header"`) ||
+		withoutStamp(lines[0]) != withoutStamp(strings.Split(strings.TrimSuffix(jsonLines, "\n"), "\n")[0]) {
+		t.Errorf("summary = %q; want одна строка — заголовок документа json", summary)
+	}
+	if want, _ := document.Summary(); withoutStamp(summary) != withoutStamp(want) {
+		t.Errorf("summary отличается от строки заголовка: %q\nwant %q", summary, want)
+	}
+}
+
+// TestSessionExportsTheDeveloperByTheNumberOfThePoll covers the seventh criterion: a developer
+// without the report of the executor whose number came into the record by a poll is exported by
+// the number — of the session of the record and not of the task — and without the note.
+func TestSessionExportsTheDeveloperByTheNumberOfThePoll(t *testing.T) {
+	f := newSessionFixture(t)
+	if err := f.st.SaveSession(context.Background(), f.task, "developer", "ses_cut"); err != nil {
+		t.Fatalf("SaveSession() error = %v", err)
+	}
+	id := f.saved(t, record{role: "developer", state: store.CallStopped, session: "ses_1", finished: finishedAt})
+	code, stdout, stderr := f.session(id, "--format", "summary")
+	if head := headerOf(t, stdout); code != 0 || stderr != "" || head.Session != "ses_1" || head.Counts.Reasoning != 1 {
+		t.Errorf("session() = %d, %s, stderr = %q; want 0 по номеру из записи без заметки", code, stdout, stderr)
+	}
+}
+
+// TestSessionWarnsAboutTheCutOfTheWindow covers the last rows of the table of the contract: the
+// export with no entry in the window while messages stand outside, or whose first entry is not
+// a message of the user, is printed — code 0 — with the warning about the cut.
+func TestSessionWarnsAboutTheCutOfTheWindow(t *testing.T) {
+	f := newSessionFixture(t)
+	empty := f.saved(t, record{role: "reviewer", state: store.CallStopped, session: "ses_cut", finished: finishedAt})
+	code, stdout, stderr := f.session(empty, "--format", "summary")
+	if head := headerOf(t, stdout); code != 0 || stderr != "" || len(head.Warnings) != 1 ||
+		!strings.Contains(head.Warnings[0], "окно могло срезать записи: в окне нет записей") {
+		t.Errorf("session() пустое окно = %d, %s, stderr = %q; want 0 с предупреждением о срезе", code, stdout, stderr)
+	}
+	// The first entry of the window of the session ses_child is a message of the user of a child
+	// session: its first entry is not the message of the user of the call when the call began
+	// later than its own first message — the window starts inside the reasoning.
+	late := record{role: "developer", state: store.CallStopped, session: "ses_1", started: startedAt.Add(2 * time.Minute),
+		finished: finishedAt}
+	id := f.saved(t, late)
+	code, stdout, stderr = f.session(id, "--format", "summary")
+	if head := headerOf(t, stdout); code != 0 || stderr != "" || len(head.Warnings) != 1 ||
+		!strings.Contains(head.Warnings[0], "первая запись окна — запись reasoning, а не сообщение user") {
+		t.Errorf("session() срез = %d, %s, stderr = %q; want 0 с предупреждением о первой записи", code, stdout, stderr)
+	}
+}
+
+// TestSessionWritesNoFileInTheLocalMode covers the last criterion: save is always false — in the
+// local mode the file of the export is not written, and the header names no file.
+func TestSessionWritesNoFileInTheLocalMode(t *testing.T) {
+	f := newSessionFixture(t)
+	id := f.saved(t, stopped)
+	code, stdout, stderr := f.session(id, "--format", "json")
+	head := headerOf(t, stdout)
+	if code != 0 || stderr != "" || head.File != nil {
+		t.Errorf("session() = %d, stderr = %q, file = %v; want 0 и file null", code, stderr, head.File)
+	}
+	if entries, err := os.ReadDir(filepath.Join(f.root, "logs")); err == nil && len(entries) != 0 {
+		t.Errorf("в каталоге logs есть файлы %v; want ни одного", entries)
+	}
+	for _, name := range []string{"call-" + strconv.FormatInt(id, 10) + ".session.jsonl"} {
+		if _, err := os.Stat(filepath.Join(f.root, "logs", name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("файл выгрузки %s существует: %v; want нет", name, err)
+		}
+	}
+}
+
+// filesStore is the double of the store of a second agent for the tests of the command: another
+// place — a directory with one file per session — and another format — JSON lines with the kind,
+// the time and the text. The agent keeps no reasoning and knows no child sessions.
+type filesStore struct {
+	dir string
+}
+
+func (f *filesStore) Agent() agentsession.Agent {
+	return agentsession.Agent{Name: "test-agent", Store: "test-files", Reasons: false}
+}
+
+func (f *filesStore) Session(_ context.Context, ref agentsession.Ref) (agentsession.Session, error) {
+	body, err := os.ReadFile(filepath.Join(f.dir, ref.ID+".jsonl"))
+	if errors.Is(err, os.ErrNotExist) {
+		return agentsession.Session{}, fmt.Errorf("сессия %s: %w", ref.ID, agentsession.ErrNotInStore)
+	}
+	if err != nil {
+		return agentsession.Session{}, err
+	}
+	session := agentsession.Session{}
+	for _, line := range strings.Split(strings.TrimSpace(string(body)), "\n") {
+		var record struct {
+			Kind string `json:"kind"`
+			At   string `json:"at"`
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			return agentsession.Session{}, err
+		}
+		at, err := time.Parse(time.RFC3339, record.At)
+		if err != nil {
+			return agentsession.Session{}, err
+		}
+		if at.Before(ref.From) {
+			session.Outside.Before++
+			continue
+		}
+		if at.After(ref.To) {
+			session.Outside.After++
+			continue
+		}
+		at = at.UTC()
+		session.Entries = append(session.Entries, agentsession.Entry{Kind: record.Kind, At: &at, Text: record.Text})
+	}
+	return session, nil
+}
+
+// TestSessionExportsTheSessionOfTheSecondAgentByTheSameCommand covers the sixth criterion: a
+// call whose session is kept by the second agent — the double of its store is registered in the
+// assembly through its point of connection — is exported by the same command in the local mode:
+// the header names the agent and the store of the double and reasoning absent, and the entries
+// are read from its format.
+func TestSessionExportsTheSessionOfTheSecondAgentByTheSameCommand(t *testing.T) {
+	f := newSessionFixture(t)
+	dir := t.TempDir()
+	body := `{"kind":"message","at":"` + startedAt.Add(time.Minute).Format(time.RFC3339) + `","text":"задание второго агента"}
+{"kind":"message","at":"` + finishedAt.Add(time.Hour).Format(time.RFC3339) + `","text":"после окна"}
+`
+	if err := os.WriteFile(filepath.Join(dir, "ses_test.jsonl"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	former := runner.OtherStores
+	runner.OtherStores = []agentsession.Store{&filesStore{dir: dir}}
+	t.Cleanup(func() { runner.OtherStores = former })
+	id := f.saved(t, record{role: "reviewer", state: store.CallStopped, session: "ses_test", finished: finishedAt})
+	code, stdout, stderr := f.session(id, "--format", "json")
+	document, err := agentsession.Read(strings.NewReader(stdout))
+	if code != 0 || stderr != "" || err != nil {
+		t.Fatalf("session() = %d, stderr = %q, %v; want 0 и документ", code, stderr, err)
+	}
+	head := document.Header
+	if head.Agent != "test-agent" || head.Store != "test-files" || head.Reasoning != agentsession.ReasoningAbsent ||
+		len(document.Entries) != 1 || document.Entries[0].Text != "задание второго агента" ||
+		head.Outside != (agentsession.Outside{After: 1}) {
+		t.Errorf("выгрузка = %+v, записи %+v; want агент и хранилище двойника, reasoning absent, одна запись", head,
+			document.Entries)
 	}
 }
