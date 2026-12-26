@@ -30,7 +30,7 @@ type ServiceGitHub interface {
 type ServiceConfig struct {
 	Project     string        // registered project in the form owner/name
 	Slots       int           // common limit of simultaneously running agents
-	Label       string        // label of the background path, queue.DefaultLabel when empty
+	Label       string        // label of the background path, the effective label of the project when empty
 	Worktrees   string        // absolute directory the worktrees of the tasks are made in
 	Model       string        // model of the roles in the form provider/model
 	Timeout     time.Duration // time limit of one call
@@ -349,15 +349,22 @@ func (s *Service) Serve(ctx context.Context, interval time.Duration, report func
 // the closing of the issue: the flags human.exception, human.pr, human.protected and
 // human.close_issue — off means the coordinator decides by its rule instead of waiting for the
 // human —, the changes of the gates the policy lists for the coordinator, the version of the
-// policy and who decides for the project. An installation without a policy gets nil: there the
-// attempt goes to the human as in M1, the merge waits for no approval, every change of the
-// gates holds the merge and the operator closes the issue.
+// policy and who decides for the project. The rule also learns where the effective value of each
+// of those flags comes from — the policy, the file of the defaults of the installation or the
+// program —, so that a reason names the file the decision was taken by. An installation without a
+// policy gets nil: there the attempt goes to the human as in M1, the merge waits for no approval,
+// every change of the gates holds the merge and the operator closes the issue.
 func ExceptionOf(settings *policy.Policy) *Exception {
 	if settings == nil {
 		return nil
 	}
-	return &Exception{Human: settings.WaitsForTheHuman(policy.FlagException),
+	rule := &Exception{Human: settings.WaitsForTheHuman(policy.FlagException),
 		AutoMerge: !settings.WaitsForTheHuman(policy.FlagPR), AutoGates: !settings.WaitsForTheHuman(policy.FlagProtected),
 		AutoClose: !settings.WaitsForTheHuman(policy.FlagCloseIssue), AutoUpdate: settings.UpdatesTheBranch(),
-		Gates: settings.Gates, Version: settings.Version, Deciders: *settings}
+		Gates: settings.Gates, Version: settings.Version, Deciders: *settings,
+		DefaultsVersion: settings.DefaultsVersion, From: map[string]policy.Source{}}
+	for _, flag := range []string{ExceptionKind, PRKind, ProtectedKind, CloseKind} {
+		rule.From[flag] = settings.Source("human." + flag)
+	}
+	return rule
 }

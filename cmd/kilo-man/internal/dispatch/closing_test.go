@@ -279,7 +279,7 @@ func TestTheFlagOfTheClosingTurnedOffEndsTheWaitForTheOwner(t *testing.T) {
 	f.restart()
 	returned := f.step()
 	if returned.Stage != store.StageClosing || returned.SHA != headB || !strings.HasPrefix(returned.Reason, ResultConfirmed) ||
-		!strings.Contains(returned.Reason, decidedBy(CloseKind, policyVersion)) || len(f.gh.closes) != 0 {
+		!strings.Contains(returned.Reason, f.config.Exception.decidedBy(CloseKind)) || len(f.gh.closes) != 0 {
 		t.Fatalf("Step() после смены флага = %+v, запросов %d; want возврат в %s с решением КМ", returned,
 			len(f.gh.closes), store.StageClosing)
 	}
@@ -312,7 +312,8 @@ func TestAnIssueClosedBeforeTheResultGoesToTheHuman(t *testing.T) {
 	}{
 		{"wait for the human", true, TargetCIClosed, store.StageNeedsHuman, true},
 		{"end without success", false, TargetCIClosed + ": issue #11 закрыта, а " + targetWait +
-			" ещё не успешен; откройте issue и закройте её после результата либо прекратите задачу" + coordinatorDecision(policyVersion),
+			" ещё не успешен; откройте issue и закройте её после результата либо прекратите задачу" +
+			(&Exception{Version: policyVersion}).coordinatorDecision(),
 			store.StageUnsuccessful, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -393,7 +394,7 @@ func TestAClosingThatDoesNotStandGoesToTheHuman(t *testing.T) {
 				tc.arrange(f)
 
 				got := f.step()
-				stage, tail := store.StageUnsuccessful, coordinatorDecision(policyVersion)
+				stage, tail := store.StageUnsuccessful, (&Exception{Version: policyVersion}).coordinatorDecision()
 				if human {
 					stage, tail = store.StageNeedsHuman, ""
 				}
