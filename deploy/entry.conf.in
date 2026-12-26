@@ -1,0 +1,33 @@
+# Точка входа панели kilo-man для Angie: HTTPS на сертификате домена и вход по учётным данным
+# владельца. Подключается в http через include /etc/angie/http.d/*.conf. Собирает deploy/entry.sh
+# при старте сервиса entry, подстановки:
+#   @HOST@  — KILO_MAN_WEB_HOST, домен, по которому открывается панель.
+# Angie проверяет пароль по файлу /run/kilo-man/htpasswd: строка "<KILO_MAN_WEB_USER>:<crypt-хэш>",
+# его пишет deploy/entry.sh при старте из web.passwd, в Git хэша нет.
+# После входа запросы проксируются сервису web внутренней сети; сервис web проверяет те же
+# учётные данные ещё раз.
+
+server {
+	listen 443 ssl;
+	server_name @HOST@;
+
+	http2 on;
+
+	ssl_certificate /run/kilo-man/tls/cert;
+	ssl_certificate_key /run/kilo-man/tls/key;
+	ssl_protocols TLSv1.2 TLSv1.3;
+
+	access_log /dev/stdout extended;
+
+	auth_basic "kilo-man";
+	auth_basic_user_file /run/kilo-man/htpasswd;
+
+	location / {
+		proxy_pass http://web:8080;
+		proxy_http_version 1.1;
+		proxy_set_header Host $host;
+		proxy_set_header X-Real-IP $remote_addr;
+		proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+		proxy_set_header X-Forwarded-Proto $scheme;
+	}
+}

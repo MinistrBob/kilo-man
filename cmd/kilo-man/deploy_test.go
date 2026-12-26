@@ -1087,7 +1087,7 @@ func TestKiloPathComesFromTheFlagOrTheEnvironment(t *testing.T) {
 }
 
 // TestComposePublishesThePanelPortOfTheEnvironment runs docker compose config on compose.yml with
-// the .env of a stand: without KILO_MAN_WEB_PORT the service entry publishes the default port 8443,
+// the .env of a stand: without KILO_MAN_WEB_PORT the service entry publishes the default port 443,
 // with KILO_MAN_WEB_PORT=9443 — the port the variable names.
 func TestComposePublishesThePanelPortOfTheEnvironment(t *testing.T) {
 	data := t.TempDir()
@@ -1099,8 +1099,14 @@ func TestComposePublishesThePanelPortOfTheEnvironment(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(secrets, "coordinator.env"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
+	// config refuses a missing certificate of the panel: the stand keeps it in the directory of secrets.
+	for _, name := range []string{"kilo-man.crt", "kilo-man.key"} {
+		if err := os.WriteFile(filepath.Join(secrets, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, tc := range []struct{ name, port, want string }{
-		{name: "default port", want: "8443"},
+		{name: "default port", want: "443"},
 		{name: "port from the environment", port: "9443", want: "9443"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1108,7 +1114,9 @@ func TestComposePublishesThePanelPortOfTheEnvironment(t *testing.T) {
 			content := "KILO_MAN_COORDINATOR_IMAGE=kilo-man-coordinator:test\nKILO_MAN_EXECUTOR_IMAGE=kilo-man-executor:test\n" +
 				"KILO_MAN_COORDINATOR_DATA=" + data + "\nKILO_MAN_EXECUTOR_DATA=" + data + "\n" +
 				"KILO_MAN_SECRETS_DIR=" + secrets + "\nDOCKER_GID=104\n" +
-				"KILO_MAN_WEB_HOST=localhost\nKILO_MAN_WEB_USER=owner\n"
+				"KILO_MAN_WEB_HOST=localhost\nKILO_MAN_WEB_USER=owner\n" +
+				"KILO_MAN_WEB_TLS_CERT=" + filepath.Join(secrets, "kilo-man.crt") + "\n" +
+				"KILO_MAN_WEB_TLS_KEY=" + filepath.Join(secrets, "kilo-man.key") + "\n"
 			if tc.port != "" {
 				content += "KILO_MAN_WEB_PORT=" + tc.port + "\n"
 			}

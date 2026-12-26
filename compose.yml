@@ -182,34 +182,29 @@ services:
     # Только в сети панели: контейнеры вызовов ролей из kilo-man_internal сюда не достают.
     networks: [panel]
 
-  # Точка входа панели: HTTPS с самоподписанным сертификатом (tls internal) и вход по учётным
-  # данным владельца. Caddy принимает только bcrypt-хэш, поэтому хэш считается при старте из
-  # того же файла web.passwd, что читает сервис web: пароль хранится один раз, вне Git, и уходит
-  # caddy hash-password через stdin, а не аргументом командной строки. $$ в Compose даёт
-  # буквальный $ для sh. Публикуется только ${KILO_MAN_WEB_LISTEN}:${KILO_MAN_WEB_PORT}: порт
-  # публикации на хосте настраивается в .env, по умолчанию 8443.
+  # Точка входа панели: Angie фиксированной версии, HTTPS на сертификате домена
+  # (KILO_MAN_WEB_TLS_CERT и KILO_MAN_WEB_TLS_KEY — файлы на хосте, вне Git) и вход по учётным
+  # данным владельца. Angie принимает только crypt-хэш, поэтому хэш считается при старте из того
+  # же файла web.passwd, что читает сервис web: пароль хранится один раз, вне Git, и уходит
+  # cryptpw через stdin, а не аргументом командной строки. Сценарий deploy/entry.sh собирает
+  # конфигурацию из deploy/entry.conf.in и запускает angie. Публикуется только
+  # ${KILO_MAN_WEB_LISTEN}:${KILO_MAN_WEB_PORT}: порт на хосте настраивается в .env, по умолчанию 443.
   entry:
-    image: ${KILO_MAN_CADDY_IMAGE:-caddy:2.8.4}
+    image: ${KILO_MAN_ANGIE_IMAGE:-docker.angie.software/angie:1.12.7-alpine}
     restart: unless-stopped
-    entrypoint: ["/bin/sh", "-c"]
-    # Сценарий — один элемент списка, одним аргументом sh -c: строковый command Compose разбил
-    # по пробелам, и оболочка получила бы только первое слово.
-    command:
-      - |-
-        export KILO_MAN_WEB_PASSWORD_HASH="$$(printf '%s\n' "$$(cat /run/kilo-man/web.passwd)" | caddy hash-password)"
-        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
-    # .env служит только для подстановки в этот файл; в контейнер переменные передаёт environment,
-    # иначе Caddyfile развернёт {$KILO_MAN_WEB_HOST} в пустую строку.
+    entrypoint: ["/bin/sh", "/etc/kilo-man/entry.sh"]
+    # .env служит только для подстановки в этот файл; сценарий получает переменные из environment.
     environment:
       KILO_MAN_WEB_HOST: ${KILO_MAN_WEB_HOST:?}
       KILO_MAN_WEB_USER: ${KILO_MAN_WEB_USER:?}
     ports:
-      - "${KILO_MAN_WEB_LISTEN:-127.0.0.1}:${KILO_MAN_WEB_PORT:-8443}:443"
+      - "${KILO_MAN_WEB_LISTEN:-127.0.0.1}:${KILO_MAN_WEB_PORT:-443}:443"
     volumes:
-      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./deploy/entry.sh:/etc/kilo-man/entry.sh:ro
+      - ./deploy/entry.conf.in:/etc/kilo-man/kilo-man.conf.in:ro
+      - ${KILO_MAN_WEB_TLS_CERT:?}:/run/kilo-man/tls/cert:ro
+      - ${KILO_MAN_WEB_TLS_KEY:?}:/run/kilo-man/tls/key:ro
       - ${KILO_MAN_SECRETS_DIR:?}/web.passwd:/run/kilo-man/web.passwd:ro
-      - caddy_data:/data
-      - caddy_config:/config
     networks: [panel]
 
 networks:
@@ -218,10 +213,5 @@ networks:
   internal:
     name: kilo-man_internal
   # Сеть панели: web и entry. Контейнеры вызовов ролей в ней отсутствуют; порт публикации entry
-  # KILO_MAN_WEB_PORT настраивается в .env, по умолчанию 8443.
+  # KILO_MAN_WEB_PORT настраивается в .env, по умолчанию 443.
   panel: {}
-
-volumes:
-  # Удостоверение локального ЦС Caddy и сертификат панели переживают пересоздание контейнера.
-  caddy_data:
-  caddy_config:
