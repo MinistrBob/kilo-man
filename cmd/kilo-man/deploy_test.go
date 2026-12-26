@@ -457,9 +457,12 @@ func TestDispatchRecoverConfirmsTheStopByTheContainer(t *testing.T) {
 // dispatch in the container mode against the stand-in of Docker and the real executor, served by
 // the test at the address it hands to every call. Docker starts the container, the executor takes
 // the call and tells at once how it ended: the clone of the target project is missing, so the
-// preparation fails before any process — stopped with a cause, without a session and without a
-// log. The attempt goes to the human with the cause and the label, and no pull request is looked
-// for: the role produced nothing, and the next step would fail the same way.
+// preparation fails at fetch before any process — stopped with a cause, without a session and
+// without a log. The executor reads the file system of the machine the test runs on, so both
+// paths lie in the directory of the test: a worktree that exists there already, as /work/issue-9
+// on a stand, spares the fetch and fails the preparation with another cause. The attempt goes to
+// the human with the cause and the label, and no pull request is looked for: the role produced
+// nothing, and the next step would fail the same way.
 func TestDispatchSendsTheFirstCallTheExecutorEndedBeforeItsProcessToTheHuman(t *testing.T) {
 	var requests []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -483,8 +486,12 @@ func TestDispatchSendsTheFirstCallTheExecutorEndedBeforeItsProcessToTheHuman(t *
 	runner.ExecutorAddress = func(int64) string { return served.URL }
 	t.Cleanup(func() { runner.ExecutorAddress = former })
 
+	// Both paths belong to the test alone and nothing exists there: the executor fails at fetch
+	// on every machine, whatever lies in /work.
+	root := t.TempDir()
+	repo, worktree := filepath.Join(root, "tp"), filepath.Join(root, "issue-9")
 	args := []string{"dispatch", "--db", db, "--task", strconv.Itoa(int(reserved.Task.ID)), "--github", "example/tp",
-		"--repo", "/work/tp", "--worktree", "/work/issue-9", "--branch", "feature/9-single-slot",
+		"--repo", repo, "--worktree", worktree, "--branch", "feature/9-single-slot",
 		"--spec", "https://github.com/example/tp/blob/644fba9/docs/spec.md", "--checks", "check",
 		"--reviewer", "reviewer-bot", "--model", "provider/model",
 		"--executor-image", "kilo-man-executor:test", "--executor-network", "kilo-man_internal",
@@ -495,9 +502,11 @@ func TestDispatchSendsTheFirstCallTheExecutorEndedBeforeItsProcessToTheHuman(t *
 	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
 		t.Fatalf("dispatch = %d, stdout = %q, stderr = %q; want JSON результата", code, stdout.String(), stderr.String())
 	}
-	// The reason of the journal is the cause the executor told: the preparation failed at fetch.
+	// The reason of the journal is the cause the executor told: the preparation failed at fetch —
+	// in the clone of the test, which is missing on every machine.
 	if code != 0 || stderr.String() != "" || result.Stage != store.StageNeedsHuman || result.SHA != "" ||
-		!strings.Contains(result.Reason, "вызов developer первой выдачи") || !strings.Contains(result.Reason, "fetch") {
+		!strings.Contains(result.Reason, "вызов developer первой выдачи") ||
+		!strings.Contains(result.Reason, "fetch в "+repo) {
 		t.Errorf("dispatch = %d, %s, stderr = %q; want %s с причиной подготовки внутри исполнителя",
 			code, stdout.String(), stderr.String(), store.StageNeedsHuman)
 	}

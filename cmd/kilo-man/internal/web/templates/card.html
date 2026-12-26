@@ -38,7 +38,7 @@ dd { margin-left: 0; }
 <h1>Задача #{{.Number}}: {{.Title}}</h1>
 <dl>
 <dt>Issue</dt>
-<dd><a href="{{.URL}}">#{{.Number}} в GitHub</a></dd>
+<dd><a href="{{.URL}}" target="_blank" rel="noopener noreferrer">#{{.Number}} в GitHub</a></dd>
 <dt>Веха</dt>
 <dd>{{if .Milestone}}{{.Milestone}}{{else}}—{{end}}</dd>
 <dt>Стадия</dt>
@@ -49,7 +49,7 @@ dd { margin-left: 0; }
 <dd>{{if .SHA}}<span class="sha">{{.SHA}}</span>{{if .Sync.LastKnown}} <span class="stale">последний известный</span>{{end}}{{else}}—{{end}}</dd>
 {{- if .Pull}}
 <dt>PR</dt>
-<dd><a href="{{.Pull.URL}}">#{{.Pull.Number}} в GitHub</a> ({{.Pull.HeadBranch}} → {{.Pull.BaseBranch}})</dd>
+<dd><a href="{{.Pull.URL}}" target="_blank" rel="noopener noreferrer">#{{.Pull.Number}} в GitHub</a> ({{.Pull.HeadBranch}} → {{.Pull.BaseBranch}})</dd>
 <dt>HEAD PR</dt>
 <dd><span class="sha">{{.Pull.HeadSHA}}</span></dd>
 {{- end}}
@@ -73,7 +73,7 @@ dd { margin-left: 0; }
 <dt>Версия объекта</dt>
 <dd><span class="sha">{{.Question.Version}}</span></dd>
 <dt>Обсуждение</dt>
-<dd><a href="{{.Question.Discussion}}">{{if eq .Question.Kind "close_issue"}}открыть issue в GitHub{{else}}ответить в обсуждении GitHub{{end}}</a></dd>
+<dd><a href="{{.Question.Discussion}}" target="_blank" rel="noopener noreferrer">{{if eq .Question.Kind "close_issue"}}открыть issue в GitHub{{else}}ответить в обсуждении GitHub{{end}}</a></dd>
 {{- if .Question.Refusal}}
 <dt>Ответ не принят</dt>
 <dd>{{.Question.Refusal}}</dd>
@@ -91,7 +91,7 @@ dd { margin-left: 0; }
 <dl>
 {{- if .Resolution}}
 <dt>Источник решения</dt>
-<dd>{{.Resolution.Source}}{{if .Resolution.Link}} · <a href="{{.Resolution.Link}}">открыть в GitHub</a>{{end}}</dd>
+<dd>{{.Resolution.Source}}{{if .Resolution.Link}} · <a href="{{.Resolution.Link}}" target="_blank" rel="noopener noreferrer">открыть в GitHub</a>{{end}}</dd>
 {{- end}}
 {{- if .Attempts}}
 <dt>Оставшиеся попытки</dt>
@@ -105,10 +105,10 @@ dd { margin-left: 0; }
 {{- range .Checks}}
 <p>{{if eq .Event "pull_request"}}Ожидание CI в PR{{else}}Ожидание CI в целевой ветке {{.Branch}}{{end}}:
 <span class="sha">{{.SHA}}</span> — {{ci .State}} (наблюдение {{time .ObservedAt}})
-{{- if .ChecksURL}} · <a href="{{.ChecksURL}}">проверки коммита в GitHub</a>{{end}}</p>
+{{- if .ChecksURL}} · <a href="{{.ChecksURL}}" target="_blank" rel="noopener noreferrer">проверки коммита в GitHub</a>{{end}}</p>
 <ul>
 {{- range .Checks}}
-<li>{{.Name}}: {{ci .State}}{{if .URL}} · <a href="{{.URL}}">задание CI</a>{{end}}</li>
+<li>{{.Name}}: {{ci .State}}{{if .URL}} · <a href="{{.URL}}" target="_blank" rel="noopener noreferrer">задание CI</a>{{end}}</li>
 {{- end}}
 </ul>
 {{- end}}
