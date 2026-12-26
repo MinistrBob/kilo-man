@@ -32,6 +32,11 @@ type Calls struct {
 	address    func(callID int64) string // address of the executor of the call
 	pace       pace                      // bounds of the waits in the container mode
 	now        func() time.Time          // the time the window of a start is counted by
+
+	// followed are the attempts whose handed-over call a run of this coordinator follows, and
+	// launched the calls it handed over to the executor (Handover); both live in this process alone.
+	followed tracked
+	launched tracked
 }
 
 // NewCalls returns the calls for the store, the Kilo CLI, the workspace of the target project,
@@ -79,38 +84,63 @@ func (c *Calls) Assign(ctx context.Context, taskID int64, path, branch string) (
 // the same worktree with the same message. The reviewer and any other role always start a fresh
 // session. The slot is released only when the stop of the call is confirmed: a process of the
 // call that outlives it keeps the call unknown, the slot held and the task waiting for a human,
-// in this process and after a restart alike.
+// in this process and after a restart alike. Call waits for the end of the call; Handover hands
+// the call over to the executor instead and returns at once.
 func (c *Calls) Call(ctx context.Context, taskID int64, cmd Command) (store.Call, error) {
-	if err := validate(cmd); err != nil {
+	started, err := c.prepare(ctx, taskID, cmd)
+	if err != nil {
 		return store.Call{}, err
+	}
+	if c.containers != nil {
+		return c.callsInContainer(ctx, started, cmd)
+	}
+	return c.callsLocally(ctx, started, cmd)
+}
+
+// prepared is what the coordinator established before a call of the role starts.
+type prepared struct {
+	taskID    int64  // the task of the call
+	attemptID int64  // the active attempt of the task
+	session   string // the saved session of the developer the call continues, empty for a fresh one
+	took      bool   // the call took the slot of the attempt, which held none
+}
+
+// prepare checks the command and the task before a call of the role: the worktree and the branch
+// are the task's own, no call of the attempt waits for a confirmed stop, and in the local mode
+// the worktree and the profile of the role are verified. The slot of the attempt is held when it
+// holds none, and the session the developer continues is named. A refusal comes before any slot
+// is taken or any call is recorded.
+func (c *Calls) prepare(ctx context.Context, taskID int64, cmd Command) (prepared, error) {
+	if err := validate(cmd); err != nil {
+		return prepared{}, err
 	}
 	attempt, err := c.store.ActiveAttempt(ctx, taskID)
 	if err != nil {
-		return store.Call{}, err
+		return prepared{}, err
 	}
 	saved, err := c.store.Workspace(ctx, taskID)
 	if err != nil {
-		return store.Call{}, fmt.Errorf("задача %d: %w", taskID, err)
+		return prepared{}, fmt.Errorf("задача %d: %w", taskID, err)
 	}
 	if saved.Path != filepath.Clean(cmd.Worktree) || saved.Branch != cmd.Branch {
-		return store.Call{}, fmt.Errorf("%w: вызов назначен в %s на %q, у задачи %s на %q",
+		return prepared{}, fmt.Errorf("%w: вызов назначен в %s на %q, у задачи %s на %q",
 			ErrWorkspaceMismatch, cmd.Worktree, cmd.Branch, saved.Path, saved.Branch)
 	}
 	if previous, err := c.store.UnconfirmedCall(ctx, attempt.ID); err == nil {
 		// The stop of the previous call is not confirmed: neither the slot nor the worktree goes
 		// to the next call. A search that finds no process of the call is not a confirmation.
-		return store.Call{}, fmt.Errorf("попытка %d: %w: %v", attempt.ID, store.ErrCallActive,
+		return prepared{}, fmt.Errorf("попытка %d: %w: %v", attempt.ID, store.ErrCallActive,
 			c.unconfirmed(previous, saved.Path))
 	} else if !errors.Is(err, store.ErrNotFound) {
-		return store.Call{}, err
+		return prepared{}, err
 	}
 	if c.containers == nil {
 		// The executor verifies the worktree and the profile in the container mode.
 		if err := Verify(ctx, cmd.Worktree, cmd.Branch); err != nil {
-			return store.Call{}, err
+			return prepared{}, err
 		}
 		if err := c.kilo.Check(ctx, cmd.Worktree, cmd.Role); err != nil {
-			return store.Call{}, err
+			return prepared{}, err
 		}
 	}
 	session := ""
@@ -119,21 +149,27 @@ func (c *Calls) Call(ctx context.Context, taskID int64, cmd Command) (store.Call
 		if err == nil {
 			session = saved.ID
 		} else if !errors.Is(err, store.ErrNotFound) {
-			return store.Call{}, err
+			return prepared{}, err
 		}
 	}
 	took, err := c.hold(ctx, attempt.ID)
 	if err != nil {
-		return store.Call{}, err
+		return prepared{}, err
 	}
-	if c.containers != nil {
-		return c.callsInContainer(ctx, taskID, attempt.ID, cmd, session, took)
-	}
+	return prepared{taskID: taskID, attemptID: attempt.ID, session: session, took: took}, nil
+}
+
+// callsLocally runs the call through the local Kilo CLI and ends it as the run observed it: the
+// record of the call is finished with the state of its process, and a call that stopped gives the
+// slot of the attempt back. A saved session the run could not continue makes the role run again
+// without one, in the former worktree with the same message.
+func (c *Calls) callsLocally(ctx context.Context, started prepared, cmd Command) (store.Call, error) {
+	attemptID, session, took := started.attemptID, started.session, started.took
 	for {
-		call, outcome, err := c.start(ctx, attempt.ID, cmd, session)
+		call, outcome, err := c.start(ctx, attemptID, cmd, session)
 		if call.ID == 0 {
 			// No call was recorded and no process ran: the cause comes back as it is.
-			return store.Call{}, c.giveBack(ctx, attempt.ID, took, err)
+			return store.Call{}, c.giveBack(ctx, attemptID, took, err)
 		}
 		call.Session = outcome.Session
 		// Without a single event the run has not reached the model: the saved session is unavailable.
@@ -150,13 +186,13 @@ func (c *Calls) Call(ctx context.Context, taskID int64, cmd Command) (store.Call
 			return call, err
 		}
 		if call.Session != "" {
-			if err := c.store.SaveSession(ctx, taskID, cmd.Role, call.Session); err != nil {
+			if err := c.store.SaveSession(ctx, started.taskID, cmd.Role, call.Session); err != nil {
 				return call, err
 			}
 		}
 		if !unavailable {
 			if call.State == store.CallStopped {
-				if err := c.store.ReleaseSlot(ctx, attempt.ID); err != nil {
+				if err := c.store.ReleaseSlot(ctx, attemptID); err != nil {
 					return call, err
 				}
 			}
