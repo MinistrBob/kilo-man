@@ -136,15 +136,16 @@ func Reserve(ctx context.Context, st *store.Store, gh IssueReader, in Input) (Re
 	return Reservation{Task: reserved.Task.ID, Attempt: reserved.Attempt.ID, Slot: &slot}, nil
 }
 
-// prepare reads the registered project by its name owner/name and its policy, and refuses a
-// policy that cannot issue: one without the accepted revision of the spec, without trusted
-// initiators or with a revision that is not the one of the local clone.
+// prepare reads the registered project by its name owner/name and its policy — together with
+// the file of the defaults of the installation next to the database, as every reader of a policy
+// does —, and refuses a policy that cannot issue: one without the accepted revision of the
+// spec, without trusted initiators or with a revision that is not the one of the local clone.
 func prepare(ctx context.Context, st *store.Store, name string) (store.Project, policy.Policy, error) {
 	project, err := st.ProjectByName(ctx, name)
 	if err != nil {
 		return store.Project{}, policy.Policy{}, err
 	}
-	settings, err := policy.LoadRegistered(project.PolicyPath, project.Name)
+	settings, err := policy.LoadRegistered(st.Path(), project.PolicyPath, project.Name)
 	if err != nil {
 		return store.Project{}, policy.Policy{}, err
 	}
