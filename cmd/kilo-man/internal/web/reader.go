@@ -168,7 +168,9 @@ type Attempts struct {
 // the owner answers in. An attempt that ended without success names the owner and the action in
 // the comment Link points to — the refusal to continue the task or the refusal of the approval
 // of the merge —, or the coordinator deciding by the flag of the policy of the project the
-// reason names, human.exception when it names none; then Link is the issue of the task.
+// reason names, human.exception when it names none; then Link is the issue of the task. An
+// attempt that ended because the pull request or the issue of the task was closed outside the
+// service names that closing, and Link leads to what was closed.
 type Resolution struct {
 	Source string
 	Link   string
@@ -375,7 +377,7 @@ func (r *Reader) card(ctx context.Context, st *store.Store, taskID int64) (Card,
 			Options: notice.Options, Version: notice.Version, Discussion: notice.Discussion,
 			PolicyVersion: notice.PolicyVersion, Refusal: notice.Refusal, CreatedAt: notice.CreatedAt}
 	}
-	if card.Resolution, err = r.resolution(ctx, st, attempt, task.URL, card.Question); err != nil {
+	if card.Resolution, err = r.resolution(ctx, st, attempt, task.URL, saved.URL, card.Question); err != nil {
 		return Card{}, err
 	}
 	// The repeats of an action that failed because GitHub was unavailable are counted until an
@@ -397,8 +399,11 @@ func (r *Reader) card(ctx context.Context, st *store.Store, taskID int64) (Card,
 // the latest notice of an approval of the merge the owner refused; an approval of the merge
 // alone ended nothing — with a decision that was not taken back —, and the coordinator by the
 // flag of the policy otherwise: no notice was ever made, or the wait ended without a decision.
-// Any other attempt has none.
-func (r *Reader) resolution(ctx context.Context, st *store.Store, attempt store.Attempt, issueURL string,
+// An attempt the dispatcher ended because the pull request or the issue of the task was closed
+// outside the service shows that closing: no notice and no flag of the policy stand behind it,
+// and the lead of the reason says which of the two was closed. pullURL is the link of the pull
+// request of the attempt, empty when it has none. Any other attempt has none.
+func (r *Reader) resolution(ctx context.Context, st *store.Store, attempt store.Attempt, issueURL, pullURL string,
 	question *Question) (*Resolution, error) {
 	if question != nil {
 		return &Resolution{Source: fmt.Sprintf("ожидание решения владельца: обращение #%d, политика %s",
@@ -406,6 +411,13 @@ func (r *Reader) resolution(ctx context.Context, st *store.Store, attempt store.
 	}
 	if attempt.Stage != store.StageUnsuccessful {
 		return nil, nil
+	}
+	switch {
+	case strings.HasPrefix(attempt.Reason, dispatch.PullClosedOutside+":"):
+		return &Resolution{Source: "PR задачи закрыт вне службы без вливания — попытку завершил КМ", Link: pullURL}, nil
+	case strings.HasPrefix(attempt.Reason, dispatch.IssueClosedOutside+":"):
+		return &Resolution{Source: "issue задачи закрыта вне службы без результата — попытку завершил КМ",
+			Link: issueURL}, nil
 	}
 	notices, err := st.AttemptNotices(ctx, attempt.ID, "")
 	if err != nil {

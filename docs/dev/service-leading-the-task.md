@@ -12,7 +12,9 @@
 ветки при уходе базы — `cmd/kilo-man/internal/policy/policy.go` (`Agent`, `UpdatesTheBranch` —
 ключ `agent.branch_autoupdate`), `cmd/kilo-man/internal/runner/update.go` (`UpdateBranch`,
 `ErrBranchConflict`, `ErrDirtyWorktree`), `cmd/kilo-man/internal/dispatch/update.go`
-(`BranchUpdater`, `updateBranch`, `baseNotUpdated`), `dispatch/merge.go` (`WithExecutor`);
+(`BranchUpdater`, `updateBranch`, `baseNotUpdated`), `dispatch/merge.go` (`WithExecutor`,
+`PullClosedOutside`, `IssueClosedOutside`, `pullClosedOutside`, `issueClosedOutside` — завершение
+попытки при закрытии PR или issue вне службы, issue #170);
 команды — `cmd/kilo-man/main.go` (`coordinator --lead`, `serveLead`, `recheckLoop`,
 `cliLease`, `stepTerm`); опрос метки — `cmd/kilo-man/internal/queue` (`Poll`, `PollInput`);
 панель — `cmd/kilo-man/internal/web/reader.go` (`resolution`); стенд — `compose.yml` (сервис
@@ -145,7 +147,10 @@ CI навсегда видела «Нет свободного слота». У�
 10. **Панель.** Открытое обращение любого вида показывается в «Вопрос владельцу» без правки
     шаблонов. Источник отказа для завершённой попытки `web/reader.go` узнаёт по списку видов —
     новые виды нужно туда добавить, иначе попытка после `reject` показывается как «решение КМ по
-    правилу human.exception = false».
+    правилу human.exception = false». То же верно для завершения без обращения и без флага
+    политики: закрытие PR или issue вне службы (issue #170) `resolution` узнаёт по началу причины
+    (`dispatch.PullClosedOutside`, `dispatch.IssueClosedOutside`); новое такое окончание попытки
+    нуждается и в начале причины, и в проверке по нему, иначе панель припишет решение КМ.
 11. **Стенд.** Сервис `leader` — та же команда `coordinator` с `--lead`, профиль `lead`,
     `restart: unless-stopped`, те же монтирования и параметры исполнителя, что у `coordinator`;
     списки `--executor-binds` в обоих сервисах и `x-executor-volumes` должны совпадать. Каталог
