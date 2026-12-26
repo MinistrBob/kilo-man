@@ -1236,7 +1236,8 @@ func TestEntryAnswersTheClientsThatSendNoSNI(t *testing.T) {
 	// basic_auth takes a bcrypt hash only: the entry service counts it from web.passwd at its
 	// start, here the password goes to caddy hash-password through stdin the same way. The
 	// progress of the first pull of the image goes to stderr, the hash goes to stdout alone.
-	hash := exec.Command(docker, "run", "--rm", "-i", image, "hash-password")
+	// The image does not prepend caddy to its command: the entry point is named in both calls.
+	hash := exec.Command(docker, "run", "--rm", "-i", "--entrypoint", "caddy", image, "hash-password")
 	hash.Stdin = strings.NewReader("secret-example\n")
 	var hashed, pulled bytes.Buffer
 	hash.Stdout, hash.Stderr = &hashed, &pulled
@@ -1253,6 +1254,7 @@ func TestEntryAnswersTheClientsThatSendNoSNI(t *testing.T) {
 		name := fmt.Sprintf("kilo-man-entry-test-%d", time.Now().UnixNano())
 		t.Cleanup(func() { exec.Command(docker, "rm", "-f", name).Run() })
 		run := exec.Command(docker, "run", "-d", "--name", name, "-p", "127.0.0.1::443",
+			"--entrypoint", "caddy",
 			"-e", "KILO_MAN_WEB_HOST="+host, "-e", "KILO_MAN_WEB_USER=owner",
 			"-e", "KILO_MAN_WEB_PASSWORD_HASH="+password,
 			"-v", file+":/etc/caddy/Caddyfile:ro", image,
