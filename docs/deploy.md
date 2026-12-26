@@ -50,7 +50,7 @@ sudo chown -R 1000:1000 /opt/kilo-man/coordinator /opt/kilo-man/executor
 cp .env.example .env
 ```
 
-Заполни `.env` по образцу: образы, `KILO_MAN_COORDINATOR_DATA`, `KILO_MAN_EXECUTOR_DATA`, `KILO_MAN_SECRETS_DIR`, `KILO_MAN_UID` и `KILO_MAN_GID` (владелец данных исполнителя), `DOCKER_GID` (`getent group docker`). Пути — абсолютные, каталоги существуют и доступны на запись. Переменные панели (`KILO_MAN_WEB_HOST`, `KILO_MAN_WEB_PORT`, `KILO_MAN_WEB_USER`, `KILO_MAN_WEB_LISTEN`, `KILO_MAN_CADDY_IMAGE`, `KILO_MAN_SLOTS`) — в разделе «Панель владельца».
+Заполни `.env` по образцу: образы, `KILO_MAN_COORDINATOR_DATA`, `KILO_MAN_EXECUTOR_DATA`, `KILO_MAN_SECRETS_DIR`, `KILO_MAN_UID` и `KILO_MAN_GID` (владелец данных исполнителя), `DOCKER_GID` (`getent group docker`). Пути — абсолютные, каталоги существуют и доступны на запись. Переменные панели (`KILO_MAN_WEB_HOST`, `KILO_MAN_WEB_PORT`, `KILO_MAN_WEB_USER`, `KILO_MAN_WEB_TLS_CERT`, `KILO_MAN_WEB_TLS_KEY`, `KILO_MAN_WEB_LISTEN`, `KILO_MAN_ANGIE_IMAGE`, `KILO_MAN_SLOTS`) — в разделе «Панель владельца».
 
 ### 3. Файл executor.env
 
@@ -203,13 +203,26 @@ docker compose exec coordinator kilo-man merge $A --merge-method squash $E
 Сервисы Compose:
 
 - **web.** Образ координатора: `kilo-man web --db /data/km/km.sqlite --listen :8080 --user <имя> --password-file /run/kilo-man/web.passwd --slots <предел>`. Каталог данных смонтирован только для чтения: на каждый запрос панель открывает базу соединением чтения и закрывает его, схему не мигрирует. Только в сети `panel` вместе с `entry`, портов наружу нет. Без имени или пароля сервис не стартует; если база недоступна, он остаётся работать и отвечает 503 с причиной.
-- **entry.** `caddy` фиксированной версии (`KILO_MAN_CADDY_IMAGE`) с `deploy/Caddyfile`: `tls internal` — самоподписанный сертификат локального ЦС Caddy, `basic_auth` по учётным данным владельца, `reverse_proxy web:8080`. Наружу публикуется только `${KILO_MAN_WEB_LISTEN}:${KILO_MAN_WEB_PORT}` — адрес на хосте и порт из `.env` (по умолчанию `8443`), порт 443 контейнера. `KILO_MAN_WEB_HOST` и `KILO_MAN_WEB_USER` попадают в контейнер через `environment`: `.env` сама по себе нужна лишь для подстановок в `compose.yml`. bcrypt-хэш для `basic_auth` считается при старте из `web.passwd`, пароль уходит `caddy hash-password` через stdin.
+- **entry.** Angie фиксированной версии (`KILO_MAN_ANGIE_IMAGE`) с `deploy/entry.conf.in`: HTTPS на сертификате домена (`KILO_MAN_WEB_TLS_CERT`, `KILO_MAN_WEB_TLS_KEY` — файлы на хосте, вне Git), `basic_auth` по учётным данным владельца, `proxy_pass` на `web:8080`. Сценарий `deploy/entry.sh` при старте проверяет `KILO_MAN_WEB_HOST` и `KILO_MAN_WEB_USER`, считает из `web.passwd` crypt-хэш (SHA-512, пароль уходит `cryptpw` через stdin) и пишет файл паролей `/run/kilo-man/htpasswd` внутри контейнера, доступный только учётной записи Angie; в Git хэша нет. Наружу публикуется только `${KILO_MAN_WEB_LISTEN}:${KILO_MAN_WEB_PORT}` — адрес на хосте и порт из `.env` (по умолчанию `443`), порт 443 контейнера. `KILO_MAN_WEB_HOST` и `KILO_MAN_WEB_USER` попадают в контейнер через `environment`: `.env` сама по себе нужна лишь для подстановок в `compose.yml`.
 
 Маршруты панели: `/` — обзор со списком задач (`?milestone=` и `?stage=` фильтруют), `/tasks/<id>` — карточка с историей; те же модели отдаются как JSON по `/state.json` и `/tasks/<id>/state.json`. Все они требуют входа.
 
 ### Файл web.passwd
 
-`KILO_MAN_SECRETS_DIR/web.passwd` — одна строка с паролем владельца, права `600`, вне Git. Файл читают оба сервиса: `web` сверяет SHA-256 от «имя:пароль» в постоянное время, `entry` считает при старте bcrypt-хэш для `basic_auth` — Caddy принимает только хэш, а вторая копия пароля не хранится.
+`KILO_MAN_SECRETS_DIR/web.passwd` — одна строка с паролем владельца, права `600`, вне Git. Файл читают оба сервиса: `web` сверяет SHA-256 от «имя:пароль» в постоянное время, `entry` считает при старте crypt-хэш для `basic_auth` — Angie принимает только хэш, а вторая копия пароля не хранится.
+
+### Сертификат
+
+Сертификат домена панели и ключ без пароля — PEM-файлы на хосте, вне Git; пути задают `KILO_MAN_WEB_TLS_CERT` и `KILO_MAN_WEB_TLS_KEY`, сервис `entry` монтирует их только для чтения. Имя сертификата должно подходить `KILO_MAN_WEB_HOST` (wildcard-сертификат покрывает поддомены). Копию положи в `KILO_MAN_SECRETS_DIR/tls` и ограничь права:
+
+```sh
+umask 077
+mkdir -p "$KILO_MAN_SECRETS_DIR/tls"
+install -m 644 <сертификат>.crt "$KILO_MAN_SECRETS_DIR/tls/kilo-man.dmz.dear.com.ru.crt"
+install -m 600 <ключ>.key "$KILO_MAN_SECRETS_DIR/tls/kilo-man.dmz.dear.com.ru.key"
+```
+
+После замены сертификата перезапусти точку входа: `docker compose up -d --force-recreate entry`.
 
 ```sh
 umask 077
@@ -218,33 +231,34 @@ printf '%s\n' '<пароль владельца>' > "$KILO_MAN_SECRETS_DIR/web.p
 
 ### Вход владельца
 
-1. Заполни в `.env`: `KILO_MAN_WEB_HOST` — домен или IP ВМ, для доступа по туннелю `localhost`; `KILO_MAN_WEB_PORT` — порт публикации на хосте, по умолчанию `8443` (если порт на хосте занят, укажи другой, например `9443`); `KILO_MAN_WEB_USER`; `KILO_MAN_WEB_LISTEN` — адрес на хосте, по умолчанию `127.0.0.1` (панель видна только с ВМ); `KILO_MAN_SLOTS` — общий предел слотов, как у флага `--slots` команды `dispatch`.
-2. Запусти сначала координатор этой версии, затем панель: `docker compose up -d coordinator`, затем `docker compose up -d web entry`. Панель не мигрирует базу: на базе прежней схемы она отвечает 503 с причиной, пока координатор не дополнит схему; до первой успешной сверки стадия и SHA помечены как последние известные.
-3. Открой `https://<KILO_MAN_WEB_HOST>:<KILO_MAN_WEB_PORT>` — по умолчанию порт `8443`. Браузер предупредит о самоподписанном сертификате: корневой сертификат локального ЦС можно забрать из контейнера и добавить в доверенные (`docker compose cp entry:/data/caddy/pki/authorities/local/root.crt ./kilo-man-root.crt`). При `KILO_MAN_WEB_LISTEN=127.0.0.1` пробрось порт туннелем (`ssh -N -L <KILO_MAN_WEB_PORT>:127.0.0.1:<KILO_MAN_WEB_PORT> <ВМ>`, для `9443` — `ssh -N -L 9443:127.0.0.1:9443 <ВМ>`) и открой `https://localhost:<KILO_MAN_WEB_PORT>`.
+1. Заполни в `.env`: `KILO_MAN_WEB_HOST` — домен, по которому открывается панель, с DNS-записью на адрес ВМ; `KILO_MAN_WEB_TLS_CERT` и `KILO_MAN_WEB_TLS_KEY` — сертификат домена и ключ (раздел «Сертификат»); `KILO_MAN_WEB_PORT` — порт публикации на хосте, по умолчанию `443` (если порт на хосте занят, укажи другой, например `9443`); `KILO_MAN_WEB_USER`; `KILO_MAN_WEB_LISTEN` — адрес на хосте, по умолчанию `127.0.0.1` (панель видна только с ВМ по туннелю), для доступа по домену — адрес ВМ или `0.0.0.0`; `KILO_MAN_SLOTS` — общий предел слотов, как у флага `--slots` команды `dispatch`.
+2. Запусти сначала координатора этой версии, затем панель: `docker compose up -d coordinator`, затем `docker compose up -d web entry`. Панель не мигрирует базу: на базе прежней схемы она отвечает 503 с причиной, пока координатор не дополнит схему; до первой успешной сверки стадия и SHA помечены как последние известные.
+3. Открой `https://<KILO_MAN_WEB_HOST>:<KILO_MAN_WEB_PORT>` — по умолчанию порт `443` и браузер не предупреждает о сертификате: домен должен быть доверен центром сертификации, выдавшим `KILO_MAN_WEB_TLS_CERT`. Доступ по IP без имени в сертификате браузер отмечает как неподходящий сертификат. При `KILO_MAN_WEB_LISTEN=127.0.0.1` пробрось порт туннелем (`ssh -N -L <KILO_MAN_WEB_PORT>:127.0.0.1:<KILO_MAN_WEB_PORT> <ВМ>`, для `9443` — `ssh -N -L 9443:127.0.0.1:9443 <ВМ>`) и открой `https://localhost:<KILO_MAN_WEB_PORT>`.
 4. Войди под `KILO_MAN_WEB_USER` с паролем из `web.passwd`. Без входа страницы и JSON отвечают 401. После пересоздания контейнеров (`docker compose up -d --force-recreate coordinator web entry`) панель показывает прежний PR и историю, а до первой успешной сверки помечает стадию и SHA как последние известные.
 
 Панель зависит от координатора: на каталоге, смонтированном только для чтения, она сама не создаёт служебные файлы WAL. Если база не открывается — координатор остановлен и закрыл её, панель запущена раньше координатора или база прежней схемы, — панель отвечает 503 с причиной («База недоступна … запустите его» либо «база создана прежней схемой … запустите координатор этой версии»), остаётся работать и читает базу со следующего запроса после старта координатора: страница перечитается в пределах 20 секунд.
 
 ### Проверки панели на стенде
 
-В командах `$KILO_MAN_WEB_PORT` — порт публикации панели из `.env` (`KILO_MAN_WEB_PORT`, по умолчанию `8443`: если ключа в `.env` нет, задай в оболочке `KILO_MAN_WEB_PORT=8443`). При другом порте, например `9443`, команды те же.
+В командах `$KILO_MAN_WEB_PORT` — порт публикации панели из `.env` (`KILO_MAN_WEB_PORT`, по умолчанию `443`: если ключа в `.env` нет, задай в оболочке `KILO_MAN_WEB_PORT=443`). `$KILO_MAN_WEB_HOST` — домен панели из `.env`; при другом порте, например `9443`, команды те же.
 
 ```sh
 docker compose config --quiet
 docker compose up -d coordinator
 docker compose up -d web entry
 docker compose ps
-docker inspect "$(docker compose ps -q entry)" --format '{{json .Config.Cmd}} {{json .Config.Env}}'
+docker inspect "$(docker compose ps -q entry)" --format '{{json .Config.Entrypoint}} {{json .Config.Env}}'
+docker compose exec entry angie -t
 docker compose logs --tail=20 web entry
-curl -sk -o /dev/null -w '%{http_code}\n' "https://localhost:$KILO_MAN_WEB_PORT/"
-curl -sk -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd)" "https://localhost:$KILO_MAN_WEB_PORT/" | grep -o 'Активная веха'
+curl -s -o /dev/null -w '%{http_code} ssl_verify=%{ssl_verify_result}\n' "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/"
+curl -s -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd)" "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/" | grep -o 'Активная веха'
 docker compose stop coordinator
-curl -sk -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd)" -o /dev/null -w '%{http_code}\n' "https://localhost:$KILO_MAN_WEB_PORT/"
+curl -s -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd)" -o /dev/null -w '%{http_code}\n' "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/"
 docker inspect "$(docker compose ps -q web)" --format '{{.State.Status}} {{.RestartCount}}'
 docker compose start coordinator
 ```
 
-Ожидается: `config` молчит; у `entry` `Cmd` — одна строка с `export` и `exec caddy run`, в окружении — `KILO_MAN_WEB_HOST` и `KILO_MAN_WEB_USER`; `web` пишет «Панель слушает :8080», `entry` — сертификат для `KILO_MAN_WEB_HOST`; без входа — `401`, со входом — строка «Активная веха». При остановленном координаторе панель отвечает `200`, пока база читается, либо `503` с «База недоступна … запустите его» — сервис остаётся `running` без перезапусков, а после `start coordinator` следующий запрос даёт `200`. Секретов, полного вывода ролей и пути к их логам в страницах нет: `curl -sk -u … "https://localhost:$KILO_MAN_WEB_PORT/tasks/<id>" | grep -c '/var/log/kilo-man'` даёт `0`. То же 503 с причиной — на базе прежней схемы и на базе, восстановленной из копии без файлов `-wal` и `-shm`: запусти координатор этой версии, он дополнит схему и создаст служебные файлы (заметка [docs/dev/panel-entry-and-readonly-store.md](dev/panel-entry-and-readonly-store.md)).
+Ожидается: `config` молчит; у `entry` точка входа — `/bin/sh /etc/kilo-man/entry.sh`, в окружении — `KILO_MAN_WEB_HOST` и `KILO_MAN_WEB_USER`, `angie -t` отвечает `successful`; `web` пишет «Панель слушает :8080», `entry` — `start worker processes` без `[emerg]`; `ssl_verify=0` — сертификат домена доверен; без входа — `401`, со входом — строка «Активная веха». При остановленном координаторе панель отвечает `200`, пока база читается, либо `503` с «База недоступна … запустите его» — сервис остаётся `running` без перезапусков, а после `start coordinator` следующий запрос даёт `200`. Секретов, полного вывода ролей и пути к их логам в страницах нет: `curl -s -u … "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/tasks/<id>" | grep -c '/var/log/kilo-man'` даёт `0`. То же 503 с причиной — на базе прежней схемы и на базе, восстановленной из копии без файлов `-wal` и `-shm`: запусти координатор этой версии, он дополнит схему и создаст служебные файлы (заметка [docs/dev/panel-entry-and-readonly-store.md](dev/panel-entry-and-readonly-store.md)).
 
 ## Результаты проверки на стенде
 
