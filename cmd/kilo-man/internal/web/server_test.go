@@ -129,7 +129,7 @@ func TestListPageShowsTheOverviewAndReloadsItself(t *testing.T) {
 		"Сведения GitHub могут быть устаревшими: стадия и SHA — последние известные.",
 		"Активная веха: <strong>M1</strong>", "занято 2 из 3, свободно 1",
 		"Текущие запуски", "reviewer", "#15 Задача 15 &lt;script&gt;alert(1)&lt;/script&gt;",
-		"Ожидание CI в PR", "Ожидание CI в целевой ветке", `<a href="https://github.com/example/tp/pull/35">#35</a>`,
+		"Ожидание CI в PR", "Ожидание CI в целевой ветке", `<a href="https://github.com/example/tp/pull/35" target="_blank" rel="noopener noreferrer">#35</a>`,
 		"#18 Подключена, но не выдана", `href="/?milestone=M1"`, `href="/?stage=target-ci"`, `href="/?stage=queue"`,
 	} {
 		if !strings.Contains(body, want) {
@@ -167,11 +167,11 @@ func TestListPageFiltersByMilestoneAndStage(t *testing.T) {
 		shown  []string
 		hidden []string
 	}{
-		{target: "/?stage=target-ci", shown: []string{`pull/36">#36`}, hidden: []string{`pull/35">#35`, "#17", "#18"}},
-		{target: "/?milestone=M1", shown: []string{`pull/35">#35`, `pull/36">#36`}, hidden: []string{"#17", "#18"}},
-		{target: "/?milestone=M1&stage=waiting-pr-ci", shown: []string{`pull/35">#35`, `href="/?milestone=M1&amp;stage=target-ci"`}, hidden: []string{`pull/36">#36`, "#17", "#18"}},
-		{target: "/?stage=queue", shown: []string{"#18 Подключена, но не выдана"}, hidden: []string{`pull/35">#35`, `pull/36">#36`, "#17"}},
-		{target: "/?stage=developing", shown: []string{"#17 Задача 17"}, hidden: []string{`pull/35">#35`, `pull/36">#36`, "#18"}},
+		{target: "/?stage=target-ci", shown: []string{`pull/36" target="_blank" rel="noopener noreferrer">#36`}, hidden: []string{`pull/35" target="_blank" rel="noopener noreferrer">#35`, "#17", "#18"}},
+		{target: "/?milestone=M1", shown: []string{`pull/35" target="_blank" rel="noopener noreferrer">#35`, `pull/36" target="_blank" rel="noopener noreferrer">#36`}, hidden: []string{"#17", "#18"}},
+		{target: "/?milestone=M1&stage=waiting-pr-ci", shown: []string{`pull/35" target="_blank" rel="noopener noreferrer">#35`, `href="/?milestone=M1&amp;stage=target-ci"`}, hidden: []string{`pull/36" target="_blank" rel="noopener noreferrer">#36`, "#17", "#18"}},
+		{target: "/?stage=queue", shown: []string{"#18 Подключена, но не выдана"}, hidden: []string{`pull/35" target="_blank" rel="noopener noreferrer">#35`, `pull/36" target="_blank" rel="noopener noreferrer">#36`, "#17"}},
+		{target: "/?stage=developing", shown: []string{"#17 Задача 17"}, hidden: []string{`pull/35" target="_blank" rel="noopener noreferrer">#35`, `pull/36" target="_blank" rel="noopener noreferrer">#36`, "#18"}},
 	} {
 		got := get(handler, tc.target, owner, password)
 		body := got.Body.String()
@@ -299,7 +299,7 @@ func TestCardPageShowsTheQuestionAndTheDiscussionLink(t *testing.T) {
 	for _, want := range []string{
 		"Задача #17: Задача 17", "Ожидание решения владельца", "Вопрос владельцу", "#1 (exception)",
 		escape(wait17), escape(question17), "<code>approve</code> — Продолжить;", "<code>reject</code> — Прекратить;",
-		head, `<a href="https://github.com/example/tp/issues/17">ответить в обсуждении GitHub</a>`,
+		head, `<a href="https://github.com/example/tp/issues/17" target="_blank" rel="noopener noreferrer">ответить в обсуждении GitHub</a>`,
 		"<code>kilo-man decision: 1 approve &lt;версия объекта&gt;</code>",
 	} {
 		if !strings.Contains(body, want) {

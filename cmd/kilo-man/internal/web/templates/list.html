@@ -61,7 +61,7 @@ th, td { text-align: left; padding: 0.25rem 0.75rem; border-bottom: 1px solid #d
 <td>{{if .Milestone}}{{.Milestone}}{{else}}—{{end}}</td>
 <td>{{stage .Stage}}</td>
 <td>{{time .ChangedAt}}</td>
-<td>{{if .Pull}}<a href="{{.PullURL}}">#{{.Pull}}</a>{{else}}—{{end}}</td>
+<td>{{if .Pull}}<a href="{{.PullURL}}" target="_blank" rel="noopener noreferrer">#{{.Pull}}</a>{{else}}—{{end}}</td>
 <td class="sha">{{if .SHA}}{{short .SHA}}{{else}}—{{end}}</td>
 </tr>
 {{- else}}
