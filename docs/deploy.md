@@ -203,7 +203,7 @@ docker compose exec coordinator kilo-man merge $A --merge-method squash $E
 Сервисы Compose:
 
 - **web.** Образ координатора: `kilo-man web --db /data/km/km.sqlite --listen :8080 --user <имя> --password-file /run/kilo-man/web.passwd --slots <предел>`. Каталог данных смонтирован только для чтения: на каждый запрос панель открывает базу соединением чтения и закрывает его, схему не мигрирует. Только в сети `panel` вместе с `entry`, портов наружу нет. Без имени или пароля сервис не стартует; если база недоступна, он остаётся работать и отвечает 503 с причиной.
-- **entry.** `caddy` фиксированной версии (`KILO_MAN_CADDY_IMAGE`) с `deploy/Caddyfile`: `tls internal` — самоподписанный сертификат локального ЦС Caddy, `basic_auth` по учётным данным владельца, `reverse_proxy web:8080`. Наружу публикуется только `${KILO_MAN_WEB_LISTEN}:${KILO_MAN_WEB_PORT}` — адрес на хосте и порт из `.env` (по умолчанию `8443`), порт 443 контейнера. `KILO_MAN_WEB_HOST` и `KILO_MAN_WEB_USER` попадают в контейнер через `environment`: `.env` сама по себе нужна лишь для подстановок в `compose.yml`. bcrypt-хэш для `basic_auth` считается при старте из `web.passwd`, пароль уходит `caddy hash-password` через stdin.
+- **entry.** `caddy` фиксированной версии (`KILO_MAN_CADDY_IMAGE`) с `deploy/Caddyfile`: `tls internal` — самоподписанный сертификат локального ЦС Caddy, `basic_auth` по учётным данным владельца, `reverse_proxy web:8080`. Глобальный блок с `default_sni {$KILO_MAN_WEB_HOST}`: клиент без SNI получает сертификат панели. Браузеры и curl не посылают SNI к IP-адресу, а при пробросе порта адресом соединения внутри контейнера остаётся адрес контейнера — без опции Caddy не находил сертификат сайта по IP и завершал рукопожатие ошибкой `TLS alert internal error` (заметка [docs/dev/panel-entry-and-readonly-store.md](dev/panel-entry-and-readonly-store.md)). Наружу публикуется только `${KILO_MAN_WEB_LISTEN}:${KILO_MAN_WEB_PORT}` — адрес на хосте и порт из `.env` (по умолчанию `8443`), порт 443 контейнера. `KILO_MAN_WEB_HOST` и `KILO_MAN_WEB_USER` попадают в контейнер через `environment`: `.env` сама по себе нужна лишь для подстановок в `compose.yml`. bcrypt-хэш для `basic_auth` считается при старте из `web.passwd`, пароль уходит `caddy hash-password` через stdin.
 
 Маршруты панели: `/` — обзор со списком задач (`?milestone=` и `?stage=` фильтруют), `/tasks/<id>` — карточка с историей; те же модели отдаются как JSON по `/state.json` и `/tasks/<id>/state.json`. Все они требуют входа.
 
@@ -218,7 +218,7 @@ printf '%s\n' '<пароль владельца>' > "$KILO_MAN_SECRETS_DIR/web.p
 
 ### Вход владельца
 
-1. Заполни в `.env`: `KILO_MAN_WEB_HOST` — домен или IP ВМ, для доступа по туннелю `localhost`; `KILO_MAN_WEB_PORT` — порт публикации на хосте, по умолчанию `8443` (если порт на хосте занят, укажи другой, например `9443`); `KILO_MAN_WEB_USER`; `KILO_MAN_WEB_LISTEN` — адрес на хосте, по умолчанию `127.0.0.1` (панель видна только с ВМ); `KILO_MAN_SLOTS` — общий предел слотов, как у флага `--slots` команды `dispatch`.
+1. Заполни в `.env`: `KILO_MAN_WEB_HOST` — адрес, по которому открывается панель: домен, IP ВМ или `localhost` для доступа по туннелю; в сертификат панели входит этот адрес, и он же выбирается для клиентов без SNI (`default_sni` в `deploy/Caddyfile`), поэтому IP работает так же, как домен; `KILO_MAN_WEB_PORT` — порт публикации на хосте, по умолчанию `8443` (если порт на хосте занят, укажи другой, например `9443`); `KILO_MAN_WEB_USER`; `KILO_MAN_WEB_LISTEN` — адрес на хосте, по умолчанию `127.0.0.1` (панель видна только с ВМ; для доступа с других машин укажи IP ВМ, тот же, что в `KILO_MAN_WEB_HOST`); `KILO_MAN_SLOTS` — общий предел слотов, как у флага `--slots` команды `dispatch`.
 2. Запусти сначала координатор этой версии, затем панель: `docker compose up -d coordinator`, затем `docker compose up -d web entry`. Панель не мигрирует базу: на базе прежней схемы она отвечает 503 с причиной, пока координатор не дополнит схему; до первой успешной сверки стадия и SHA помечены как последние известные.
 3. Открой `https://<KILO_MAN_WEB_HOST>:<KILO_MAN_WEB_PORT>` — по умолчанию порт `8443`. Браузер предупредит о самоподписанном сертификате: корневой сертификат локального ЦС можно забрать из контейнера и добавить в доверенные (`docker compose cp entry:/data/caddy/pki/authorities/local/root.crt ./kilo-man-root.crt`). При `KILO_MAN_WEB_LISTEN=127.0.0.1` пробрось порт туннелем (`ssh -N -L <KILO_MAN_WEB_PORT>:127.0.0.1:<KILO_MAN_WEB_PORT> <ВМ>`, для `9443` — `ssh -N -L 9443:127.0.0.1:9443 <ВМ>`) и открой `https://localhost:<KILO_MAN_WEB_PORT>`.
 4. Войди под `KILO_MAN_WEB_USER` с паролем из `web.passwd`. Без входа страницы и JSON отвечают 401. После пересоздания контейнеров (`docker compose up -d --force-recreate coordinator web entry`) панель показывает прежний PR и историю, а до первой успешной сверки помечает стадию и SHA как последние известные.
@@ -245,6 +245,16 @@ docker compose start coordinator
 ```
 
 Ожидается: `config` молчит; у `entry` `Cmd` — одна строка с `export` и `exec caddy run`, в окружении — `KILO_MAN_WEB_HOST` и `KILO_MAN_WEB_USER`; `web` пишет «Панель слушает :8080», `entry` — сертификат для `KILO_MAN_WEB_HOST`; без входа — `401`, со входом — строка «Активная веха». При остановленном координаторе панель отвечает `200`, пока база читается, либо `503` с «База недоступна … запустите его» — сервис остаётся `running` без перезапусков, а после `start coordinator` следующий запрос даёт `200`. Секретов, полного вывода ролей и пути к их логам в страницах нет: `curl -sk -u … "https://localhost:$KILO_MAN_WEB_PORT/tasks/<id>" | grep -c '/var/log/kilo-man'` даёт `0`. То же 503 с причиной — на базе прежней схемы и на базе, восстановленной из копии без файлов `-wal` и `-shm`: запусти координатор этой версии, он дополнит схему и создаст служебные файлы (заметка [docs/dev/panel-entry-and-readonly-store.md](dev/panel-entry-and-readonly-store.md)).
+
+При доступе по IP-адресу хоста (`KILO_MAN_WEB_HOST=<IP>`, `KILO_MAN_WEB_LISTEN=<IP>`) те же запросы идут по адресу хоста. Браузеры и curl не посылают SNI к IP-адресу, поэтому сертификат выбирается по `default_sni`; `openssl s_client` без `-servername` повторяет это рукопожатие:
+
+```sh
+curl -sk -o /dev/null -w '%{http_code}\n' "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/"
+curl -sk -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd)" "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/" | grep -o 'Активная веха'
+echo | openssl s_client -connect "$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT" 2>/dev/null | openssl x509 -noout -ext subjectAltName
+```
+
+Ожидается `401` без входа, строка «Активная веха» со входом и `IP Address:<IP>` в SAN. Ответ `000` на первом запросе — Caddy не выбрал сертификат без SNI: проверь глобальный блок `default_sni` в `deploy/Caddyfile` и пересоздай `entry` (`docker compose up -d --force-recreate entry`).
 
 ## Результаты проверки на стенде
 

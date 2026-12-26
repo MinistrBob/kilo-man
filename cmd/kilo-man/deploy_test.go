@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -12,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1134,6 +1137,235 @@ func TestComposePublishesThePanelPortOfTheEnvironment(t *testing.T) {
 			ports := config.Services["entry"].Ports
 			if len(ports) != 1 || ports[0].Target != 443 || ports[0].Published.String() != tc.want {
 				t.Errorf("порты entry = %+v; want один: публикация %s на порт 443 контейнера", ports, tc.want)
+			}
+		})
+	}
+}
+
+// caddyfile reads deploy/Caddyfile — the template of the entry service.
+func caddyfile(t *testing.T) string {
+	t.Helper()
+	content, err := os.ReadFile(filepath.Join("..", "..", "deploy", "Caddyfile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(content)
+}
+
+// caddyfileBlocks reads the blocks of a Caddyfile without its comments: the options of the
+// global block — the block that opens with a lone brace before any site address — and the
+// addresses of the sites.
+func caddyfileBlocks(text string) (options, sites []string) {
+	block := "" // the block the line belongs to: "global" or "site"
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		switch {
+		case block == "" && line == "{":
+			block = "global"
+		case block == "global" && line == "}":
+			block = ""
+		case block == "global":
+			options = append(options, line)
+		case block == "" && strings.HasSuffix(line, "{"):
+			sites = append(sites, strings.TrimSpace(strings.TrimSuffix(line, "{")))
+			block = "site"
+		case block == "site" && line == "}":
+			block = ""
+		}
+	}
+	return options, sites
+}
+
+// TestCaddyfileNamesTheHostOfTheSiteAsTheDefaultSNI checks the template of the entry service:
+// its global block holds default_sni with the same variable as the address of the site, so for
+// any KILO_MAN_WEB_HOST — an IP address, localhost or a domain name — Caddy names the
+// certificate of the site to the clients that send no SNI. Browsers and curl send none to an
+// IP address, and the published port of Docker keeps the address of the container as the
+// address of the connection inside it: without default_sni every handshake to the IP address
+// ended with a TLS internal error (issue #132).
+func TestCaddyfileNamesTheHostOfTheSiteAsTheDefaultSNI(t *testing.T) {
+	options, sites := caddyfileBlocks(caddyfile(t))
+	for _, tc := range []struct{ name, host string }{
+		{name: "IP address", host: "172.26.12.55"},
+		{name: "localhost", host: "localhost"},
+		{name: "domain name", host: "panel.example.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Caddy substitutes the variables of the template from its environment, as the
+			// entry service gets them.
+			render := func(line string) string {
+				return strings.ReplaceAll(line, "{$KILO_MAN_WEB_HOST}", tc.host)
+			}
+			named := false
+			for _, option := range options {
+				named = named || render(option) == "default_sni "+tc.host
+			}
+			if !named {
+				t.Errorf("глобальный блок = %q; want default_sni %s", options, tc.host)
+			}
+			if len(sites) != 1 || render(sites[0]) != tc.host {
+				t.Errorf("адреса сайтов = %q; want один сайт %s", sites, tc.host)
+			}
+		})
+	}
+}
+
+// TestEntryAnswersTheClientsThatSendNoSNI runs the entry service of compose.yml — the image of
+// Caddy with deploy/Caddyfile — for the three kinds of KILO_MAN_WEB_HOST and connects to the
+// published port the way the clients do: without SNI to the IP address, as browsers and curl
+// do, with the SNI to localhost and to a domain name. Inside the container the address of the
+// connection is the address of the container, so the handshake without SNI stands only on
+// default_sni: a container with the template minus its global block answers the TLS internal
+// error of issue #132, the template answers the certificate of the site — it holds the host —
+// and the page without the credentials answers 401. Without docker the test is skipped.
+func TestEntryAnswersTheClientsThatSendNoSNI(t *testing.T) {
+	docker, err := exec.LookPath("docker")
+	if err != nil {
+		t.Skip("нет docker: точка входа не запускается")
+	}
+	const image = "caddy:2.8.4" // the default of KILO_MAN_CADDY_IMAGE in compose.yml
+	template := caddyfile(t)
+	config, err := filepath.Abs(filepath.Join("..", "..", "deploy", "Caddyfile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// basic_auth takes a bcrypt hash only: the entry service counts it from web.passwd at its
+	// start, here the password goes to caddy hash-password through stdin the same way. The
+	// progress of the first pull of the image goes to stderr, the hash goes to stdout alone.
+	hash := exec.Command(docker, "run", "--rm", "-i", image, "hash-password")
+	hash.Stdin = strings.NewReader("secret-example\n")
+	var hashed, pulled bytes.Buffer
+	hash.Stdout, hash.Stderr = &hashed, &pulled
+	if err := hash.Run(); err != nil {
+		t.Fatalf("caddy hash-password = %v, вывод:\n%s%s", err, hashed.String(), pulled.String())
+	}
+	password := strings.TrimSpace(hashed.String())
+
+	// start runs a container of the entry service with the given Caddyfile and host and returns
+	// the address of the port it published on the loopback interface of the host and the log of
+	// the container; the container is removed with the test.
+	start := func(t *testing.T, file, host string) (string, func() string) {
+		t.Helper()
+		name := fmt.Sprintf("kilo-man-entry-test-%d", time.Now().UnixNano())
+		t.Cleanup(func() { exec.Command(docker, "rm", "-f", name).Run() })
+		run := exec.Command(docker, "run", "-d", "--name", name, "-p", "127.0.0.1::443",
+			"-e", "KILO_MAN_WEB_HOST="+host, "-e", "KILO_MAN_WEB_USER=owner",
+			"-e", "KILO_MAN_WEB_PASSWORD_HASH="+password,
+			"-v", file+":/etc/caddy/Caddyfile:ro", image,
+			"run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile")
+		if out, err := run.CombinedOutput(); err != nil {
+			t.Fatalf("docker run с KILO_MAN_WEB_HOST=%s = %v, вывод:\n%s", host, err, out)
+		}
+		port := exec.Command(docker, "port", name, "443")
+		out, err := port.Output()
+		if err != nil {
+			t.Fatalf("docker port %s = %v", name, err)
+		}
+		logs := func() string {
+			out, _ := exec.Command(docker, "logs", name).CombinedOutput()
+			return string(out)
+		}
+		return strings.TrimSpace(strings.SplitN(string(out), "\n", 2)[0]), logs
+	}
+
+	// handshake connects to the published address and shakes hands with the SNI the client
+	// sends: none for an IP address — a literal address is not permitted as SNI (RFC 6066) —
+	// and the host itself otherwise. The root of the local CA of Caddy is not trusted here.
+	handshake := func(ctx context.Context, address, sni string) (*tls.Conn, error) {
+		raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
+		if err != nil {
+			return nil, err
+		}
+		conn := tls.Client(raw, &tls.Config{ServerName: sni, InsecureSkipVerify: true})
+		if err := conn.HandshakeContext(ctx); err != nil {
+			raw.Close()
+			return nil, err
+		}
+		return conn, nil
+	}
+
+	// The template without its global block is the entry service before default_sni: Caddy
+	// answers the TLS alert the stand showed to every handshake without SNI, and the alert is
+	// the only error waited for — a container that is not listening yet is asked again.
+	site := strings.Index(template, "{$KILO_MAN_WEB_HOST} {")
+	if site < 0 {
+		t.Fatalf("в шаблоне нет сайта {$KILO_MAN_WEB_HOST}")
+	}
+	before := filepath.Join(t.TempDir(), "Caddyfile")
+	if err := os.WriteFile(before, []byte(template[site:]), 0600); err != nil {
+		t.Fatal(err)
+	}
+	control, logs := start(t, before, "172.26.12.55")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for {
+		_, err := handshake(ctx, control, "")
+		if err == nil {
+			t.Fatalf("точка входа без default_sni завершила рукопожатие без SNI; want TLS alert\n%s", logs())
+		}
+		if strings.Contains(err.Error(), "remote error: tls:") {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("точка входа без default_sni: рукопожатие без SNI = %v; want TLS alert от Caddy\n%s",
+				err, logs())
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	for _, tc := range []struct {
+		name, host, sni string
+	}{
+		{name: "IP address without SNI", host: "172.26.12.55"},
+		{name: "localhost with its SNI", host: "localhost", sni: "localhost"},
+		{name: "domain name with its SNI", host: "panel.example.com", sni: "panel.example.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			address, logs := start(t, config, tc.host)
+			// The certificate of the site is issued by the local CA of Caddy when the container
+			// starts: the handshake is repeated until it stands.
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			var conn *tls.Conn
+			for {
+				if conn, err = handshake(ctx, address, tc.sni); err == nil {
+					break
+				}
+				if ctx.Err() != nil {
+					t.Fatalf("точка входа %s не отвечает на рукопожатие с SNI %q: %v\n%s",
+						address, tc.sni, err, logs())
+				}
+				time.Sleep(200 * time.Millisecond)
+			}
+			defer conn.Close()
+			// The certificate is the one of the site: it holds the host.
+			leaf := conn.ConnectionState().PeerCertificates[0]
+			names := append([]string{}, leaf.DNSNames...)
+			for _, ip := range leaf.IPAddresses {
+				names = append(names, ip.String())
+			}
+			if !slices.Contains(names, tc.host) {
+				t.Errorf("SAN сертификата = %q; want %s", names, tc.host)
+			}
+			// Without the credentials the page is refused before the request reaches the panel.
+			transport := &http.Transport{
+				DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return handshake(ctx, address, tc.sni)
+				},
+			}
+			defer transport.CloseIdleConnections()
+			client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+			resp, err := client.Get("https://" + address + "/")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Errorf("GET / без входа = %d; want %d", resp.StatusCode, http.StatusUnauthorized)
 			}
 		})
 	}
