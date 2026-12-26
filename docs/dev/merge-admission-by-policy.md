@@ -5,7 +5,8 @@
 `askApproval`, `waitedApproval`, `decidedApproval`, `backToReview`), `admit.go` (`GateRule`,
 `AdmissionConfig.Gates`, `Decision.Gates`, `Decision.Refused`, `besideTheGates`, `gates`,
 `listed`, `confirmComment`, `verdict`), `merge.go` (`mergePull`), `exception.go` (`Exception`
-с полями `AutoMerge`, `AutoGates`, `Gates`, `waited`, `decidedBy`, `CoordinatorDecision`);
+с полями `AutoMerge`, `AutoGates`, `Gates`, `waited`, `unanswered`, `reissue`, `decidedBy`,
+`CoordinatorDecision`);
 связь с GitHub — `cmd/kilo-man/internal/github/files.go` (`File`, `PullRequestFiles`);
 политика — `cmd/kilo-man/internal/policy/policy.go` (`FlagPR`, `FlagProtected`, `decided`,
 `Protected`, `Policy.Gates`, `gatesOf`, `inside`, `branchesOf`, `branchName`); команды —
@@ -76,8 +77,10 @@
    детерминированы: номер PR, HEAD, версия политики и отсортированные имена файлов гейтов; ничего
    от «сейчас» и от состояния CI. Повторный шаг находит то же открытое обращение.
 4. **Ответы и изменения во время ожидания.** `approve`: метка снимается, запись `Decided` возвращает
-   попытку в `reviewed`, и следующий шаг мержа повторяет допуск (`notice.Recheck` сверяет HEAD и
-   версию политики) перед запросом. `reject`: попытка завершается без успеха — «<причина
+    попытку в `reviewed`, и следующий шаг мержа повторяет допуск (`notice.Recheck` сверяет HEAD;
+    версия политики сама по себе решение не отменяет — #173, открытое обращение при иной версии
+    переиздаётся `reissue`, [notice-after-policy-change](notice-after-policy-change.md)) перед
+    запросом. `reject`: попытка завершается без успеха — «<причина
    обращения>; прекращено по решению <автор> (<ссылка>)», PR остаётся открытым. Новый коммит PR,
    пока вопрос открыт: обращение закрывается, метка снимается, проверки нового коммита
    начинаются заново (`newCycle`) — одобрение старого HEAD ничего не разрешает. PR слит руками:
@@ -190,7 +193,8 @@
 `TestAnApprovalDoesNotCoverChangedCriteria`, `TestTheEvidenceOfTheFormerCommitDoesNotCoverTheNewOne`,
 `TestMergeWaitsForASeparateApprovalOfTheGatesByTheFlagHumanProtected`,
 `TestTheFlagHumanProtectedOffLetsTheCoordinatorDecideByTheList`,
-`TestMergeStartsTheChecksAnewWhenTheHeadMovedAfterTheReview`), `dispatch/admit_gates_test.go`
+`TestMergeStartsTheChecksAnewWhenTheHeadMovedAfterTheReview`,
+`TestTheApprovalOfTheMergeSurvivesTheChangeOfThePolicy`), `dispatch/admit_gates_test.go`
 (`TestAdmitJudgesTheGatesByThePolicyOfTheProject`,
 `TestAdmitCountsTheCheckOfAnApplicationOnlyFromItsObservation`,
 `TestAPassIsCountedOnlyFromTheCallOfTheReviewerOfTheAttemptOnTheCommit`,

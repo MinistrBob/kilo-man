@@ -1,13 +1,14 @@
 # Исключение задачи: обращение или остановка без успеха по флагу и ограниченный повтор
 
 Компоненты и пути: Диспетчер — `cmd/kilo-man/internal/dispatch/exception.go` (`retried`,
-`repeatDue`, `failed`, `needsHuman`, `exceptionNotice`, `unsuccessful`, `waited`, `decided`,
-`cameFrom`, `granted`, `Exception`, `ErrRetry`, `DefaultRetries`), `dispatch.go` (`step`,
-`Result.Cause`, поля `Config.Retries`, `Config.RetryPause` и `Config.Exception`, `failedFirstCall`,
-`rework`, `verdictOf`), `merge.go` (`Merge`, `merge`, `MergeConfig`), `recover.go` (`Recover`,
-`Recheck`), `sync.go`; политика — `cmd/kilo-man/internal/policy/policy.go` (`FlagException`,
-`WaitsForTheHuman`, `flagsOf`); обращения — `cmd/kilo-man/internal/notice/notice.go` (`Span`,
-`Spans`, `Standing.Calls`, `callAt`, `callMargin`, `Result.Refused`); хранилище —
+`repeatDue`, `failed`, `needsHuman`, `exceptionNotice`, `unsuccessful`, `waited`, `unanswered`,
+`reissue`, `decided`, `cameFrom`, `granted`, `Exception`, `ErrRetry`, `DefaultRetries`),
+`dispatch.go` (`step`, `Result.Cause`, поля `Config.Retries`, `Config.RetryPause` и
+`Config.Exception`, `failedFirstCall`, `rework`, `verdictOf`), `merge.go` (`Merge`, `merge`,
+`MergeConfig`), `recover.go` (`Recover`, `Recheck`), `sync.go`; политика —
+`cmd/kilo-man/internal/policy/policy.go` (`FlagException`, `WaitsForTheHuman`, `flagsOf`);
+обращения — `cmd/kilo-man/internal/notice/notice.go` (`Span`, `Spans`, `Standing.Calls`, `callAt`,
+`callMargin`, `Result.Refused`, `Recheck`); хранилище —
 `cmd/kilo-man/internal/store/retry.go` (таблица `retries`, `SaveRetry`, `Retry`, `ClearRetry`),
 `history.go` (`StageUnsuccessful`, `EventDecision`, `Decided`, `Granted`), `notice.go`
 (`NoticeWithdrawn`, `WithdrawNotice`, `Refusal`, `RefuseAnswer`), `list.go` (`AllCalls`), `schema.go`
@@ -103,9 +104,13 @@
     завершается, а его исход решают флаги `human.pr` и `human.protected`
     ([merge-admission-by-policy](merge-admission-by-policy.md)).
 8. **Смена политики во время ожидания.** Флаг выключили, пока попытка ждёт: `waited` оценивает
-   переход заново и завершает попытку по правилу, обращение отзывается. Решение отозвано
-   (`notice.Recheck`: изменились политика или объект) — следующий шаг спрашивает заново с новой
-   причиной. Поэтому `waited` смотрит на последнее обращение любого состояния, а не только на
+   переход заново и завершает попытку по правилу, обращение отзывается. Само по себе изменение
+   версии политики ожидание не ломает (#173,
+   [notice-after-policy-change](notice-after-policy-change.md)): ответ на обращение, открытое
+   при прежней версии, исполняется — `notice.Recheck` отзывает решение только при изменении
+   объекта; а если ответа ещё нет, открытое обращение переиздаётся под действующей версией
+   (`unanswered` → `reissue`). Решение отозвано из-за объекта — следующий шаг спрашивает заново с
+   новой причиной. Поэтому `waited` смотрит на последнее обращение любого состояния, а не только на
    открытое: применить уже взятое решение можно и повторно.
 9. **Грабли тестов диспетчера.** `fixture.rebuild()` создаёт новый диспетчер и сбрасывает `now`:
    вызывайте `f.clock()` после последней пересборки. `exhaustTheReview` выдаёт два вызова

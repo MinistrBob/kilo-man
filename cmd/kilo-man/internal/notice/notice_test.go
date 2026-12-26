@@ -511,20 +511,22 @@ func TestResultNamesTheRefusedAnswer(t *testing.T) {
 }
 
 // TestRecheckTakesBackTheDecisionOfAnotherVersion covers the check before the action: the
-// decision stands while the object and the policy are as they were; the object that got another
-// version — the candidate changed — or the policy that got another one takes the decision back
-// with the cause, and a decision taken back allows nothing any more.
+// decision stands while the object stands on the version it was taken on; the object that got
+// another version — the candidate changed — takes the decision back with the cause, and a
+// decision taken back allows nothing any more. The policy that got another version takes
+// nothing back (#173): the owner answered a question about the object, and it reads the same
+// under another version of the policy.
 func TestRecheckTakesBackTheDecisionOfAnotherVersion(t *testing.T) {
 	ctx := context.Background()
 	notice, st := waiting(t)
 	decision := decidedBy(t, st, notice, owner)
-	if stands, err := Recheck(ctx, st, decision, policyFirst, headB); err != nil || !stands {
+	if stands, err := Recheck(ctx, st, decision, headB); err != nil || !stands {
 		t.Errorf("Recheck() без изменений = %t, %v; want решение стоит", stands, err)
 	}
 	if after, _ := st.Decision(ctx, notice.ID); !after.RevokedAt.IsZero() {
 		t.Errorf("Decision() после сверки без изменений = %+v; want решение не отменено", after)
 	}
-	if stands, err := Recheck(ctx, st, decision, policyFirst, headC); err != nil || stands {
+	if stands, err := Recheck(ctx, st, decision, headC); err != nil || stands {
 		t.Errorf("Recheck() с иным объектом = %t, %v; want решение отменено: изменение кандидата отменяет одобрение",
 			stands, err)
 	}
@@ -533,22 +535,20 @@ func TestRecheckTakesBackTheDecisionOfAnotherVersion(t *testing.T) {
 		", сейчас "+headC {
 		t.Errorf("Decision() после сверки с иным объектом = %+v, %v; want отменённое решение с причиной", revoked, err)
 	}
-	if stands, err := Recheck(ctx, st, decision, policyFirst, headB); err != nil || stands {
+	if stands, err := Recheck(ctx, st, decision, headB); err != nil || stands {
 		t.Errorf("Recheck() отменённого решения = %t, %v; want false: отменённое решение ничего не разрешает", stands, err)
 	}
 
 	second, other := waiting(t)
 	decision = decidedBy(t, other, second, admin)
-	if stands, err := Recheck(ctx, other, decision, "policy-2", headB); err != nil || stands {
-		t.Errorf("Recheck() с иной политикой = %t, %v; want решение отменено", stands, err)
+	if stands, err := Recheck(ctx, other, decision, headB); err != nil || !stands {
+		t.Errorf("Recheck() после смены политики = %t, %v; want решение стоит: объект тот же, а версия политики решение "+
+			"не отменяет", stands, err)
 	}
-	if revoked, _ := other.Decision(ctx, second.ID); revoked.RevokedBecause != "политика изменилась: решение принято по версии "+
-		policyFirst+", сейчас policy-2" {
-		t.Errorf("Decision() после сверки с иной политикой = %+v; want причина об изменении политики", revoked)
-	}
-	if stands, err := Recheck(ctx, other, decision, "policy-2", headB); err != nil || stands {
-		t.Errorf("повторный Recheck() по прежней копии записи = %t, %v; want false: отменённое решение не разрешает действия",
-			stands, err)
+	if stored, err := other.Decision(ctx, second.ID); err != nil || !stored.RevokedAt.IsZero() || stored.RevokedBecause != "" ||
+		stored.PolicyVersion != policyFirst {
+		t.Errorf("Decision() после сверки = %+v, %v; want не отозванное решение с версией политики, по которой принято",
+			stored, err)
 	}
 }
 
@@ -556,7 +556,7 @@ func TestRecheckTakesBackTheDecisionOfAnotherVersion(t *testing.T) {
 func TestRecheckOfTheDecisionThatIsNotThere(t *testing.T) {
 	_, st := waiting(t)
 	_, err := Recheck(context.Background(), st, store.Decision{ID: 999, Version: headB, PolicyVersion: policyFirst},
-		policyFirst, headC)
+		headC)
 	if !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("Recheck() без решения error = %v; want %v", err, store.ErrNotFound)
 	}

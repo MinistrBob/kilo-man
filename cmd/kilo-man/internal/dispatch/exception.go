@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
@@ -61,8 +62,10 @@ type Exception struct {
 	AutoUpdate bool
 	// Gates are the changes of the gates the policy lists for AutoGates.
 	Gates []string
-	// Version is the version of the policy the wait begins under, and Deciders says whose
-	// answer decides for the project. The policy of the project satisfies it.
+	// Version is the version of the policy that stands now: an open notice of another version
+	// is issued anew under it (reissue), and a decision is not taken back because the version
+	// changed. Deciders says whose answer decides for the project. The policy of the project
+	// satisfies it.
 	Version  string
 	Deciders notice.Deciders
 }
@@ -269,13 +272,13 @@ func (d *Dispatcher) unsuccessful(ctx context.Context, attempt store.Attempt, ca
 // Recheck —, the saved state comes back and nothing is read. With an open notice of an exception
 // the discussion of the issue is read for the answer (notice.Answer): a comment of a call of a
 // role of the coordinator is no answer, whatever it says. Without a valid answer the wait stands
-// and Cause says why none was taken; with one the decision is applied (decided). A notice whose
-// decision was taken back before it could act asks anew. While the flag human.exception was
-// turned off, the pending transition is evaluated anew under the policy that stands now: the
-// coordinator decides by its rule. A notice of an approval of the merge — pr or protected — is
-// read by waitedApproval: the question is about the commit of the pull request, and the answer
-// comes from its discussion. A notice of the closing of the issue (close) is read by
-// waitedClosing: the event of the closing in GitHub is the answer.
+// and Cause says why none was taken (unanswered); with one the decision is applied (decided). A
+// notice whose decision was taken back before it could act asks anew. While the flag
+// human.exception was turned off, the pending transition is evaluated anew under the policy that
+// stands now: the coordinator decides by its rule. A notice of an approval of the merge — pr or
+// protected — is read by waitedApproval: the question is about the commit of the pull request,
+// and the answer comes from its discussion. A notice of the closing of the issue (close) is read
+// by waitedClosing: the event of the closing in GitHub is the answer.
 func (d *Dispatcher) waited(ctx context.Context, attempt store.Attempt) (Result, error) {
 	saved := Result{Stage: attempt.Stage, Reason: attempt.Reason, SHA: attempt.SHA}
 	if d.config.Exception == nil {
@@ -349,10 +352,25 @@ func (d *Dispatcher) waited(ctx context.Context, attempt store.Attempt) (Result,
 	if err != nil {
 		return Result{}, err
 	}
-	if got.Decision.ID == 0 {
-		// A refused answer is kept with the notice, for the panel to show the owner why it
-		// decides nothing; a discussion that holds no answer yet clears the cause. The record
-		// is written when the cause changed only: a poll writes nothing.
+	if got.Decision.ID != 0 {
+		return d.decided(ctx, attempt, got.Decision)
+	}
+	return d.unanswered(ctx, saved, latest, got)
+}
+
+// unanswered ends the step of a wait whose discussion gave no answer the open notice takes: the
+// stage and the reason of the attempt stand, and Cause says why no answer was taken. A refusal
+// — a comment with a line of an answer that decides nothing, or the label of the wait taken
+// off — is kept with the notice, for the panel to show the owner why it decides nothing; a
+// discussion that holds no answer yet clears the cause. The record is written when the cause
+// changed only: a poll writes nothing. An open notice of another version of the policy is
+// issued anew under the one that stands now (reissue): its refusal is not kept — the former
+// notice is closed, and the next step reads the discussion for the new one —, and Cause names
+// the reissue.
+func (d *Dispatcher) unanswered(ctx context.Context, saved Result, latest store.Notice,
+	got notice.Result) (Result, error) {
+	kept := Result{Stage: saved.Stage, Reason: saved.Reason, SHA: saved.SHA, Cause: got.Cause}
+	if latest.PolicyVersion == d.config.Exception.Version {
 		refusal := ""
 		if got.Refused {
 			refusal = got.Cause
@@ -362,21 +380,59 @@ func (d *Dispatcher) waited(ctx context.Context, attempt store.Attempt) (Result,
 				return Result{}, err
 			}
 		}
-		return Result{Stage: saved.Stage, Reason: saved.Reason, SHA: saved.SHA, Cause: got.Cause}, nil
+		return kept, nil
 	}
-	return d.decided(ctx, attempt, got.Decision)
+	reissued, created, err := d.reissue(ctx, latest)
+	if err != nil {
+		return Result{}, err
+	}
+	if created {
+		kept.Cause += reissuedCause(latest, reissued)
+	}
+	return kept, nil
+}
+
+// reissue issues the open notice anew under the version of the policy that stands now and
+// returns it with true. The policy may change while the attempt waits — the owner edits the file
+// of the policy —, and the wait must not become unsolvable by that: the former notice is closed
+// as superseded, and the same question — the object and its version, the cause, the decisions
+// and the discussion — is stored with its own identifier and its delivery event under the
+// current version of the policy; the cause names that version where it named the former one.
+// The answer of the owner names the new identifier; an answer by the former one decides
+// nothing. The discussion is read for the former notice before the notice comes here, so an
+// answer the owner wrote before is executed (decided, decidedApproval): a decision is not
+// taken back because the policy changed alone (notice.Recheck). A notice that is not open, or
+// that stands under the version of the policy that stands now, is returned with false and
+// nothing is stored.
+func (d *Dispatcher) reissue(ctx context.Context, latest store.Notice) (store.Notice, bool, error) {
+	if latest.State != store.NoticeOpen || latest.PolicyVersion == d.config.Exception.Version {
+		return store.Notice{}, false, nil
+	}
+	n := latest
+	n.ID, n.State, n.Refusal = 0, "", ""
+	n.PolicyVersion = d.config.Exception.Version
+	n.Reason = strings.ReplaceAll(latest.Reason, latest.PolicyVersion, n.PolicyVersion)
+	return d.store.WaitForDecision(ctx, n)
+}
+
+// reissuedCause says in the cause of a step that the notice was issued anew because the policy
+// changed: the former identifier, the version of the policy that stands now and the identifier
+// the answer names from now on.
+func reissuedCause(latest, reissued store.Notice) string {
+	return fmt.Sprintf("; политика изменилась: обращение %d переиздано под версией %s как обращение %d",
+		latest.ID, reissued.PolicyVersion, reissued.ID)
 }
 
 // decided applies the decision of the owner to the attempt whose exception it answers. Before
-// anything follows, the decision is checked again against the policy and the object: a decision
-// taken back decides nothing, and the next step asks anew. The label of the wait leaves the
-// issue first — while it stands, the attempt waits —: the refusal ends the attempt without
-// success, and the approval returns the attempt to the stage the wait began in with one step
-// past the limit that stopped it (store.Decided): a new budget is granted by an explicit
-// decision alone. A wait for a pull request returns to the developer instead: a wait that ran
-// out is not waited for again.
+// anything follows, the decision is checked again against the object: a decision on another
+// version of the object was taken back and decides nothing, and the next step asks anew. The
+// label of the wait leaves the issue first — while it stands, the attempt waits —: the refusal
+// ends the attempt without success, and the approval returns the attempt to the stage the wait
+// began in with one step past the limit that stopped it (store.Decided): a new budget is granted
+// by an explicit decision alone. A wait for a pull request returns to the developer instead: a
+// wait that ran out is not waited for again.
 func (d *Dispatcher) decided(ctx context.Context, attempt store.Attempt, decision store.Decision) (Result, error) {
-	stands, err := notice.Recheck(ctx, d.store, decision, d.config.Exception.Version, versionOf(attempt))
+	stands, err := notice.Recheck(ctx, d.store, decision, versionOf(attempt))
 	if err != nil {
 		return Result{}, err
 	}
