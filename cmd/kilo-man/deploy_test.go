@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -1087,6 +1088,150 @@ func TestExecutorServesTheInterfaceUntilItIsStopped(t *testing.T) {
 	if said := awaitText(t, service.stderr, "Исполнитель слушает"); !strings.Contains(said, address) ||
 		!strings.Contains(said, "/opt/kilo/bin/kilo") {
 		t.Errorf("stderr = %q; want адрес и путь к Kilo CLI из окружения", said)
+	}
+}
+
+// kiloSample builds a small database of Kilo at path: the three tables the store verifies and
+// one session with a message of the user.
+func kiloSample(t *testing.T, path string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	at := strconv.FormatInt(time.Date(2026, time.December, 24, 18, 2, 13, 0, time.UTC).UnixMilli(), 10)
+	for _, statement := range []string{
+		`CREATE TABLE session (id text PRIMARY KEY, parent_id text)`,
+		`CREATE TABLE message (id text PRIMARY KEY, session_id text NOT NULL, time_created integer NOT NULL,
+			data text NOT NULL)`,
+		`CREATE TABLE part (id text PRIMARY KEY, message_id text NOT NULL, session_id text NOT NULL,
+			time_created integer NOT NULL, data text NOT NULL)`,
+		`INSERT INTO session (id, parent_id) VALUES ('ses_1', NULL)`,
+		`INSERT INTO message VALUES ('msg_1', 'ses_1', ` + at + `, '{"role":"user"}')`,
+		`INSERT INTO part VALUES ('p_1', 'msg_1', 'ses_1', ` + at + `, '{"type":"text","text":"задание"}')`,
+	} {
+		if _, err := db.Exec(statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+}
+
+// TestExecutorInSessionsOnlyReadsSessionsAndRunsNoRole covers the flag --sessions-only of the
+// command executor: the usage names it; the paths of the calls answer 404 with the refusal of
+// the executor of the export; a session is read through the stores the assembly gives at the
+// data directory of the user; the Kilo CLI is not run though its path is given; and with no
+// request the executor ends by itself with the code 0 — from the start when there was none.
+func TestExecutorInSessionsOnlyReadsSessionsAndRunsNoRole(t *testing.T) {
+	var usage bytes.Buffer
+	if code := run([]string{"executor", "--help"}, io.Discard, &usage); code != 0 ||
+		!strings.Contains(usage.String(), "[--sessions-only]") {
+		t.Errorf("executor --help = %d, %q; want флаг --sessions-only в справке", code, usage.String())
+	}
+	// The stores of the assembly read kilo.db at the data directory of the user.
+	data := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", data)
+	if err := os.Mkdir(filepath.Join(data, "kilo"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	kiloSample(t, filepath.Join(data, "kilo", "kilo.db"))
+	// The stand-in of the CLI records every run of it.
+	kiloDir := t.TempDir()
+	script := "#!/bin/sh\nexec \"" + os.Args[0] + "\" -test.run=^TestRunKiloCLI$ -- \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(kiloDir, "kilo"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KILO_MAN_TEST_KILO", kiloDir)
+	// The stand-in does record a run — proven by one run of it, erased before the executor starts —,
+	// so its silence below says that the executor ran none.
+	if out, err := exec.Command(filepath.Join(kiloDir, "kilo"), "--version").CombinedOutput(); err != nil ||
+		!strings.Contains(string(out), "7.8.32-test") {
+		t.Fatalf("стенд Kilo CLI не работает: %v, %q", err, out)
+	}
+	if err := os.Remove(filepath.Join(kiloDir, "args")); err != nil {
+		t.Fatal(err)
+	}
+	former := executorIdle
+	executorIdle = time.Second
+	t.Cleanup(func() { executorIdle = former })
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := listener.Addr().String()
+	listener.Close()
+	args := []string{"--listen", address, "--logs", filepath.Join(t.TempDir(), "logs"),
+		"--kilo", filepath.Join(kiloDir, "kilo"), "--sessions-only"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serve := func() *service {
+		return startService(func(stderr *syncBuffer) int {
+			return serveExecutor(ctx, args, io.Discard, stderr)
+		})
+	}
+	service := serve()
+	client := runner.NewExecutorClient("http://"+address, time.Second)
+	known := false
+	for start := time.Now(); !known; {
+		if _, err := client.State(context.Background(), 131); errors.Is(err, runner.ErrNoCall) {
+			known = true // the readiness of the container of the export is told by the 404
+		} else if time.Since(start) > 10*time.Second {
+			t.Fatalf("исполнитель выгрузки не отвечает на %s: %v", address, err)
+		} else {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/v1/calls/131"},
+		{http.MethodPost, "/v1/calls"},
+		{http.MethodPost, "/v1/calls/131/stop"},
+	} {
+		request, _ := http.NewRequest(tc.method, "http://"+address+tc.path, nil)
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
+		}
+		body, _ := io.ReadAll(response.Body)
+		response.Body.Close()
+		if response.StatusCode != http.StatusNotFound || string(body) != `{"message":"исполнитель выгрузки не запускает роли"}`+"\n" {
+			t.Errorf("%s %s = %d %q; want 404 с телом-отказом исполнителя выгрузки", tc.method, tc.path,
+				response.StatusCode, body)
+		}
+	}
+	// The session is read through the assembly.
+	from := time.Date(2026, time.December, 24, 18, 0, 0, 0, time.UTC)
+	document, err := client.Session(context.Background(), "ses_1", runner.SessionRequest{Call: 1, From: from,
+		To: from.Add(time.Hour), State: "stopped"})
+	if err != nil || document.Header.Session != "ses_1" || document.Header.Agent != "kilo" ||
+		len(document.Entries) != 1 || document.Entries[0].Text != "задание" {
+		t.Errorf("Session(ses_1) = %+v, %v; want сессия из хранилищ сборки — одно задание пользователя", document, err)
+	}
+	if _, err := os.Stat(filepath.Join(kiloDir, "args")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Kilo CLI запущен, хотя его путь задан: %v; want ни одного запуска", err)
+	}
+	if said := awaitText(t, service.stderr, "Исполнитель слушает"); !strings.Contains(said, "только чтение сессий") {
+		t.Errorf("stderr = %q; want исполнитель, который читает сессии", said)
+	}
+	// No request comes any more: the executor ends by itself with the code 0.
+	select {
+	case <-service.done:
+		if service.code != 0 {
+			t.Errorf("executor завершился с кодом %d; want 0 после простоя", service.code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("исполнитель выгрузки не завершился сам после простоя")
+	}
+
+	// Without a request it ends from its start alike.
+	service = serve()
+	select {
+	case <-service.done:
+		if service.code != 0 {
+			t.Errorf("executor без запросов завершился с кодом %d; want 0 после простоя от старта", service.code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("исполнитель выгрузки без запросов не завершился сам после простоя от старта")
 	}
 }
 
