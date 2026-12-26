@@ -16,6 +16,7 @@ import (
 type ended struct {
 	name    string
 	refused bool
+	reason  string
 	shown   []string
 }
 
@@ -23,6 +24,9 @@ type ended struct {
 const (
 	// stopped17 is the reason of the attempt of task 17 that ended without success.
 	stopped17 = "исчерпан предел повторов ревью: 3 из 3; решение КМ: human.exception = false (политика policy-1)"
+	// stoppedByTheDefaults17 is the same reason for a project that takes human.exception from
+	// the file of the defaults of the installation: the dispatcher names that file by its version.
+	stoppedByTheDefaults17 = "исчерпан предел повторов ревью: 3 из 3; решение КМ: human.exception = false (умолчания defaults-1)"
 	// cause17 is what failed last before the repeats ran out.
 	cause17 = "CI " + head + ": GitHub недоступен: статус 502"
 	// refused17 is the comment where the owner refused to continue the task.
@@ -33,11 +37,11 @@ const (
 var due = time.Date(2026, 12, 17, 9, 30, 0, 0, time.UTC)
 
 // endedStore fills the database as waitingStore does and ends the attempt of task 17 without
-// success: by refused the notice is resolved by the refusal of the owner and the journal has the
-// entry about the approval that came first; otherwise the notice is withdrawn and no decision
-// stands — the coordinator decided by the flag of the policy. The count of the repeats stays at
-// one spent. It returns the store with the path of its database.
-func endedStore(t *testing.T, refused bool) (*store.Store, string) {
+// success with the reason: by refused the notice is resolved by the refusal of the owner and the
+// journal has the entry about the approval that came first; otherwise the notice is withdrawn and
+// no decision stands — the coordinator decided by the flag of the human. The count of the repeats
+// stays at one spent. It returns the store with the path of its database.
+func endedStore(t *testing.T, refused bool, reason string) (*store.Store, string) {
 	t.Helper()
 	st, path := waitingStore(t)
 	ctx := context.Background()
@@ -55,7 +59,7 @@ func endedStore(t *testing.T, refused bool) (*store.Store, string) {
 	if err := st.SaveRetry(ctx, store.Retry{AttemptID: 3, Spent: 1, Repeats: 3, DueAt: due, Cause: cause17}); err != nil {
 		t.Fatalf("SaveRetry() error = %v", err)
 	}
-	if _, err := st.SetStage(ctx, 3, store.StageUnsuccessful, stopped17, head, 0, ""); err != nil {
+	if _, err := st.SetStage(ctx, 3, store.StageUnsuccessful, reason, head, 0, ""); err != nil {
 		t.Fatalf("SetStage(unsuccessful) error = %v", err)
 	}
 	return st, path
@@ -87,15 +91,19 @@ func TestCardShowsTheResolutionAndTheAttemptsLeft(t *testing.T) {
 		t.Errorf("Card(15) = разрешение %+v, попытки %+v, %v; want ни того, ни другого", plain.Resolution, plain.Attempts, err)
 	}
 	ways := []ended{
-		{name: "by the refusal of the owner", refused: true, shown: []string{"решение владельца MinistrBob: reject", refused17}},
-		{name: "by the rule of the policy",
+		{name: "by the refusal of the owner", refused: true, reason: stopped17,
+			shown: []string{"решение владельца MinistrBob: reject", refused17}},
+		{name: "by the rule of the policy", reason: stopped17,
 			shown: []string{"решение КМ по правилу human.exception = false политики ТП", "https://github.com/example/tp/issues/17"}},
+		{name: "by the rule of the defaults of the application", reason: stoppedByTheDefaults17,
+			shown: []string{"решение КМ по правилу human.exception = false умолчаний приложения",
+				"https://github.com/example/tp/issues/17"}},
 	}
 	for _, tc := range ways {
 		t.Run(tc.name, func(t *testing.T) {
-			_, path := endedStore(t, tc.refused)
+			_, path := endedStore(t, tc.refused, tc.reason)
 			card, err := readerOf(path).Card(ctx, 3)
-			if err != nil || card.Stage != store.StageUnsuccessful || card.Reason != stopped17 || card.Question != nil ||
+			if err != nil || card.Stage != store.StageUnsuccessful || card.Reason != tc.reason || card.Question != nil ||
 				card.Resolution == nil || card.Resolution.Source != tc.shown[0] || card.Resolution.Link != tc.shown[1] {
 				t.Fatalf("Card(17) = стадия %q, вопрос %+v, разрешение %+v, %v; want без успеха с источником %q и ссылкой %q",
 					card.Stage, card.Question, card.Resolution, err, tc.shown[0], tc.shown[1])
@@ -167,16 +175,19 @@ func TestCardPageShowsWhyTheAnswerWasNotTaken(t *testing.T) {
 // that came before it.
 func TestCardPageShowsTheStageWithoutSuccessWithTheResolutionAndTheAttempts(t *testing.T) {
 	ways := []ended{
-		{name: "by the rule of the policy", shown: []string{
+		{name: "by the rule of the policy", reason: stopped17, shown: []string{
 			"решение КМ по правилу human.exception = false политики ТП",
 			`<a href="https://github.com/example/tp/issues/17" target="_blank" rel="noopener noreferrer">открыть в GitHub</a>`}},
-		{name: "by the refusal of the owner", refused: true, shown: []string{
+		{name: "by the rule of the defaults of the application", reason: stoppedByTheDefaults17, shown: []string{
+			"решение КМ по правилу human.exception = false умолчаний приложения",
+			`<a href="https://github.com/example/tp/issues/17" target="_blank" rel="noopener noreferrer">открыть в GitHub</a>`}},
+		{name: "by the refusal of the owner", refused: true, reason: stopped17, shown: []string{
 			"решение владельца MinistrBob: reject", `<a href="` + refused17 + `" target="_blank" rel="noopener noreferrer">открыть в GitHub</a>`,
 			"На ревью (решение владельца)"}},
 	}
 	for _, tc := range ways {
 		t.Run(tc.name, func(t *testing.T) {
-			st, path := endedStore(t, tc.refused)
+			st, path := endedStore(t, tc.refused, tc.reason)
 			if err := st.Close(); err != nil {
 				t.Fatalf("Close() error = %v", err)
 			}
@@ -191,7 +202,7 @@ func TestCardPageShowsTheStageWithoutSuccessWithTheResolutionAndTheAttempts(t *t
 				t.Fatalf("GET /tasks/3 = %d; want 200:\n%s", got.Code, body)
 			}
 			for _, want := range append([]string{"Завершена без успеха", "Решение по исключению", "Источник решения",
-				"Оставшиеся попытки", "2 из 3 (потрачено 1)", "следующий повтор не раньше", cause17, stopped17}, tc.shown...) {
+				"Оставшиеся попытки", "2 из 3 (потрачено 1)", "следующий повтор не раньше", cause17, tc.reason}, tc.shown...) {
 				if !strings.Contains(body, want) {
 					t.Errorf("карточка не содержит %q:\n%s", want, body)
 				}
