@@ -92,10 +92,13 @@ services:
   # `docker compose --profile lead up -d leader`. Для автономной работы нужны и запущенный сервис,
   # и agent.automation = true в политике ТП: ТП с выключенным или не указанным ключом служба
   # пропускает с причиной в журнале, ручные команды работают. Параметры — KILO_MAN_LEAD_* в .env;
-  # ТП должен быть зарегистрирован в базе командой connect. Монтирования и параметры исполнителя
-  # те же, что у сервиса coordinator: оба списка --executor-binds, --executor-* и
+  # ТП должен быть зарегистрирован в базе командой connect. Параметры --executor-* и список
+  # --executor-binds те же, что у сервиса coordinator: оба списка --executor-binds и
   # x-executor-volumes должны совпадать. Каталог worktree задач — внутри контейнера исполнителя,
-  # поэтому по умолчанию это /work, смонтированный из KILO_MAN_EXECUTOR_DATA/work.
+  # поэтому по умолчанию это /work, смонтированный из KILO_MAN_EXECUTOR_DATA/work. Сам сервис
+  # читает клон ТП по ключу spec.repo политики: перед каждым опросом метки он сверяет принятое ТЗ
+  # git-ом в своём контейнере, поэтому /work смонтирован и в сервис — только для чтения: рабочие
+  # копии готовит и меняет исполнитель.
   leader:
     image: ${KILO_MAN_COORDINATOR_IMAGE:?}
     user: ${KILO_MAN_UID:-1000}:${KILO_MAN_GID:-1000}
@@ -150,6 +153,10 @@ services:
       - ${KILO_MAN_COORDINATOR_DATA:?}:/data/km
       - /var/run/docker.sock:/var/run/docker.sock
       - ${KILO_MAN_SECRETS_DIR:?}/executor.env:/run/kilo-man/executor.env:ro
+      # Клон ТП для сверки принятого ТЗ (spec.repo политики): тот же путь /work, что видят
+      # контейнеры вызовов. Службе хватает чтения — без него каждый опрос метки падает на
+      # «не удалось разрешить проверяемую ссылку».
+      - ${KILO_MAN_EXECUTOR_DATA:?}/work:/work:ro
     networks: [internal]
     profiles: [lead]
 

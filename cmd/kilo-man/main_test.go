@@ -236,6 +236,65 @@ func TestCheckSpec(t *testing.T) {
 			}
 		})
 	}
+
+	// The service leader reads the clone of the project from a mount for reading only (compose.yml):
+	// the check reads the objects of Git and writes nothing to the clone, so by a clone without
+	// the write permission it answers the same.
+	t.Run("read-only clone", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("the write permission stays with root: the clone would not be read-only")
+		}
+		args := []string{"check-spec", "--repo", repo, "--path", path, "--ref", accepted, "--accepted", accepted}
+		check := func() map[string]string {
+			t.Helper()
+			var stdout, stderr bytes.Buffer
+			if code := run(args, &stdout, &stderr); code != 0 || stderr.Len() != 0 {
+				t.Fatalf("code = %d, stderr = %q; want success", code, stderr.String())
+			}
+			var result map[string]string
+			if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+				t.Fatalf("invalid result %q: %v", stdout.String(), err)
+			}
+			return result
+		}
+		writable := check()
+		if writable["checked_sha"] != accepted {
+			t.Fatalf("checked_sha by the writable clone = %q; want %s", writable["checked_sha"], accepted)
+		}
+		makeReadOnly(t, repo)
+		if got := check(); !maps.Equal(got, writable) {
+			t.Errorf("result by the read-only clone = %v; want the one of the writable clone: %v", got, writable)
+		}
+	})
+}
+
+// makeReadOnly takes the write permission from every directory and file of root, as the clone of
+// the project stands in the service leader: mounted for reading only. The permission of the
+// directories comes back when the test ends, or the temporary directory could not be removed.
+func makeReadOnly(t *testing.T, root string) {
+	t.Helper()
+	var dirs []string
+	t.Cleanup(func() {
+		for i := len(dirs) - 1; i >= 0; i-- {
+			if err := os.Chmod(dirs[i], 0o755); err != nil {
+				t.Errorf("write permission of %s is not given back: %v", dirs[i], err)
+			}
+		}
+	})
+	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		mode := os.FileMode(0o444)
+		if info.IsDir() {
+			dirs = append(dirs, path)
+			mode = 0o555
+		}
+		return os.Chmod(path, mode)
+	})
+	if err != nil {
+		t.Fatalf("write permission of %s is not taken: %v", root, err)
+	}
 }
 
 func TestConnect(t *testing.T) {
