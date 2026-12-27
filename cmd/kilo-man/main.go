@@ -37,8 +37,8 @@ const mergeUsage = "kilo-man merge --db <база SQLite> --task <id> [--github 
 const executorUsage = "kilo-man executor --listen <адрес> --logs <каталог> [--kilo <путь>] [--sessions-only]\n" +
 	"С --sessions-only исполнитель только читает сессии — это режим контейнера выгрузки: роли он не запускает и не останавливает, Kilo CLI не запускает, пути /v1/calls отвечают 404, в покое завершается сам.\n"
 const coordinatorUsage = "kilo-man coordinator --db <база SQLite> [--interval <длительность>] " + executorFlagsUsage + "\n" +
-	"kilo-man coordinator --db <база SQLite> --lead --project <ТП> --worktrees <каталог> --model <модель> [--interval <длительность>] [--label <метка>] [--slots <предел>] [--timeout <длительность>] [--reworks <предел>] [--merge-method <merge|squash|rebase>] [--step-term <длительность>] " + executorFlagsUsage + "\n" +
-	"С --lead служба ведёт задачи ТП, в политике которого agent.automation = true: опрашивает метку готовых issue, выполняет шаги диспетчера, допуск и мерж; репозиторий, рабочая ветка, проверки, reviewer, разрешённые пути, принятое ТЗ и флаги участия человека — из политики ТП. ТП с выключенным или не указанным agent.automation служба пропускает, ручные команды работают.\n"
+	"kilo-man coordinator --db <база SQLite> --lead --project <ТП> [--worktrees <каталог>] [--model <модель>] [--interval <длительность>] [--label <метка>] [--slots <предел>] [--timeout <длительность>] [--reworks <предел>] [--merge-method <merge|squash|rebase>] [--step-term <длительность>] " + executorFlagsUsage + "\n" +
+	"С --lead служба ведёт задачи ТП, в политике которого agent.automation = true: опрашивает метку готовых issue, выполняет шаги диспетчера, допуск и мерж; репозиторий, рабочая ветка, проверки, reviewer, разрешённые пути, принятое ТЗ и флаги участия человека — из политики ТП, а метка, интервал, метод мержа, каталог worktree и модель ролей — из действующих значений. ТП с выключенным или не указанным agent.automation служба пропускает, ручные команды работают.\n"
 const confirmUsage = "kilo-man confirm --db <база SQLite> --task <id> " + executorFlagsUsage + "\n"
 const sessionUsage = "kilo-man session --db <база SQLite> --call <id> [--format <text|json|summary>] " + executorFlagsUsage + "\n" +
 	"Печатает полную сессию вызова — с рассуждениями модели — из хранилища самого агента: базу КМ команда только читает, к GitHub не обращается. " +
@@ -48,9 +48,10 @@ const webUsage = "kilo-man web --db <база SQLite> --listen <адрес> --us
 
 // policyUsage says where the arguments in square brackets come from for a registered project: the
 // trusted parameters from its policy, and the settings of the application — the model of the roles
-// and the method of the merge — from their effective values, as change 003 says. Without a
-// registered project the flags are free, as in M1.
-const policyUsage = "\nДля зарегистрированного ТП репозиторий, рабочая ветка, обязательные проверки, reviewer и разрешённые пути берутся из его политики: аргумент в квадратных скобках принимается, когда совпадает с ней или опущен, и отклоняется, когда расходится. Модель ролей и метод мержа берутся из действующих значений — политики ТП, иначе файла умолчаний установки: опущенный флаг берёт действующее значение, совпавший принимается, расходящийся отклоняет команду с именем файла, где оно задано.\n"
+// and the method of the merge, and for the service that leads the tasks also the interval, the
+// label and the directory of the worktrees — from their effective values, as change 003 says.
+// Without a registered project the flags are free, as in M1.
+const policyUsage = "\nДля зарегистрированного ТП репозиторий, рабочая ветка, обязательные проверки, reviewer и разрешённые пути берутся из его политики: аргумент в квадратных скобках принимается, когда совпадает с ней или опущен, и отклоняется, когда расходится. Модель ролей, метод мержа, а у службы с --lead ещё интервал, метка и каталог worktree берутся из действующих значений — политики ТП, иначе файла умолчаний установки, иначе вшитых: опущенный флаг берёт действующее значение, совпавший принимается, расходящийся отклоняет команду или запуск службы с именем файла, где оно задано. Модель, которую не назвал ни один файл, флаг задаёт на этот запуск.\n"
 
 // usage is the general text of the usage with the line of every command of run. A merge lost
 // web from it in PR #38; TestUsageListsEveryCommand catches such a loss.
@@ -70,8 +71,10 @@ const githubTokenEnv = runner.CoordinatorTokenEnv
 // roleTimeout is the time limit of one call when the role does not set its own.
 const roleTimeout = 30 * time.Minute
 
-// checkInterval is the pause between two rechecks of the coordinator service, and between two
-// rounds of the service that leads the tasks.
+// checkInterval is the pause between two rechecks of the coordinator service, and the default
+// of the flag --interval without --lead. The pause between the rounds of the service that leads
+// the tasks is the effective interval of the project (policy.DefaultInterval), as change 003
+// says: the rechecks keep this pause whatever the files name.
 const checkInterval = 10 * time.Second
 
 // stepTerm is how long the right of a process of the coordinator to the step of an attempt lives
@@ -650,23 +653,27 @@ var executorIdle = 10 * time.Minute
 
 // runCoordinator serves the coordinator until SIGINT or SIGTERM ends it: without --lead it
 // rechecks the calls whose stop is not confirmed; with --lead it also leads the tasks of one
-// registered project from the poll of the label to the confirmed result.
+// registered project from the poll of the label to the confirmed result. With --lead the flags
+// that repeat the settings of the application follow the rule of the trusted arguments over the
+// effective values of the project in serveLead, so --worktrees and --model are no longer asked
+// for here: their values come from the policy of the project or from the file of the defaults of
+// the installation.
 func runCoordinator(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("coordinator", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.Usage = func() { fmt.Fprint(stderr, coordinatorUsage) }
 	db := flags.String("db", "", "база SQLite КМ")
-	interval := flags.Duration("interval", checkInterval, "пауза между повторными сверками")
+	interval := flags.Duration("interval", checkInterval, "пауза между повторными сверками; со --lead — между раундами службы, для зарегистрированного ТП — действующее значение")
 	lead := flags.Bool("lead", false, "вести задачи ТП без команд оператора: опрос метки, шаги диспетчера, допуск и мерж")
 	leading := leadFlags{}
 	flags.StringVar(&leading.project, "project", "", "зарегистрированный ТП в виде owner/name; с --lead")
-	flags.StringVar(&leading.worktrees, "worktrees", "", "абсолютный каталог worktree задач; с --lead")
-	flags.StringVar(&leading.model, "model", "", "модель ролей в виде provider/model; с --lead")
-	flags.StringVar(&leading.label, "label", "", "метка готовых issue, по умолчанию status:ready; с --lead")
+	flags.StringVar(&leading.worktrees, "worktrees", "", "абсолютный каталог worktree задач; с --lead для зарегистрированного ТП — действующее значение политики или файла умолчаний установки")
+	flags.StringVar(&leading.model, "model", "", "модель ролей в виде provider/model; с --lead для зарегистрированного ТП — действующее значение политики или файла умолчаний установки")
+	flags.StringVar(&leading.label, "label", "", "метка готовых issue; с --lead для зарегистрированного ТП — действующее значение политики или файла умолчаний установки")
 	flags.IntVar(&leading.slots, "slots", 1, "общий предел одновременно работающих агентов; с --lead")
 	flags.DurationVar(&leading.timeout, "timeout", roleTimeout, "предел времени вызова; с --lead")
 	flags.IntVar(&leading.reworks, "reworks", 0, "предел доработок задачи, по умолчанию 3; с --lead")
-	flags.StringVar(&leading.method, "merge-method", github.MergeCommit, "метод мержа: merge, squash или rebase; с --lead")
+	flags.StringVar(&leading.method, "merge-method", "", "метод мержа: merge, squash или rebase; с --lead для зарегистрированного ТП — действующее значение политики или файла умолчаний установки")
 	flags.DurationVar(&leading.term, "step-term", stepTerm, "срок права на шаг без продления; с --lead")
 	executor := parseExecutorFlags(flags)
 	if err := flags.Parse(args); err != nil {
@@ -680,26 +687,46 @@ func runCoordinator(args []string, stdout, stderr io.Writer) int {
 		flags.Usage()
 		return 2
 	}
-	if *lead && (leading.project == "" || leading.worktrees == "" || leading.model == "" ||
-		leading.slots < 1 || leading.timeout <= 0 || leading.reworks < 0 || leading.term <= 0) {
-		fmt.Fprintln(stderr, "С --lead укажите --project, --worktrees и --model, положительные --slots, --timeout и --step-term и неотрицательный --reworks.")
+	if *lead && (leading.project == "" || leading.slots < 1 || leading.timeout <= 0 || leading.reworks < 0 || leading.term <= 0) {
+		fmt.Fprintln(stderr, "С --lead укажите --project, положительные --slots, --timeout и --step-term и неотрицательный --reworks: --worktrees и --model зарегистрированный ТП берёт из своей политики или из файла умолчаний установки.")
 		flags.Usage()
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if *lead {
-		return serveLead(ctx, *db, *interval, executor, leading, stderr)
+		if named(flags, "interval") {
+			leading.pause = interval
+		}
+		return serveLead(ctx, *db, leading, executor, stderr)
 	}
 	return serveCoordinator(ctx, *db, *interval, executor, stderr)
 }
 
-// leadFlags are the parameters of the service that leads the tasks of a project; the policy of
-// the project keeps the trusted ones.
+// named reports whether the command line gave the flag: the value of a flag alone does not say
+// whether it was given when the flag has a value built in, as --interval has for the service
+// without --lead.
+func named(flags *flag.FlagSet, name string) bool {
+	given := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			given = true
+		}
+	})
+	return given
+}
+
+// leadFlags are the parameters of the service that leads the tasks of a project: the policy of
+// the project keeps the trusted ones, and the flags that repeat the settings of the application
+// — the model, the method of the merge, the label, the directory of the worktrees and the pause —
+// follow the rule of the trusted arguments over their effective values in serveLead.
 type leadFlags struct {
 	project, worktrees, model, label, method string
 	slots, reworks                           int
 	timeout, term                            time.Duration
+
+	// pause is --interval as the command line named it; nil when the flag was left out.
+	pause *time.Duration
 }
 
 // serveCoordinator checks the storage first and then rechecks every call whose stop is not
@@ -718,9 +745,14 @@ func serveCoordinator(ctx context.Context, db string, interval time.Duration, ex
 	}
 	// The configuration of every registered project is checked before the service starts: a
 	// policy that cannot be read or cannot be used keeps the service from starting, with the
-	// cause. An installation without a registered project has nothing to check.
-	if _, err := configuration(ctx, st); err != nil {
+	// cause. An installation without a registered project has nothing to check — and no policy
+	// to read the file of the defaults with, so there is nothing to write about it either.
+	policies, err := configuration(ctx, st)
+	if err != nil {
 		return configurationFailed(ctx, stderr, err)
+	}
+	if len(policies) > 0 {
+		fmt.Fprintln(stderr, policies[0].DefaultsLine(""))
 	}
 	// The start of the service is the restart of the coordinator for the panel: until its next
 	// successful sync with GitHub the stage and the SHA are the last known ones.
@@ -784,17 +816,25 @@ func leading(calls dispatch.Roles) dispatch.Roles {
 
 // serveLead serves the coordinator that leads the tasks of one registered project until SIGINT
 // or SIGTERM ends it. The storage and the configuration are checked as serveCoordinator checks
-// them, then the rounds of the service go with a pause between them: the poll of the label and
-// one step under every task with an active attempt, each under the right to the step. In the
-// container mode a call is handed over to the executor and the step that made it ends at once,
-// so a round takes seconds however long the calls work. The calls
-// whose stop is not confirmed keep being rechecked by their own loop, as by the coordinator
-// without --lead: the wait because of an unconfirmed stop is checked by that loop alone. Every
-// round goes to stderr as one line per task. A step that fails or a right another process holds
-// is such a line and does not end the service; only a storage that cannot be read does. A
-// service stopped in the middle of a round ends with 0: the right to the step it held is freed
-// and the next holder reads the attempt anew.
-func serveLead(ctx context.Context, db string, interval time.Duration, executor *executorFlags, lead leadFlags, stderr io.Writer) int {
+// them, and the flags that repeat the settings of the application — the model, the method of the
+// merge, the label, the directory of the worktrees and the pause — follow the rule of the
+// trusted arguments over the effective values of the project: a flag left out takes the
+// effective value, one that names it counts as the same, and one that names another value keeps
+// the service from starting with the name of the file the effective value is set in. Without a
+// model anywhere the service does not start either; the flag --model alone is taken for this
+// run. The service then acts by the effective values as it reads them anew before every round,
+// so an edit of the files changes its settings from the next round on, without a restart. The
+// rounds go with the pause of the project between them: the poll of the label and one step
+// under every task with an active attempt, each under the right to the step. In the container
+// mode a call is handed over to the executor and the step that made it ends at once, so a round
+// takes seconds however long the calls work. The calls whose stop is not confirmed keep being
+// rechecked by their own loop, as by the coordinator without --lead: the wait because of an
+// unconfirmed stop is checked by that loop alone. Every round goes to stderr: the line about the
+// file of the defaults when its version changed, and one line per task. A step that fails or a
+// right another process holds is such a line and does not end the service; only a storage that
+// cannot be read does. A service stopped in the middle of a round ends with 0: the right to the
+// step it held is freed and the next holder reads the attempt anew.
+func serveLead(ctx context.Context, db string, lead leadFlags, executor *executorFlags, stderr io.Writer) int {
 	st, err := store.Open(db)
 	if err != nil {
 		return storageFailed(ctx, stderr, err)
@@ -819,6 +859,11 @@ func serveLead(ctx context.Context, db string, interval time.Duration, executor 
 		fmt.Fprintf(stderr, "Служба не запущена: ТП %s не зарегистрирован в этой базе или его политика не называет принятое ТЗ.\n", lead.project)
 		return 1
 	}
+	if err := (governed{model: &lead.model, method: &lead.method, label: &lead.label, worktrees: &lead.worktrees,
+		interval: lead.pause}).take(settings); err != nil {
+		fmt.Fprintf(stderr, "Служба не запущена: %v.\n", err)
+		return 1
+	}
 	if err := st.CoordinatorStarted(ctx); err != nil {
 		return storageFailed(ctx, stderr, err)
 	}
@@ -834,8 +879,7 @@ func serveLead(ctx context.Context, db string, interval time.Duration, executor 
 		return 1
 	}
 	service, err := dispatch.NewService(st, githubClient(), leading(calls), dispatch.ServiceConfig{Project: lead.project,
-		Slots: lead.slots, Label: lead.label, Worktrees: lead.worktrees, Model: lead.model, Timeout: lead.timeout,
-		Reworks: lead.reworks, MergeMethod: lead.method, RetryPause: retryPause,
+		Slots: lead.slots, Model: lead.model, Timeout: lead.timeout, Reworks: lead.reworks, RetryPause: retryPause,
 		Lease: dispatch.StepLease{Owner: processOwner, Term: lead.term}})
 	if err != nil {
 		fmt.Fprintf(stderr, "Служба не запущена: %v.\n", err)
@@ -843,6 +887,9 @@ func serveLead(ctx context.Context, db string, interval time.Duration, executor 
 	}
 	go recheckLoop(ctx, st, leading(calls), checkInterval, stderr)
 	report := func(round dispatch.RoundReport, err error) {
+		if round.Defaults != "" {
+			fmt.Fprintln(stderr, round.Defaults)
+		}
 		switch {
 		case round.Skipped != "":
 			fmt.Fprintf(stderr, "опрос пропущен: %s\n", round.Skipped)
@@ -860,7 +907,7 @@ func serveLead(ctx context.Context, db string, interval time.Duration, executor 
 			}
 		}
 	}
-	if err := service.Serve(ctx, interval, report); err != nil {
+	if err := service.Serve(ctx, report); err != nil {
 		return storageFailed(ctx, stderr, err)
 	}
 	return 0
@@ -1406,27 +1453,34 @@ const admitParams = "Укажите --db, положительный --task, --g
 // governed are the arguments of the commands of the dispatcher that the policy of a
 // registered project sets: the repository, the working branch, the names of the required
 // checks, the account of the reviewer and the paths a pull request may change; and the
-// settings of the application a flag repeats — the model of the roles and the method of the
-// merge —, whose effective values the policy, the file of the defaults of the installation or
-// the program names. Every pointer is nil for a command without that flag: run passes the
-// branch and the model; dispatch everything but the method and the allowed paths; admit
-// everything but the model and the method; merge everything but the model.
+// settings of the application a flag repeats — the model of the roles, the method of the
+// merge, the label, the directory of the worktrees and the pause of the service —, whose
+// effective values the policy, the file of the defaults of the installation or the program
+// names. Every pointer is nil for a command without that flag: run passes the branch and the
+// model; dispatch everything but the method and the allowed paths; admit everything but the
+// model and the method; merge everything but the model; the service coordinator --lead the
+// model, the method, the label, the worktrees and the interval alone, for the trusted
+// parameters are the policy's and no command line repeats them there.
 type governed struct {
-	repo     *string
-	base     *string
-	checks   *string
-	reviewer *string
-	allowed  *[]string
-	model    *string
-	method   *string
+	repo      *string
+	base      *string
+	checks    *string
+	reviewer  *string
+	allowed   *[]string
+	model     *string
+	method    *string
+	label     *string
+	worktrees *string
+	interval  *time.Duration
 }
 
 // take fills the arguments the command left out with the values of the policy and refuses an
 // argument that names another value: the policy is the source, and the command line can only
 // repeat it. An argument that repeats the policy in another form — another case of the name,
-// the branch without its remote, another order of the names — counts as the same. The model of
-// the roles and the method of the merge follow the rule of the trusted arguments over their
-// effective values, as setting says.
+// the branch without its remote, another order of the names, a path with a trailing slash —
+// counts as the same. The settings of the application follow the rule of the trusted arguments
+// over their effective values, as setting says; the worktrees have no exception, since their
+// value is built in and a flag left out always takes the effective one.
 func (g governed) take(pol *policy.Policy) error {
 	if g.repo != nil {
 		if *g.repo != "" && !strings.EqualFold(*g.repo, pol.Repo) {
@@ -1463,23 +1517,43 @@ func (g governed) take(pol *policy.Policy) error {
 			return err
 		}
 		if *g.model == "" {
-			return fmt.Errorf("не задана модель ролей: назовите model в файле умолчаний %s или в политике ТП %s",
-				pol.DefaultsPath, pol.Path)
+			return pol.WithoutModel()
 		}
 	}
 	if g.method != nil {
-		return setting(pol, "--merge-method", "merge_method", g.method, pol.MergeMethod)
+		if err := setting(pol, "--merge-method", "merge_method", g.method, pol.MergeMethod); err != nil {
+			return err
+		}
+	}
+	if g.label != nil {
+		if err := setting(pol, "--label", "label", g.label, pol.Label); err != nil {
+			return err
+		}
+	}
+	if g.worktrees != nil {
+		if *g.worktrees != "" {
+			*g.worktrees = filepath.Clean(*g.worktrees)
+		}
+		if err := setting(pol, "--worktrees", "worktrees", g.worktrees, pol.Worktrees); err != nil {
+			return err
+		}
+	}
+	if g.interval != nil {
+		if err := settingDuration(pol, g.interval, pol.Interval); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
 // setting is the rule of the trusted arguments for a flag that repeats a setting of the
 // application — the model of the roles by the key model, the method of the merge by
-// merge_method — over its effective value for the registered project: the one the policy names,
-// else the one the file of the defaults of the installation names, else the value built into the
-// program. A flag left out takes the effective value; one that names it counts as the same; one
-// that names another value refuses the command and names the file the effective value is set in.
-// The model has no value built in: while nobody names it, the flag acts for this run alone.
+// merge_method, the label, the directory of the worktrees — over its effective value for the
+// registered project: the one the policy names, else the one the file of the defaults of the
+// installation names, else the value built into the program. A flag left out takes the
+// effective value; one that names it counts as the same; one that names another value refuses
+// the command and names the file the effective value is set in. The model has no value built
+// in: while nobody names it, the flag acts for this run alone.
 func setting(pol *policy.Policy, flag, key string, given *string, effective string) error {
 	switch {
 	case *given == "":
@@ -1489,6 +1563,19 @@ func setting(pol *policy.Policy, flag, key string, given *string, effective stri
 		return nil
 	}
 	return divergence(pol, flag, key, *given, effective)
+}
+
+// settingDuration is setting for the flag of a duration — the pause of the service by the key
+// interval —, where zero means the flag was left out.
+func settingDuration(pol *policy.Policy, given *time.Duration, effective time.Duration) error {
+	switch {
+	case *given == 0:
+		*given = effective
+		return nil
+	case *given == effective:
+		return nil
+	}
+	return divergence(pol, "--interval", "interval", given.String(), effective.String())
 }
 
 // divergence is the refusal of a flag that repeats a setting of the application with another

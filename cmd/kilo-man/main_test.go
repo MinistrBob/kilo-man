@@ -2518,9 +2518,8 @@ func TestTheDefaultsThatCannotBeUsedRefuseTheCommandsOfTheProject(t *testing.T) 
 		t.Errorf("coordinator() = %d, stderr = %q; want 1 с причиной умолчаний", code, coordinator.String())
 	}
 	var leader syncBuffer
-	lead := leadFlags{project: "example/tp", worktrees: t.TempDir(), model: "provider/model", method: github.MergeCommit,
-		slots: 1, timeout: time.Minute}
-	if code := serveLead(context.Background(), db, 10*time.Millisecond, &executorFlags{}, lead, &leader); code != 1 ||
+	lead := leadFlags{project: "example/tp", model: "provider/model", slots: 1, timeout: time.Minute}
+	if code := serveLead(context.Background(), db, lead, &executorFlags{}, &leader); code != 1 ||
 		!strings.Contains(leader.String(), "Конфигурация недействительна, служба не запущена: ТП example/tp: "+cause) {
 		t.Errorf("coordinator --lead = %d, stderr = %q; want 1 с причиной умолчаний", code, leader.String())
 	}
