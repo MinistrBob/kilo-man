@@ -282,3 +282,52 @@ func TestPullRequestInvalidInputMakesNoRequest(t *testing.T) {
 		})
 	}
 }
+
+func TestPullRequestState(t *testing.T) {
+	// The state alone costs one request: the discussion and the review history are not read. A
+	// pull request closed by hand is closed and not merged, a merged one is closed and merged.
+	tests := []struct {
+		name       string
+		pullBody   string
+		pullStatus int
+		want       PullRequest
+		wantErr    error
+	}{
+		{name: "open", pullBody: pullRequestJSON,
+			want: PullRequest{Number: 7, State: "open", HeadBranch: "feature/8-pr-ci-state", HeadSHA: "bbbb0000",
+				BaseBranch: "develop", BaseSHA: "cccc0000", URL: "https://github.com/example/tp/pull/7"}},
+		{name: "closed by hand", pullBody: `{"number":7,"state":"closed","merged":false,"html_url":"u","head":{"ref":"feature/8-pr-ci-state","sha":"bbbb0000"},"base":{"ref":"develop","sha":"cccc0000"}}`,
+			want: PullRequest{Number: 7, State: "closed", HeadBranch: "feature/8-pr-ci-state", HeadSHA: "bbbb0000",
+				BaseBranch: "develop", BaseSHA: "cccc0000", URL: "u"}},
+		{name: "merged", pullBody: `{"number":7,"state":"closed","merged":true,"merge_commit_sha":"dddd0000","html_url":"u","head":{"ref":"feature/8-pr-ci-state","sha":"bbbb0000"},"base":{"ref":"develop","sha":"cccc0000"}}`,
+			want: PullRequest{Number: 7, State: "closed", Merged: true, MergeSHA: "dddd0000", HeadBranch: "feature/8-pr-ci-state",
+				HeadSHA: "bbbb0000", BaseBranch: "develop", BaseSHA: "cccc0000", URL: "u"}},
+		{name: "pull request missing", pullStatus: http.StatusNotFound, wantErr: ErrNotFound},
+		{name: "answer for other number", pullBody: `{"number":8,"html_url":"u","head":{"ref":"f","sha":"s"},"base":{"ref":"develop"}}`,
+			wantErr: ErrUnavailable},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var paths []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				paths = append(paths, r.Method+" "+r.URL.RequestURI())
+				if tc.pullStatus != 0 {
+					w.WriteHeader(tc.pullStatus)
+				}
+				io.WriteString(w, tc.pullBody)
+			}))
+			defer server.Close()
+
+			got, err := NewClient(server.URL, server.Client()).PullRequestState(context.Background(), "example/tp", 7)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("PullRequestState() error = %v; want %v", err, tc.wantErr)
+			}
+			if err == nil && !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("PullRequestState() = %+v; want %+v", got, tc.want)
+			}
+			if !reflect.DeepEqual(paths, []string{readPull}) {
+				t.Errorf("requests = %q; want one: %q", paths, readPull)
+			}
+		})
+	}
+}

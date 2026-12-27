@@ -53,43 +53,15 @@ type Review struct {
 // its discussion and review history. HEAD is what GitHub reports now: a PR that moved from
 // A to B is observed on B, while every review keeps the commit it was given on.
 func (c *Client) PullRequest(ctx context.Context, repo string, number int) (PullRequest, error) {
-	if number <= 0 {
-		return PullRequest{}, fmt.Errorf("%w: номер pull request должен быть положительным, получен %d", ErrNotFound, number)
+	pr, err := c.PullRequestState(ctx, repo, number)
+	if err != nil {
+		return PullRequest{}, err
 	}
 	prefix, err := repoPath(repo)
 	if err != nil {
 		return PullRequest{}, err
 	}
 	numberPath := strconv.Itoa(number)
-
-	var raw struct {
-		Number  int    `json:"number"`
-		State   string `json:"state"`
-		Merged  bool   `json:"merged"`
-		Merge   string `json:"merge_commit_sha"`
-		Title   string `json:"title"`
-		Body    string `json:"body"`
-		HTMLURL string `json:"html_url"`
-		Head    struct {
-			Ref string `json:"ref"`
-			SHA string `json:"sha"`
-		} `json:"head"`
-		Base struct {
-			Ref string `json:"ref"`
-			SHA string `json:"sha"`
-		} `json:"base"`
-	}
-	if err := c.get(ctx, prefix+"/pulls/"+numberPath, &raw); err != nil {
-		return PullRequest{}, fmt.Errorf("PR %s#%d: %w", repo, number, err)
-	}
-	if raw.Number != number || raw.HTMLURL == "" || raw.Head.Ref == "" || raw.Head.SHA == "" || raw.Base.Ref == "" {
-		return PullRequest{}, fmt.Errorf("PR %s#%d: %w: неполный ответ", repo, number, ErrUnavailable)
-	}
-	pr := PullRequest{
-		Number: raw.Number, State: raw.State, Merged: raw.Merged, MergeSHA: raw.Merge,
-		HeadBranch: raw.Head.Ref, HeadSHA: raw.Head.SHA, BaseBranch: raw.Base.Ref, BaseSHA: raw.Base.SHA, URL: raw.HTMLURL,
-		Title: raw.Title, Body: raw.Body,
-	}
 
 	if err := c.forEachPage(ctx, prefix+"/issues/"+numberPath+"/comments", nil, "", func(item json.RawMessage) error {
 		var raw struct {
@@ -134,6 +106,48 @@ func (c *Client) PullRequest(ctx context.Context, repo string, number int) (Pull
 		return PullRequest{}, fmt.Errorf("PR %s#%d: история ревью: %w", repo, number, err)
 	}
 	return pr, nil
+}
+
+// PullRequestState reads the pull request number from the repository owner/name with one
+// request: whether it is open or closed, merged or not, and the HEAD GitHub reports now — what
+// tells a pull request closed by hand from an open one. The discussion and the review history are
+// not read: PullRequest gives them.
+func (c *Client) PullRequestState(ctx context.Context, repo string, number int) (PullRequest, error) {
+	if number <= 0 {
+		return PullRequest{}, fmt.Errorf("%w: номер pull request должен быть положительным, получен %d", ErrNotFound, number)
+	}
+	prefix, err := repoPath(repo)
+	if err != nil {
+		return PullRequest{}, err
+	}
+	var raw struct {
+		Number  int    `json:"number"`
+		State   string `json:"state"`
+		Merged  bool   `json:"merged"`
+		Merge   string `json:"merge_commit_sha"`
+		Title   string `json:"title"`
+		Body    string `json:"body"`
+		HTMLURL string `json:"html_url"`
+		Head    struct {
+			Ref string `json:"ref"`
+			SHA string `json:"sha"`
+		} `json:"head"`
+		Base struct {
+			Ref string `json:"ref"`
+			SHA string `json:"sha"`
+		} `json:"base"`
+	}
+	if err := c.get(ctx, prefix+"/pulls/"+strconv.Itoa(number), &raw); err != nil {
+		return PullRequest{}, fmt.Errorf("PR %s#%d: %w", repo, number, err)
+	}
+	if raw.Number != number || raw.HTMLURL == "" || raw.Head.Ref == "" || raw.Head.SHA == "" || raw.Base.Ref == "" {
+		return PullRequest{}, fmt.Errorf("PR %s#%d: %w: неполный ответ", repo, number, ErrUnavailable)
+	}
+	return PullRequest{
+		Number: raw.Number, State: raw.State, Merged: raw.Merged, MergeSHA: raw.Merge,
+		HeadBranch: raw.Head.Ref, HeadSHA: raw.Head.SHA, BaseBranch: raw.Base.Ref, BaseSHA: raw.Base.SHA, URL: raw.HTMLURL,
+		Title: raw.Title, Body: raw.Body,
+	}, nil
 }
 
 // PullRequestByHead returns the open pull request of the repository owner/name whose head is

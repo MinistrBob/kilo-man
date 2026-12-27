@@ -13,8 +13,11 @@
 ключ `agent.branch_autoupdate`), `cmd/kilo-man/internal/runner/update.go` (`UpdateBranch`,
 `ErrBranchConflict`, `ErrDirtyWorktree`), `cmd/kilo-man/internal/dispatch/update.go`
 (`BranchUpdater`, `updateBranch`, `baseNotUpdated`), `dispatch/merge.go` (`WithExecutor`,
-`PullClosedOutside`, `IssueClosedOutside`, `pullClosedOutside`, `issueClosedOutside` — завершение
-попытки при закрытии PR или issue вне службы, issue #170);
+`PullClosedOutside`, `IssueClosedOutside`, `closedOutside`, `pullClosedOutside`, `issueClosedOutside`,
+`closedBeforeResult` — завершение попытки при закрытии PR или issue вне службы, issue #170),
+`dispatch/dispatch.go` (`step`) и `dispatch/recover.go` (`recover` — проверка закрытия до всего
+шага), `github/pull.go` (`PullRequestState`), `github/issue.go` (`IssueState` — чтения состояния
+по одному запросу);
 команды — `cmd/kilo-man/main.go` (`coordinator --lead`, `serveLead`, `recheckLoop`,
 `cliLease`, `stepTerm`); опрос метки — `cmd/kilo-man/internal/queue` (`Poll`, `PollInput`);
 панель — `cmd/kilo-man/internal/web/reader.go` (`resolution`); стенд — `compose.yml` (сервис
@@ -149,8 +152,25 @@ CI навсегда видела «Нет свободного слота». У�
     новые виды нужно туда добавить, иначе попытка после `reject` показывается как «решение КМ по
     правилу human.exception = false». То же верно для завершения без обращения и без флага
     политики: закрытие PR или issue вне службы (issue #170) `resolution` узнаёт по началу причины
-    (`dispatch.PullClosedOutside`, `dispatch.IssueClosedOutside`); новое такое окончание попытки
-    нуждается и в начале причины, и в проверке по нему, иначе панель припишет решение КМ.
+     (`dispatch.PullClosedOutside`, `dispatch.IssueClosedOutside`); новое такое окончание попытки
+     нуждается и в начале причины, и в проверке по нему, иначе панель припишет решение КМ.
+13. **Закрытие вне службы читается до всего шага** (issue #170). PR, закрытый вручную без
+     вливания, и issue, закрытая без результата службы, завершают попытку без успеха в любой
+     стадии до мержа — `closedOutside` стоит первым в `step` и в `recover`, поэтому охватывает и
+     шаги до ревью, и сверку после рестарта, и оба ожидания (`needs-human`) раньше переиздания
+     обращения и раньше сравнения HEAD: закрытый PR с ушедшим HEAD не начинает новый цикл. Встроенная
+     проверка в `waitedApproval` конфликтовала с правкой #173 и уступила место общей. Проверка
+     читает состояние по одному запросу (`PullRequestState`, `IssueState`): `PullRequest` — это три
+     запроса, `Issue` — два, а проверка идёт на каждом шаге каждой активной попытки. Нет ответа
+     GitHub — не закрытие: попытка стоит, шаг идёт дальше и падает только на собственных чтениях,
+     чтобы шаги, не читающие GitHub (например, `RoleRunning`), не начали падать при его недоступности.
+     Слитый PR — не закрытие: после мержа закрытая issue идёт путём `target-ci`/`closing`. Новые
+     чтения по номеру требуют, чтобы и стенды отвечали по номеру: `fakeGitHub` одной задачи отвечает
+     `ErrNotFound` по чужому номеру, `manyGitHub` — из своих карт (`pulls`, `issues`); иначе закрытие
+     issue 11 в тесте с двумя задачами «закрывает» и вторую. Идущий вызов проверка не прерывает:
+     попытка завершается, вызов доходит до конца сам, слот остаётся при нём до подтверждения
+     остановки. Тесты: `dispatch/closed_outside_test.go`, `github/pull_test.go`
+     (`TestPullRequestState`), `github/issue_test.go` (`TestIssueState`).
 11. **Стенд.** Сервис `leader` — та же команда `coordinator` с `--lead`, профиль `lead`,
     `restart: unless-stopped`, те же монтирования и параметры исполнителя, что у `coordinator`;
     списки `--executor-binds` в обоих сервисах и `x-executor-volumes` должны совпадать. Каталог

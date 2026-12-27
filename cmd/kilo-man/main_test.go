@@ -554,6 +554,10 @@ func TestRun(t *testing.T) {
 	}
 }
 
+// issueState11 is the request every step of the task of issue 11 begins with: the state of the
+// issue, read before anything else, since an issue closed outside the service ends the attempt.
+const issueState11 = "GET /repos/example/tp/issues/11"
+
 func TestDispatch(t *testing.T) {
 	root := t.TempDir()
 	// ТП: локальный origin с develop и его клон.
@@ -688,7 +692,10 @@ func TestDispatch(t *testing.T) {
 		!strings.Contains(string(invocations), "run --format json --agent developer --model provider/model --dir "+worktree+" Выполни issue #11") {
 		t.Errorf("обращения к CLI = %q, %v; want вызов developer с сообщением по issue #11", invocations, err)
 	}
-	want := []string{"GET /repos/example/tp/pulls?base=develop&head=example%3Afeature%2F11-rework-same-pr&page=1&per_page=100&state=open"}
+	// The step reads the state of the issue first, then looks the pull request up by the base
+	// the working branch origin/develop gives: develop.
+	want := []string{issueState11,
+		"GET /repos/example/tp/pulls?base=develop&head=example%3Afeature%2F11-rework-same-pr&page=1&per_page=100&state=open"}
 	if strings.Join(remote.paths, "|") != strings.Join(want, "|") {
 		t.Errorf("GitHub = %q; want %q: рабочая ветка origin/develop даёт базу PR develop", remote.paths, want)
 	}
@@ -806,7 +813,9 @@ func TestDispatchFindsThePullRequestOfASlashedWorkingBranch(t *testing.T) {
 	if got := gitFixture(t, worktree, "branch", "--show-current"); got != task {
 		t.Errorf("ветка worktree %s; want %s", got, task)
 	}
-	want := "GET /repos/example/tp/pulls?base=e2e%2Fm1&head=example%3Afeature%2F37-e2e-m1&page=1&per_page=100&state=open|" +
+	// The state of the issue is read first; then the pull request is found by the branch without
+	// the remote, and the head of the working branch is asked for.
+	want := issueState9 + "|GET /repos/example/tp/pulls?base=e2e%2Fm1&head=example%3Afeature%2F37-e2e-m1&page=1&per_page=100&state=open|" +
 		"GET /repos/example/tp/branches/e2e%2Fm1"
 	if strings.Join(paths, "|") != want {
 		t.Errorf("GitHub = %q; want %q: база PR — ветка без удалённого хранилища", paths, want)
@@ -895,10 +904,12 @@ func TestDispatchRecoverAndRecheck(t *testing.T) {
 		!strings.Contains(result.Reason, "не подтверждена") || !strings.Contains(result.Reason, "нет контейнера") {
 		t.Errorf("result = %+v; want needs-human с причиной сверки", result)
 	}
-	if want := "POST /repos/example/tp/issues/11/labels"; len(requests) != 1 || requests[0] != want {
+	// The check read the state of the issue first, then set the label: no pull request was looked for.
+	if want := issueState11 + "|POST /repos/example/tp/issues/11/labels"; len(requests) != 2 || strings.Join(requests, "|") != want {
 		t.Errorf("GitHub = %q; want %q", requests, want)
 	}
-	// A repeated check and the step without a flag change nothing and turn to nobody.
+	// A repeated check and the step without a flag change nothing and turn to nobody but for the
+	// reading of the state of the issue: no label is set anew, and --recheck turns to nobody at all.
 	requests = nil
 	for _, extra := range [][]string{nil, {"--recover"}, {"--recheck"}} {
 		code, out, errText = flags(first.Task.ID, extra...)
@@ -906,8 +917,8 @@ func TestDispatchRecoverAndRecheck(t *testing.T) {
 			t.Errorf("dispatch(%q) = %d, stdout = %q, stderr = %q; want needs-human без ошибки", extra, code, out, errText)
 		}
 	}
-	if len(requests) != 0 {
-		t.Errorf("повторные сверки и шаг обратились к GitHub: %q; want без обращений", requests)
+	if want := issueState11 + "|" + issueState11; strings.Join(requests, "|") != want {
+		t.Errorf("повторные сверки и шаг обратились к GitHub: %q; want только два чтения состояния issue: %q", requests, want)
 	}
 
 	// --recheck of a task without a call to check is an error that changes nothing.
@@ -1887,7 +1898,9 @@ func TestRegisteredProjectTakesTheTrustedParametersFromThePolicy(t *testing.T) {
 	if result.Stage != store.StageWaitingPR || !strings.Contains(result.Reason, "develop") {
 		t.Errorf("dispatch() = %+v; want %s с рабочей веткой из политики", result, store.StageWaitingPR)
 	}
-	want := "GET /repos/example/tp/pulls?base=develop&head=example%3Afeature%2F11-with-policy&page=1&per_page=100&state=open"
+	// The step reads the state of the issue in the repository of the policy first, then looks the
+	// pull request up with the base the working branch of the policy gives.
+	want := issueState11 + "|GET /repos/example/tp/pulls?base=develop&head=example%3Afeature%2F11-with-policy&page=1&per_page=100&state=open"
 	if strings.Join(remote.requests, "|") != want {
 		t.Errorf("GitHub = %q; want %q: репозиторий и рабочая ветка из политики", remote.requests, want)
 	}

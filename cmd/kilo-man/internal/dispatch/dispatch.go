@@ -37,6 +37,10 @@ const unconfirmedReview = "вердикт reviewer не подтверждён: 
 type GitHub interface {
 	PullRequest(ctx context.Context, repo string, number int) (github.PullRequest, error)
 	PullRequestByHead(ctx context.Context, repo, head, base string) (github.PullRequest, error)
+	// PullRequestState and IssueState read the state of one pull request and of one issue with a
+	// request each, without the discussion and without the repository: what every step asks first.
+	PullRequestState(ctx context.Context, repo string, number int) (github.PullRequest, error)
+	IssueState(ctx context.Context, repo string, number int) (github.Issue, error)
 	PullRequestFiles(ctx context.Context, repo string, number int) ([]github.File, error)
 	PullRequestCommits(ctx context.Context, repo string, number int) ([]string, error)
 	BranchHead(ctx context.Context, repo string, branch string) (string, error)
@@ -196,15 +200,18 @@ func New(st *store.Store, gh GitHub, roles Roles, config Config) (*Dispatcher, e
 
 // Step reads the stage of the active attempt of the task, checks GitHub and performs the next
 // action: a call of a role, a saved observation or a transition. A step that fails leaves the
-// attempt where it stood. The stages reviewed, unsuccessful and done issue nothing — the merge
-// is asked for by Merge, and after it the step observes the checks of the push to the working
-// branch —, and needs-human reads the discussion for the decision of the human (waited). A call
-// of the attempt whose stop nobody confirmed is checked first, as after a restart: no role is
-// issued before the check, and the attempt goes to the human only when the check did not
-// confirm the stop. A call the executor of the roles was handed over and still works ends the
-// step at once with the reason that the role still works, as a running role does; the call that
-// ended since is taken up as the result of the call this step made. A failure because GitHub is
-// unavailable is repeated with a limit (retried).
+// attempt where it stood. Before anything else, a step of an attempt before the merge ends it
+// without success when its pull request is closed and not merged, or its issue is closed before
+// the result (closedOutside): the closing was the decision of the owner, and no stage goes on
+// after it. The stages reviewed, unsuccessful and done issue nothing — the merge is asked for
+// by Merge, and after it the step observes the checks of the push to the working branch —, and
+// needs-human reads the discussion for the decision of the human (waited). A call of the attempt
+// whose stop nobody confirmed is checked first, as after a restart: no role is issued before
+// the check, and the attempt goes to the human only when the check did not confirm the stop. A
+// call the executor of the roles was handed over and still works ends the step at once with the
+// reason that the role still works, as a running role does; the call that ended since is taken
+// up as the result of the call this step made. A failure because GitHub is unavailable is
+// repeated with a limit (retried).
 func (d *Dispatcher) Step(ctx context.Context, taskID int64) (Result, error) {
 	return d.retried(ctx, taskID, func() (Result, error) { return d.step(ctx, taskID) })
 }
@@ -214,6 +221,11 @@ func (d *Dispatcher) step(ctx context.Context, taskID int64) (Result, error) {
 	attempt, err := d.store.ActiveAttempt(ctx, taskID)
 	if err != nil {
 		return Result{}, err
+	}
+	// The closing outside the service is read before anything the step was about to do; a zero
+	// result says that nothing was closed.
+	if ended, err := d.closedOutside(ctx, attempt); err != nil || ended.Stage != "" {
+		return ended, err
 	}
 	switch attempt.Stage {
 	case store.StageReviewed, store.StageUnsuccessful, store.StageDone:

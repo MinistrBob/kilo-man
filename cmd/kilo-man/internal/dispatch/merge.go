@@ -208,13 +208,17 @@ func (d *Dispatcher) mergePull(ctx context.Context, attempt store.Attempt) (Merg
 		}
 		return d.merged(ctx, attempt, pull, current.MergeSHA, nil)
 	}
-	if current.State != "open" {
+	if closedUnmerged(current) {
 		// Closed outside the service and not merged — the task was given up by hand: nothing is
 		// left to merge, and nobody is asked, whatever human.exception says.
 		done, err := d.unsuccessful(ctx, attempt, store.Call{}, pullClosedOutside(pull, current, d.config.Base))
 		return MergeResult{Result: done}, err
 	}
-	closed, err := d.issueClosedOutside(ctx, attempt, pull)
+	task, err := d.store.TaskByID(ctx, attempt.TaskID)
+	if err != nil {
+		return MergeResult{}, err
+	}
+	closed, err := d.closedBeforeResult(ctx, task, pull.Number)
 	if err != nil {
 		return MergeResult{}, err
 	}
@@ -320,6 +324,13 @@ func (d *Dispatcher) mergeHeld(ctx context.Context, attempt store.Attempt, decis
 		Admission: &decision}, nil
 }
 
+// closedUnmerged says GitHub shows the pull request closed and not merged: it was closed outside
+// the service — the service closes no pull request —, by hand. A merged one is closed as well
+// and is no closing: the caller tells them apart by Merged first.
+func closedUnmerged(pull github.PullRequest) bool {
+	return pull.State == github.IssueStateClosed && !pull.Merged
+}
+
 // pullClosedOutside is the reason of the attempt that ends because the pull request of the task
 // was closed outside the service and was not merged: it names the pull request, the branch it
 // was not merged into and the HEAD GitHub keeps for it. current is the pull request as GitHub
@@ -329,22 +340,11 @@ func pullClosedOutside(pull store.PullRequest, current github.PullRequest, base 
 		current.HeadSHA)
 }
 
-// issueClosedOutside is the reason of the attempt that ends because the issue of the task turned
-// out closed before the service confirmed a result — empty while the issue is open. The reason
-// names the issue with the cause GitHub gives for its closing and, beside it, the pull request
-// of the task that stays unmerged.
-func (d *Dispatcher) issueClosedOutside(ctx context.Context, attempt store.Attempt, pull store.PullRequest) (string, error) {
-	task, err := d.store.TaskByID(ctx, attempt.TaskID)
-	if err != nil {
-		return "", err
-	}
-	issue, err := d.github.Issue(ctx, d.config.Repo, task.Number)
-	if err != nil {
-		return "", err
-	}
-	if issue.State != github.IssueStateClosed {
-		return "", nil
-	}
+// issueClosedOutside is the reason of the attempt that ends because the issue of the task was
+// closed outside the service before the service confirmed a result. The reason names the issue
+// with the cause GitHub gives for its closing and, when pull is positive, the pull request of the
+// task beside it as the one that stays unmerged.
+func issueClosedOutside(task store.Task, issue github.Issue, pull int) string {
 	how := "закрыта"
 	switch issue.StateReason {
 	case github.IssueCompleted:
@@ -352,8 +352,79 @@ func (d *Dispatcher) issueClosedOutside(ctx context.Context, attempt store.Attem
 	case github.IssueNotPlanned:
 		how = "закрыта как отменённая (not planned)"
 	}
-	return fmt.Sprintf("%s: issue #%d %s без результата службы; PR #%d не слит", IssueClosedOutside, task.Number, how,
-		pull.Number), nil
+	reason := fmt.Sprintf("%s: issue #%d %s без результата службы", IssueClosedOutside, task.Number, how)
+	if pull > 0 {
+		reason += fmt.Sprintf("; PR #%d не слит", pull)
+	}
+	return reason
+}
+
+// closedBeforeResult reads the issue of the task with one request and is the reason of the
+// attempt that ends because it turned out closed before the service confirmed a result — empty
+// while the issue is open. pull is the number of the pull request of the attempt, 0 before the
+// service saw one. An error is GitHub not answering.
+func (d *Dispatcher) closedBeforeResult(ctx context.Context, task store.Task, pull int) (string, error) {
+	issue, err := d.github.IssueState(ctx, d.config.Repo, task.Number)
+	if err != nil || issue.State != github.IssueStateClosed {
+		return "", err
+	}
+	return issueClosedOutside(task, issue, pull), nil
+}
+
+// closedOutside ends the attempt without success when the task was given up outside the
+// service: its pull request is closed and not merged, or its issue is closed before the service
+// confirmed a result. It runs before anything else in every step of an attempt before the merge
+// — while the developer, the checks, the reviewer or a decision of the owner are waited for, a
+// running call included (step, recover) —, so the next step after the closing ends the attempt
+// whatever it was about to do: no new cycle starts on a HEAD pushed before the closing, and no
+// question is asked anew. Nobody is asked and no flag of the policy is read: the owner decided
+// by closing. An attempt past the merge — the commit of the merge is recorded, or GitHub shows
+// the pull request merged — is never closed this way: from the merge on, a closed issue is the
+// way of the stages target-ci, closing and the wait for it, and so is any stage past the merge.
+// An answer that does not come — GitHub unreachable or refusing, or showing no such object —
+// proves nothing: the attempt stands and the step goes on, and its own reads of GitHub fail as
+// they did; a step that needs no GitHub, such as one that reports a running call, does not begin
+// to fail for it. The result is zero when nothing ended.
+func (d *Dispatcher) closedOutside(ctx context.Context, attempt store.Attempt) (Result, error) {
+	switch attempt.Stage {
+	case store.StageDeveloping, store.StageWaitingPR, store.StageWaitingPRCI, store.StageWaitingReview,
+		store.StageReviewing, store.StageRework, store.StageReviewed, store.StageNeedsHuman:
+	default:
+		return Result{}, nil
+	}
+	if attempt.MergeSHA != "" {
+		return Result{}, nil
+	}
+	task, err := d.store.TaskByID(ctx, attempt.TaskID)
+	if err != nil {
+		return Result{}, err
+	}
+	saved, err := d.store.PullRequest(ctx, attempt.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return Result{}, err
+	}
+	reason := ""
+	if err == nil {
+		current, err := d.github.PullRequestState(ctx, saved.Repo, saved.Number)
+		switch {
+		case err != nil:
+			// GitHub did not answer about the pull request: nothing is concluded of it.
+		case current.Merged:
+			return Result{}, nil
+		case closedUnmerged(current):
+			reason = pullClosedOutside(saved, current, d.config.Base)
+		}
+	}
+	if reason == "" {
+		if reason, err = d.closedBeforeResult(ctx, task, saved.Number); err != nil {
+			return Result{}, nil
+		}
+	}
+	if reason == "" {
+		return Result{}, nil
+	}
+	done, err := d.unsuccessful(ctx, attempt, store.Call{}, reason)
+	return done, err
 }
 
 // targetCI observes the required checks of the push to the working branch on the commit of the

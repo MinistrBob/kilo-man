@@ -88,6 +88,31 @@ func (c *Client) Issue(ctx context.Context, repo string, number int) (Issue, err
 	if repository.ID == "" {
 		return Issue{}, fmt.Errorf("репозиторий %s: %w: неполный ответ", repo, ErrUnavailable)
 	}
+	issue, err := c.issueAt(ctx, prefix, repo, number)
+	if err != nil {
+		return Issue{}, err
+	}
+	issue.RepoID = repository.ID
+	return issue, nil
+}
+
+// IssueState reads the issue number from the repository owner/name with one request: whether it
+// is open or closed and the reason GitHub names for the state of a closed one. The repository is
+// not read, so RepoID stays empty: Issue gives it.
+func (c *Client) IssueState(ctx context.Context, repo string, number int) (Issue, error) {
+	if number <= 0 {
+		return Issue{}, fmt.Errorf("%w: номер issue должен быть положительным, получен %d", ErrNotFound, number)
+	}
+	prefix, err := repoPath(repo)
+	if err != nil {
+		return Issue{}, err
+	}
+	return c.issueAt(ctx, prefix, repo, number)
+}
+
+// issueAt reads the issue number under the API path prefix of the repository owner/name and
+// checks the answer, as Issue and IssueState do.
+func (c *Client) issueAt(ctx context.Context, prefix, repo string, number int) (Issue, error) {
 	raw, err := readIssue(c, ctx, prefix+"/issues/"+strconv.Itoa(number))
 	if err != nil {
 		return Issue{}, fmt.Errorf("issue %s#%d: %w", repo, number, err)
@@ -102,7 +127,6 @@ func (c *Client) Issue(ctx context.Context, repo string, number int) (Issue, err
 	if issue.IssueID == "" || issue.Number != number || issue.URL == "" {
 		return Issue{}, fmt.Errorf("issue %s#%d: %w: неполный ответ", repo, number, ErrUnavailable)
 	}
-	issue.RepoID = repository.ID
 	return issue, nil
 }
 

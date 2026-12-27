@@ -62,6 +62,28 @@ func (g *syncedGitHub) PullRequestByHead(ctx context.Context, repo, head, base s
 	return pull, err
 }
 
+// PullRequestState reads the state of the pull request with the marks of the sync.
+func (g *syncedGitHub) PullRequestState(ctx context.Context, repo string, number int) (github.PullRequest, error) {
+	var pull github.PullRequest
+	err := g.around(ctx, func() error {
+		var err error
+		pull, err = g.GitHub.PullRequestState(ctx, repo, number)
+		return err
+	})
+	return pull, err
+}
+
+// IssueState reads the state of the issue with the marks of the sync.
+func (g *syncedGitHub) IssueState(ctx context.Context, repo string, number int) (github.Issue, error) {
+	var issue github.Issue
+	err := g.around(ctx, func() error {
+		var err error
+		issue, err = g.GitHub.IssueState(ctx, repo, number)
+		return err
+	})
+	return issue, err
+}
+
 // PullRequestFiles reads the changed files with the marks of the sync.
 func (g *syncedGitHub) PullRequestFiles(ctx context.Context, repo string, number int) ([]github.File, error) {
 	var files []github.File

@@ -43,6 +43,22 @@ func (m *manyGitHub) Issue(_ context.Context, _ string, number int) (github.Issu
 	return m.issues[number], nil
 }
 
+// PullRequestState and IssueState answer by the number, as the fake with one task cannot: the
+// state of the pull request opened for the issue of the number, or ErrNotFound before it was
+// opened, and the state of that issue.
+func (m *manyGitHub) PullRequestState(_ context.Context, _ string, number int) (github.PullRequest, error) {
+	for _, pull := range m.pulls {
+		if pull.Number == number {
+			return pull, nil
+		}
+	}
+	return github.PullRequest{}, fmt.Errorf("%w", github.ErrNotFound)
+}
+
+func (m *manyGitHub) IssueState(_ context.Context, _ string, number int) (github.Issue, error) {
+	return m.issues[number], nil
+}
+
 func (m *manyGitHub) IssueEvents(context.Context, string, int) ([]github.Event, error) {
 	return []github.Event{{ID: "LE_1", Kind: github.EventLabeled, Actor: "MinistrBob", Label: queue.DefaultLabel,
 		At: labeledAt}}, nil
