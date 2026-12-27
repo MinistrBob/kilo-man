@@ -443,9 +443,11 @@ func checkDetail(check github.Check) string {
 // reconcile checks the verdicts the discussion of the pull request carries against the stored
 // records. A verdict of the reviewer's account written during a stopped call of the reviewer
 // of this attempt, on the current HEAD, that has no record yet is confirmed and stored with
-// its remarks; it then counts like any stored verdict. A FAIL that cannot be confirmed, and
-// two confirmed verdicts that disagree on one commit, hold the merge. A PASS that cannot be
-// confirmed is no verdict. changed says whether a record was stored.
+// its remarks; it then counts like any stored verdict. A FAIL on the current HEAD that cannot
+// be confirmed, and two confirmed verdicts that disagree on one commit, hold the merge. A FAIL
+// on a former HEAD — the round the rework answered — holds nothing: the commit it was given on
+// is not the one to merge, and the verdict of the current HEAD is judged apart (verdict). A
+// PASS that cannot be confirmed is no verdict. changed says whether a record was stored.
 func (a *Admission) reconcile(ctx context.Context, attemptID int64, pull github.PullRequest,
 	reviews []store.Review, remarks []store.Remark, head string) (reasons []string, changed bool, err error) {
 	calls, err := a.store.Calls(ctx, attemptID, runner.RoleReviewer)
@@ -463,7 +465,7 @@ func (a *Admission) reconcile(ctx context.Context, attemptID int64, pull github.
 		}
 		call, why := a.confirmComment(comment, verdict, calls, head)
 		if why != "" {
-			if verdict.Kind == Fail {
+			if verdict.Kind == Fail && verdict.Head == head {
 				reasons = append(reasons, fmt.Sprintf("вердикт FAIL на %s в %s не подтверждён: %s",
 					verdict.Head, comment.URL, why))
 			}
@@ -476,7 +478,9 @@ func (a *Admission) reconcile(ctx context.Context, attemptID int64, pull github.
 			}
 			continue
 		}
-		saved, err := recordVerdict(ctx, a.store, attemptID, pull.Number, call, verdict, comment, remarks)
+		// An item follows up on the earlier verdicts of the discussion, not only on the records.
+		earlier := verdictsBefore(pull.Comments, a.config.Reviewer, comment.URL)
+		saved, err := recordVerdict(ctx, a.store, attemptID, pull.Number, call, verdict, comment, remarks, earlier)
 		if err != nil {
 			return nil, changed, err
 		}

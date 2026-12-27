@@ -45,6 +45,7 @@ Developer указывает новую заметку в описании св�
 - [reserve-repeat-keeps-identifiers.md](reserve-repeat-keeps-identifiers.md) — повтор резервирования и ключи политики.
 - [review-without-verdict.md](review-without-verdict.md) — вызов reviewer без вердикта.
 - [role-prompt-outside-its-commands.md](role-prompt-outside-its-commands.md) — задание роли вышло за пределы её команд.
+- [second-round-verdict.md](second-round-verdict.md) — вердикт повторного раунда со ссылкой на прежний комментарий: ключ пункта читается по обсуждению PR, FAIL прежнего HEAD не удерживает мерж, «продолжить» не повторяет ревью того же HEAD.
 - [service-leading-the-task.md](service-leading-the-task.md) — служба сама ведёт задачу: право на шаг в SQLite, раунды, слот вызова, барьер ветки, обращения при удержаниях допуска; вызов передаётся исполнителю, и раунд не ждёт его конца (`runner.Handover`).
 - [sessions-only-export-tests.md](sessions-only-export-tests.md) — проверки исполнителя выгрузки: многоточие в номере сессии примера, стенд Kilo CLI молчит без `KILO_MAN_TEST_KILO`, `Decoder.More` глотает обрыв между строками.
 - [runner-tests-parallel.md](runner-tests-parallel.md) — параллельные прогоны тестов runner.

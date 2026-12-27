@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/runner"
@@ -205,4 +207,73 @@ func TestTheServiceRepeatsTheReviewAfterACallThatEndedWithoutAVerdict(t *testing
 				entries, want, issue, f.roles.calls[2].ID)
 		}
 	})
+}
+
+// TestTheServiceMergesAfterTheSecondRoundFollowsUpOnAVerdictItDidNotStore covers two rounds
+// of verdicts as they went on the stand of 27.12.2026 (PR #177): the FAIL of the first review
+// comes out after its call and is not confirmed; the repeat follows up on both items of the
+// first comment by the link to it, and the FAIL goes to the rework; the rework pushes a new
+// HEAD, and the second round's PASS marks the same items FIXED by the same links. The service
+// reads every item by the discussion of the pull request, not only by what it stored itself,
+// and the attempt goes on to the merge.
+func TestTheServiceMergesAfterTheSecondRoundFollowsUpOnAVerdictItDidNotStore(t *testing.T) {
+	s := serviceFixtureOf(t, autoPolicy, true)
+	f := s.fixture
+	ctx := context.Background()
+	f.openPull(headA)
+	if got := stepOf(t, s.round()); got.Stage != store.StageWaitingPRCI || got.SHA != headA {
+		t.Fatalf("шаг = %+v; want %s на %s после первой выдачи", got, store.StageWaitingPRCI, headA)
+	}
+	// Раунд 1: FAIL выходит на секунду позже конца вызова reviewer — не подтверждён.
+	first := verdictBlock(Fail, headA, itemOne, itemTwo)
+	f.publishComment(commentA, "IC_AAAA", reviewer, first, func(call store.Call) time.Time {
+		return call.FinishedAt.Add(time.Second)
+	})
+	f.roles.nextOutput = reviewerOutput(first, commentA)
+	if got := stepOf(t, s.round()); got.Stage != store.StageReviewing || !strings.HasPrefix(got.Reason, unconfirmedReview) {
+		t.Fatalf("шаг = %+v; want %s с записью о неподтверждённом вердикте", got, store.StageReviewing)
+	}
+	// Раунд 2: повтор следует на оба пункта первого комментария — FAIL ведёт в доработку.
+	next := verdictBlock(Fail, headA, commentA+", пункт 1"+stands, commentA+", пункт 2"+stands)
+	f.publishComment(commentB, "IC_BBBB", reviewer, next, duringCall)
+	f.roles.nextOutput = reviewerOutput(next, commentB)
+	if got := stepOf(t, s.round()); got.Stage != store.StageRework || strings.Contains(got.Reason, "неоднозначные") {
+		t.Fatalf("шаг = %+v; want %s по FAIL повторного ревью, а не неоднозначные пункты", got, store.StageRework)
+	}
+	// Доработка отправляет исправление; проверки нового HEAD проходят; PASS второго раунда
+	// помечает оба пункта FIXED теми же ссылками — попытка идёт к мержу.
+	f.pushDuringRework(headB)
+	if got := stepOf(t, s.round()); got.Stage != store.StageWaitingPRCI || got.SHA != headB {
+		t.Fatalf("шаг = %+v; want новый цикл на %s", got, headB)
+	}
+	pass := verdictBlock(Pass, headB, commentA+", пункт 1"+fixed, commentA+", пункт 2"+fixed)
+	f.publishComment(commentC, "IC_CCCC", reviewer, pass, duringCall)
+	f.roles.nextOutput = reviewerOutput(pass, commentC)
+	got := stepOf(t, s.round())
+	_, attempt := s.taskOf()
+	if attempt.Stage != store.StageClosing && attempt.Stage != store.StageDone || attempt.MergeSHA != mergeM {
+		t.Fatalf("попытка = %s %q на %s, шаг = %+v; want результат подтверждён после PASS, коммит мержа %s",
+			attempt.Stage, attempt.Reason, attempt.SHA, got, mergeM)
+	}
+	want := []mergeAsk{{repo: repo, number: 7, head: headB, method: github.MergeCommit}}
+	if !reflect.DeepEqual(f.gh.merges, want) {
+		t.Errorf("запросы мержа = %+v; want %+v", f.gh.merges, want)
+	}
+	if roles := f.rolesOfCommands(); len(roles) != 5 || roles[0] != runner.RoleDeveloper ||
+		roles[1] != runner.RoleReviewer || roles[2] != runner.RoleReviewer || roles[3] != runner.RoleDeveloper ||
+		roles[4] != runner.RoleReviewer {
+		t.Errorf("роли вызовов = %q; want developer, reviewer, reviewer, developer, reviewer — без лишних ревью", roles)
+	}
+	remarks, err := f.st.Remarks(ctx, attempt.ID)
+	if err != nil || len(remarks) != 2 {
+		t.Fatalf("Remarks() = %+v, %v; want две записи пунктов первого комментария", remarks, err)
+	}
+	for _, remark := range remarks {
+		if remark.Key != commentA+"#1" && remark.Key != commentA+"#2" || remark.Status != Fixed || remark.SHA != headB {
+			t.Errorf("запись = %+v; want пункт первого комментария FIXED на %s", remark, headB)
+		}
+	}
+	if len(f.gh.labeled) != 0 {
+		t.Errorf("меток %d; want ни одной: неоднозначных пунктов не было", len(f.gh.labeled))
+	}
 }

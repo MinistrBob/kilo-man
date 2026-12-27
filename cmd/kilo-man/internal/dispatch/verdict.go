@@ -308,38 +308,71 @@ func itemNumber(text string) (int, bool) {
 	return 0, false
 }
 
+// earlierVerdicts is what the discussion of the pull request says about the items a remark
+// may follow up on: the verdict of every earlier comment of the reviewer's account, by the
+// link to the comment. The dispatcher keeps the records of the verdicts it confirmed itself,
+// but the reviewer follows up on what the discussion carries: a verdict that came out after
+// its call, or that a later verdict on the same commit replaced in the store, is in the
+// discussion with nothing in the records.
+type earlierVerdicts map[string]Verdict
+
+// verdictsBefore reads the earlier verdicts from the discussion of the pull request: the
+// comments of the reviewer's account that carry a verdict block, but the comment of the verdict
+// being placed — an item of the verdict does not follow up on the verdict itself.
+func verdictsBefore(comments []github.Comment, reviewer, own string) earlierVerdicts {
+	earlier := earlierVerdicts{}
+	for _, comment := range comments {
+		if comment.URL == own || comment.Author != reviewer {
+			continue
+		}
+		if verdict, ok := parseVerdict(comment.Body); ok {
+			earlier[comment.URL] = verdict
+		}
+	}
+	return earlier
+}
+
+// item numbers the items of the verdict by their numbers, or nothing when the comment carries
+// no verdict.
+func (e earlierVerdicts) item(link string, number int) bool {
+	verdict, ok := e[link]
+	if !ok {
+		return false
+	}
+	for _, remark := range verdict.Remarks {
+		if remark.Number == number {
+			return true
+		}
+	}
+	return false
+}
+
+// single is the number of the one item of the verdict of the comment, or false when the
+// comment carries no verdict or more than one item: a link without a number names no single
+// item then.
+func (e earlierVerdicts) single(link string) (int, bool) {
+	verdict, ok := e[link]
+	if !ok || len(verdict.Remarks) != 1 {
+		return 0, false
+	}
+	return verdict.Remarks[0].Number, true
+}
+
 // remarkKeys gives every remark of the verdict the key of the record it belongs to. A new
 // item gets the comment of the verdict with its number there. An item of an earlier comment
 // gets the record of that comment with the number its source names, or the one record of the
-// comment when the source names none. An item whose source leads to no single record — a
-// number outside the records of the comment included — or to the record of another item of the
-// same verdict is ambiguous: nothing of the verdict is applied to remarks.
-func remarkKeys(remarks []Remark, comment string, stored []store.Remark) (keys []string, ambiguous []Remark) {
+// comment when the source names none. A number the records of the comment do not hold yet is
+// read from the discussion: the comment of the reviewer carries the item, and the record is
+// made by this verdict — the reviewer follows up on its own earlier verdict, whether or not
+// the dispatcher stored that one. An item whose source leads to no single item — a number
+// outside the items of the comment, a link to a comment that carries no verdict — or to the
+// record of another item of the same verdict is ambiguous: nothing of the verdict is applied
+// to remarks.
+func remarkKeys(remarks []Remark, comment string, stored []store.Remark, earlier earlierVerdicts) (keys []string, ambiguous []Remark) {
 	keys = make([]string, len(remarks))
 	taken := map[string]bool{}
 	for i, remark := range remarks {
-		ref := parseItemRef(remark.Source)
-		key := ""
-		switch {
-		case ref.fresh:
-			key = fmt.Sprintf("%s#%d", comment, remark.Number)
-		case ref.number > 0:
-			for _, saved := range stored {
-				if saved.Key == fmt.Sprintf("%s#%d", ref.link, ref.number) {
-					key = saved.Key
-				}
-			}
-		case ref.link != "":
-			found := []string{}
-			for _, saved := range stored {
-				if strings.HasPrefix(saved.Key, ref.link+"#") {
-					found = append(found, saved.Key)
-				}
-			}
-			if len(found) == 1 {
-				key = found[0]
-			}
-		}
+		key := itemKey(parseItemRef(remark.Source), remark.Number, comment, stored, earlier)
 		if key == "" || taken[key] {
 			ambiguous = append(ambiguous, remark)
 			continue
@@ -348,6 +381,47 @@ func remarkKeys(remarks []Remark, comment string, stored []store.Remark) (keys [
 		keys[i] = key
 	}
 	return keys, ambiguous
+}
+
+// itemKey gives one remark the key of the record it belongs to, or nothing when its source
+// leads to no single item, as remarkKeys says.
+func itemKey(ref itemRef, number int, comment string, stored []store.Remark, earlier earlierVerdicts) string {
+	var key string
+	switch {
+	case ref.fresh:
+		key = fmt.Sprintf("%s#%d", comment, number)
+	case ref.number > 0:
+		key = fmt.Sprintf("%s#%d", ref.link, ref.number)
+		if !storedKey(stored, key) && !earlier.item(ref.link, ref.number) {
+			return ""
+		}
+	case ref.link != "":
+		var found []string
+		for _, saved := range stored {
+			if strings.HasPrefix(saved.Key, ref.link+"#") {
+				found = append(found, saved.Key)
+			}
+		}
+		switch {
+		case len(found) == 1:
+			key = found[0]
+		case len(found) == 0:
+			if n, ok := earlier.single(ref.link); ok {
+				key = fmt.Sprintf("%s#%d", ref.link, n)
+			}
+		}
+	}
+	return key
+}
+
+// storedKey reports whether the records hold the key.
+func storedKey(stored []store.Remark, key string) bool {
+	for _, saved := range stored {
+		if saved.Key == key {
+			return true
+		}
+	}
+	return false
 }
 
 // isCommentLink reports whether s is a link to a comment of a pull request:
@@ -432,6 +506,16 @@ func outputText(content []byte) string {
 	return text.String()
 }
 
+// asksTheOwner reports whether an item of the verdict carries a question for the owner.
+func asksTheOwner(verdict Verdict) bool {
+	for _, remark := range verdict.Remarks {
+		if remark.Status == NeedsHuman {
+			return true
+		}
+	}
+	return false
+}
+
 // recorded is what a confirmed verdict leaves in the store: the review, the remarks as they
 // were stored and the items whose key could not be built.
 type recorded struct {
@@ -443,18 +527,20 @@ type recorded struct {
 // recordVerdict stores a verdict confirmed against GitHub: the review with the call that
 // produced it and the comment that published it, and every item on the record of the item it
 // follows up on. An item FIXED without a checkable evidence on the commit, or DISMISSED
-// without a reason, stays open: its scenario says what the reviewer left unnamed. When an
-// item cannot be tied to a single record the review is stored and nothing is applied to the
-// remarks.
+// without a reason, stays open: its scenario says what the reviewer left unnamed. An item
+// that cannot be tied to a single record the review is stored and nothing is applied to the
+// remarks. earlier are the verdicts of the earlier comments of the reviewer in the discussion
+// of the pull request, by which an item finds the comment it follows up on when the records
+// hold nothing of that comment.
 func recordVerdict(ctx context.Context, st *store.Store, attemptID int64, number int, call store.Call,
-	verdict Verdict, comment github.Comment, stored []store.Remark) (recorded, error) {
+	verdict Verdict, comment github.Comment, stored []store.Remark, earlier earlierVerdicts) (recorded, error) {
 	review, err := st.SaveReview(ctx, store.Review{AttemptID: attemptID, CallID: call.ID, Number: number,
 		SHA: verdict.Head, Verdict: verdict.Kind, CommentID: comment.ID, CommentURL: comment.URL,
 		Author: comment.Author, CreatedAt: comment.CreatedAt})
 	if err != nil {
 		return recorded{}, err
 	}
-	keys, ambiguous := remarkKeys(verdict.Remarks, comment.URL, stored)
+	keys, ambiguous := remarkKeys(verdict.Remarks, comment.URL, stored, earlier)
 	if len(ambiguous) > 0 {
 		return recorded{review: review, ambiguous: ambiguous}, nil
 	}
