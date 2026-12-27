@@ -22,6 +22,16 @@ import (
 // flags the wait depends on stand as they were, and the version of the policy is another one.
 const policyNext = "policy-2"
 
+// The version of the defaults of the installation and the fold of the effective flags of the
+// project before and after the operator edited the file of the defaults in a flag the project
+// takes from it, while the attempt waited.
+const (
+	defaultsFirst = "defaults-1"
+	defaultsNext  = "defaults-2"
+	flagsFirst    = "flags-1"
+	flagsNext     = "flags-2"
+)
+
 // revokedByPolicy is the cause a step ends with when the decision the owner took on the notice
 // of the former version of the policy is taken back before it acts: the rule of change 003
 // stays — изменившиеся объект или версия политики снимают решение.
@@ -100,6 +110,129 @@ func TestTheAnswerToANoticeOfTheFormerPolicyIsTakenBackAndTheQuestionIsAskedAnew
 	}
 	if again := f.step(); again != ended {
 		t.Errorf("повторный Step() = %+v; want то же состояние", again)
+	}
+}
+
+// changedDefaults gives the rule of the fixture another version of the defaults of the
+// installation and another fold of the effective flags, as the operator editing the file of the
+// defaults in a flag the project takes from it does while the attempt waits, and rebuilds the
+// dispatcher on it. The version of the policy stands.
+func (f *fixture) changedDefaults() {
+	f.t.Helper()
+	f.config.Exception.DefaultsVersion, f.config.Exception.FlagsVersion = defaultsNext, flagsNext
+	f.rebuild()
+}
+
+// waitsForTheOwnerUnder leads the attempt to the exception as waitsForTheOwner does, under the
+// version of the defaults and the fold of the flags the rule names before the question is asked.
+func (f *fixture) waitsForTheOwnerUnder(defaults, flags string) store.Notice {
+	f.t.Helper()
+	f.withPolicy(true)
+	f.config.Exception.DefaultsVersion, f.config.Exception.FlagsVersion = defaults, flags
+	f.rebuild()
+	if ended := f.exhaustTheReview(); ended.Stage != store.StageNeedsHuman {
+		f.t.Fatalf("Step() = %+v; want needs-human", ended)
+	}
+	f.gh.issueLabels = []string{store.LabelNeedsHuman}
+	return noticesOf(f.t, f)[0]
+}
+
+// TestTheNoticeOfTheFormerFoldIsIssuedAnewUnderTheFlagsThatStandNow covers change 003, section
+// 7.4, in the dispatcher: the file of the defaults was edited in a flag the project takes from it
+// while the attempt waited, and the version of the policy stands. Without an answer the next step
+// issues the notice anew under the fold that stands now — the same question about the same
+// version of the object, with its own identifier, the current version of the defaults and the
+// current fold —, and the cause names the change of the flags. An answer by the former identifier
+// decides nothing; the answer by the new one is taken, and its decision carries the new values.
+func TestTheNoticeOfTheFormerFoldIsIssuedAnewUnderTheFlagsThatStandNow(t *testing.T) {
+	f := newFixture(t, 1)
+	opened := f.waitsForTheOwnerUnder(defaultsFirst, flagsFirst)
+	if opened.DefaultsVersion != defaultsFirst || opened.FlagsVersion != flagsFirst {
+		t.Fatalf("обращение = %+v; want версия умолчаний %s и свёртка %s, с которыми задан вопрос", opened,
+			defaultsFirst, flagsFirst)
+	}
+	ctx := context.Background()
+	f.changedDefaults()
+	count := len(events(t, f))
+	reissued := f.step()
+	if reissued.Stage != store.StageNeedsHuman || reissued.Reason != opened.Reason ||
+		!strings.Contains(reissued.Cause, "нет ответа на обращение "+fmt.Sprint(opened.ID)) ||
+		!strings.Contains(reissued.Cause, "действующие флаги изменились: обращение "+fmt.Sprint(opened.ID)+
+			" переиздано как обращение ") {
+		t.Fatalf("Step() без ответа при иной свёртке = %+v; want то же ожидание с причиной о переиздании обращения %d",
+			reissued, opened.ID)
+	}
+	list := noticesOf(t, f)
+	if len(list) != 2 || list[0].State != store.NoticeSuperseded || list[0].FlagsVersion != flagsFirst ||
+		list[1].State != store.NoticeOpen || list[1].ID == opened.ID || list[1].PolicyVersion != policyVersion ||
+		list[1].DefaultsVersion != defaultsNext || list[1].FlagsVersion != flagsNext ||
+		list[1].Version != opened.Version || list[1].Question != opened.Question || list[1].Reason != opened.Reason {
+		t.Fatalf("обращения = %+v; want обращение %d заменённым и новое открытое под умолчаниями %s и свёрткой %s с тем же "+
+			"вопросом и версией политики %s", list, opened.ID, defaultsNext, flagsNext, policyVersion)
+	}
+	if delivery, err := f.st.Delivery(ctx, list[1].ID); err != nil || delivery.State != store.DeliveryPending {
+		t.Errorf("Delivery(%d) = %+v, %v; want своё событие доставки у нового обращения", list[1].ID, delivery, err)
+	}
+	if len(f.gh.labeled) != 1 || len(f.gh.unlabeled) != 0 || len(events(t, f)) != count || !labelled(f) {
+		t.Errorf("меток %d, снятий %d, метка на месте %t, записей %d (было %d); want без второй метки, снятия и записи",
+			len(f.gh.labeled), len(f.gh.unlabeled), labelled(f), len(events(t, f)), count)
+	}
+	// Повторный шаг без ответа стоит на том же обращении: второго переиздания нет.
+	if again := f.step(); again.Stage != store.StageNeedsHuman || strings.Contains(again.Cause, "переиздано") ||
+		len(noticesOf(t, f)) != 2 {
+		t.Errorf("повторный Step() = %+v, обращений %d; want ожидание без нового переиздания", again, len(noticesOf(t, f)))
+	}
+	// Ответ по прежнему идентификатору решает ничего; ответ по новому исполняется.
+	f.gh.discussion = []github.Comment{answer(opened.ID, notice.ActionReject, headA, "MinistrBob", laterThanEveryCall(f))}
+	if held := f.step(); held.Stage != store.StageNeedsHuman || !strings.Contains(held.Cause, "идентификатор устарел") ||
+		len(f.gh.unlabeled) != 0 {
+		t.Errorf("Step() с ответом по прежнему идентификатору = %+v, снятий %d; want ожидание с причиной об устаревшем "+
+			"идентификаторе", held, len(f.gh.unlabeled))
+	}
+	f.answered(list[1], notice.ActionReject, headA, "MinistrBob")
+	if ended := f.step(); ended.Stage != store.StageUnsuccessful || len(f.gh.unlabeled) != 1 || labelled(f) {
+		t.Fatalf("Step() с отказом по новому идентификатору = %+v, снятий %d; want попытка без успеха и метка снята",
+			ended, len(f.gh.unlabeled))
+	}
+	if decision, err := f.st.Decision(ctx, list[1].ID); err != nil || !decision.RevokedAt.IsZero() ||
+		decision.DefaultsVersion != defaultsNext || decision.FlagsVersion != flagsNext {
+		t.Errorf("Decision() = %+v, %v; want неотозванный отказ под умолчаниями %s и свёрткой %s", decision, err,
+			defaultsNext, flagsNext)
+	}
+}
+
+// TestTheAnswerToANoticeOfTheFormerFoldIsTakenBackAndTheQuestionIsAskedAnew covers change 003,
+// section 7.5, in the dispatcher: the fold changed while the attempt waited, and the owner
+// answered the notice of the former fold before the next step. The step takes the answer and
+// takes the decision back with the cause naming the folds; the next step asks anew with a new
+// identifier under the fold that stands now.
+func TestTheAnswerToANoticeOfTheFormerFoldIsTakenBackAndTheQuestionIsAskedAnew(t *testing.T) {
+	f := newFixture(t, 1)
+	opened := f.waitsForTheOwnerUnder(defaultsFirst, flagsFirst)
+	ctx := context.Background()
+	f.changedDefaults()
+	f.gh.discussion = []github.Comment{answer(opened.ID, notice.ActionReject, headA, "MinistrBob",
+		laterThanEveryCall(f))}
+	const revokedByFlags = "решение отозвано: действующие флаги изменились: решение принято при свёртке " + flagsFirst +
+		", сейчас " + flagsNext
+	held := f.step()
+	if held.Stage != store.StageNeedsHuman || held.Cause != revokedByFlags || len(f.gh.unlabeled) != 0 || !labelled(f) {
+		t.Fatalf("Step() с ответом при иной свёртке = %+v; want то же ожидание с причиной %q", held, revokedByFlags)
+	}
+	if decision, err := f.st.Decision(ctx, opened.ID); err != nil || decision.RevokedAt.IsZero() ||
+		decision.RevokedBecause != strings.TrimPrefix(revokedByFlags, "решение отозвано: ") {
+		t.Errorf("Decision() = %+v, %v; want отказ владельца, снятый по свёртке", decision, err)
+	}
+	asked := f.step()
+	if asked.Stage != store.StageNeedsHuman || asked.Reason != opened.Reason+"; "+revokedByFlags {
+		t.Fatalf("Step() после отзыва = %+v; want то же ожидание с причиной отзыва в причине попытки", asked)
+	}
+	list := noticesOf(t, f)
+	if len(list) != 2 || list[0].State != store.NoticeResolved || list[1].State != store.NoticeOpen ||
+		list[1].ID == opened.ID || list[1].FlagsVersion != flagsNext || list[1].DefaultsVersion != defaultsNext ||
+		list[1].Question != opened.Question || list[1].Version != opened.Version {
+		t.Fatalf("обращения = %+v; want решённое обращение %d и новое открытое под свёрткой %s с тем же вопросом и версией",
+			list, opened.ID, flagsNext)
 	}
 }
 
