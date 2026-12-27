@@ -105,8 +105,17 @@ func gitOf(t *testing.T, dir string, args ...string) string {
 // GitHub with the issue 11 labeled by the initiator. The policy names the model of the roles and
 // the directory of the worktrees under the root of the test, so the config of the service names
 // neither. With reserve the task is reserved already, as a command reserve or an earlier poll
-// left it; otherwise the poll of the service reserves it.
+// left it; otherwise the poll of the service reserves it. No file of the defaults is written:
+// serviceFixtureWithDefaults does that before the service is built.
 func serviceFixtureOf(t *testing.T, edit func(content string) string, reserve bool) *serviceFixture {
+	t.Helper()
+	return serviceFixtureWithDefaults(t, edit, reserve, nil)
+}
+
+// serviceFixtureWithDefaults is serviceFixtureOf with the file of the defaults of the installation
+// written next to the database before the service is built: defaults names the content by the
+// root of the test; nil writes no file.
+func serviceFixtureWithDefaults(t *testing.T, edit func(content string) string, reserve bool, defaults func(root string) string) *serviceFixture {
 	t.Helper()
 	t.Setenv("GIT_ALLOW_PROTOCOL", "")
 	root := t.TempDir()
@@ -130,6 +139,11 @@ func serviceFixtureOf(t *testing.T, edit func(content string) string, reserve bo
 	policyPath := filepath.Join(root, "policy.json")
 	if err := os.WriteFile(policyPath, []byte(content), 0644); err != nil {
 		t.Fatal(err)
+	}
+	if defaults != nil {
+		if err := os.WriteFile(filepath.Join(root, "defaults.json"), []byte(defaults(root)), 0644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	dbPath := filepath.Join(root, "kilo-man.db")
 	st, err := store.Open(dbPath)
