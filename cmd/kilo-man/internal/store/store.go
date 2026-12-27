@@ -37,6 +37,11 @@ var ErrCallActive = errors.New("по попытке есть незавершё�
 // StateActive marks the one attempt that currently owns the task.
 const StateActive = "active"
 
+// StateSuperseded marks an attempt that ended without success and gave the task away to a new
+// attempt after an explicit new input (Reissue): it keeps its journal, calls, notices and pull
+// request, and owns the task no more.
+const StateSuperseded = "superseded"
+
 // States of one call of a role.
 const (
 	// CallActive means the process of the call is running and nobody has confirmed its end.
@@ -349,6 +354,61 @@ func (s *Store) Reserve(ctx context.Context, issue github.Issue, slotLimit int) 
 	if active > 0 {
 		return Reservation{}, fmt.Errorf("issue %s: %w", issue.IssueID, ErrAttemptActive)
 	}
+	return startAttempt(ctx, tx, task, now, slotLimit)
+}
+
+// Reissue reserves the task anew after its attempt ended without success, in one transaction as
+// Reserve does: the former attempt — former, the active attempt of the task, standing in the
+// stage unsuccessful — gets the state superseded, a new active attempt is created with the body
+// of the issue as read now, and the lowest free slot of the slotLimit is reserved for it. The
+// judgement that the new input is explicit is the caller's — the queue sees the label put on
+// the issue again after the attempt ended —; the store keeps the rule: an attempt that is not
+// the active one of the task or does not stand in unsuccessful owns the task still and is not
+// issued anew (ErrAttemptActive), and a busy slot changes nothing (ErrSlotBusy).
+func (s *Store) Reissue(ctx context.Context, issue github.Issue, slotLimit int, former int64) (Reservation, error) {
+	if slotLimit < 1 {
+		return Reservation{}, fmt.Errorf("%w: предел слотов должен быть положительным, получен %d", ErrInvalid, slotLimit)
+	}
+	if former < 1 {
+		return Reservation{}, fmt.Errorf("%w: идентификатор прежней попытки должен быть положительным, получен %d",
+			ErrInvalid, former)
+	}
+	if err := validate(issue); err != nil {
+		return Reservation{}, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Reservation{}, fmt.Errorf("повторная выдача: %w", err)
+	}
+	defer tx.Rollback()
+
+	now := now()
+	task, err := upsertTask(ctx, tx, issue, now)
+	if err != nil {
+		return Reservation{}, err
+	}
+	var id int64
+	var stage string
+	err = tx.QueryRowContext(ctx, `SELECT id, stage FROM attempts WHERE task_id = ? AND state = ?`, task.ID, StateActive).
+		Scan(&id, &stage)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return Reservation{}, fmt.Errorf("issue %s: %w", issue.IssueID, ErrAttemptActive)
+	case err != nil:
+		return Reservation{}, fmt.Errorf("повторная выдача задачи %d: %w", task.ID, err)
+	case id != former || stage != StageUnsuccessful:
+		return Reservation{}, fmt.Errorf("issue %s: %w", issue.IssueID, ErrAttemptActive)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE attempts SET state = ? WHERE id = ?`, StateSuperseded, id); err != nil {
+		return Reservation{}, fmt.Errorf("повторная выдача задачи %d: %w", task.ID, err)
+	}
+	return startAttempt(ctx, tx, task, now, slotLimit)
+}
+
+// startAttempt inserts the active attempt of the task with the body of the issue, reserves the
+// lowest free slot of the slotLimit for it and commits, inside tx. A busy slot inserts nothing
+// and leaves the transaction to the rollback of the caller.
+func startAttempt(ctx context.Context, tx *sql.Tx, task Task, now time.Time, slotLimit int) (Reservation, error) {
 	attempt, err := tx.ExecContext(ctx, `INSERT INTO attempts (task_id, state, created_at, stage, issue_body)
 		VALUES (?, ?, ?, ?, ?)`, task.ID, StateActive, formatTime(now), StageDeveloping, task.Body)
 	if err != nil {

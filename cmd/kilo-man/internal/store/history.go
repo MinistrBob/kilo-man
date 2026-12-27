@@ -475,6 +475,25 @@ func (s *Store) Events(ctx context.Context, attemptID int64) ([]Event, error) {
 	return events, nil
 }
 
+// AttemptEnded returns the time of the last entry of the journal of the attempt — for an attempt
+// that ended, the moment it ended, since nothing writes after it —, or ErrNotFound when the
+// attempt has no entry.
+func (s *Store) AttemptEnded(ctx context.Context, attemptID int64) (time.Time, error) {
+	var stamp string
+	if err := s.db.QueryRowContext(ctx, `SELECT created_at FROM events WHERE attempt_id = ? ORDER BY id DESC LIMIT 1`,
+		attemptID).Scan(&stamp); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return time.Time{}, fmt.Errorf("попытка %d: %w", attemptID, ErrNotFound)
+		}
+		return time.Time{}, fmt.Errorf("чтение журнала попытки %d: %w", attemptID, err)
+	}
+	ended, err := parseTime(stamp)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("чтение журнала попытки %d: %w", attemptID, err)
+	}
+	return ended, nil
+}
+
 // IssuedCalls returns how many distinct calls of the role the journal of the attempt names for
 // the stage. Two entries of one call, such as the issue of a rework and its result, count once;
 // the entry about the interruption of the call keeps the issue counted. A continuation of an
