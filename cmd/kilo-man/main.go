@@ -804,7 +804,10 @@ func named(flags *flag.FlagSet, name string) bool {
 // leadFlags are the parameters of the service that leads the tasks of a project: the policy of
 // the project keeps the trusted ones, and the flags that repeat the settings of the application
 // — the model, the method of the merge, the label, the directory of the worktrees and the pause —
-// follow the rule of the trusted arguments over their effective values in serveLead.
+// follow the rule of the trusted arguments over their effective values in serveLead. The service
+// acts by the effective values as it reads them anew before every round, so the flags are only
+// checked against them — except the model, which the config of the service keeps as the command
+// line named it: the stand-in for a run while no file names a model.
 type leadFlags struct {
 	project, worktrees, model, label, method string
 	slots, reworks                           int
@@ -944,7 +947,14 @@ func serveLead(ctx context.Context, db string, lead leadFlags, executor *executo
 		fmt.Fprintf(stderr, "Служба не запущена: ТП %s не зарегистрирован в этой базе или его политика не называет принятое ТЗ.\n", lead.project)
 		return 1
 	}
-	if err := (governed{model: &lead.model, method: &lead.method, label: &lead.label, worktrees: &lead.worktrees,
+	// The flags follow the rule over the effective values. The model is checked through a copy:
+	// the check fills the effective value into what the flag left out, as the commands need it,
+	// while the service acts by the values as it reads them anew before every round — so the
+	// config keeps the model of the command line alone, the one that stands in for a run while
+	// no file names a model, and a file that stops naming one stops the steps from the next
+	// round on.
+	model := lead.model
+	if err := (governed{model: &model, method: &lead.method, label: &lead.label, worktrees: &lead.worktrees,
 		interval: lead.pause}).take(settings); err != nil {
 		fmt.Fprintf(stderr, "Служба не запущена: %v.\n", err)
 		return 1

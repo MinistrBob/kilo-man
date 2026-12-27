@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -427,5 +428,125 @@ func TestTheLeadingServiceRechecksTheStopsEveryTenSecondsWhateverTheIntervalOfTh
 	}
 	if code := service.stop(t, cancel); code != 0 {
 		t.Errorf("coordinator --lead завершился с кодом %d; want 0 после отмены", code)
+	}
+}
+
+// openGitHub is a GitHub with no issue labeled and with the issue 11 open: the poll of the label
+// reserves nothing, and the step of the task of issue 11 goes on to the call of the role.
+func openGitHub(t *testing.T) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/example/tp/issues/11":
+			io.WriteString(w, `{"node_id":"I_kwD","number":11,"title":"Доработка в том же PR","body":"Тело",`+
+				`"html_url":"https://github.com/example/tp/issues/11","state":"open","user":{"login":"MinistrBob"}}`)
+		case r.Method == http.MethodGet:
+			io.WriteString(w, `[]`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"message":"Not Found"}`)
+		}
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv(githubAPIEnv, server.URL)
+}
+
+// recordingRoles is an executor of the roles that gives the task its worktree, records every
+// command it is asked to call and performs none: the call fails with the cause, so the attempt
+// stands where it stood and the next round asks again.
+type recordingRoles struct {
+	st    *store.Store
+	mu    sync.Mutex
+	calls []runner.Command
+}
+
+func (r *recordingRoles) Assign(ctx context.Context, taskID int64, path, branch string) (store.Workspace, error) {
+	if saved, err := r.st.Workspace(ctx, taskID); err == nil {
+		return saved, nil
+	}
+	return r.st.SetWorkspace(ctx, taskID, path, branch)
+}
+
+func (r *recordingRoles) Call(_ context.Context, _ int64, cmd runner.Command) (store.Call, error) {
+	r.mu.Lock()
+	r.calls = append(r.calls, cmd)
+	r.mu.Unlock()
+	return store.Call{}, errors.New("стенд: вызов роли не выполняется")
+}
+
+func (*recordingRoles) Recheck(_ context.Context, call store.Call) (store.Call, error) {
+	return call, nil
+}
+
+func (r *recordingRoles) asked() []runner.Command {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]runner.Command(nil), r.calls...)
+}
+
+// TestTheLeadingServiceStopsTheCallOfTheRoleWhenTheFileStopsNamingAModel covers change 003,
+// section 11.8, through the command: coordinator --lead without --model, the leading turned on
+// in the policy and the model named by the file of the defaults alone; the file deleted while
+// the service runs — the step that would call a role is not performed with the cause of the
+// missing model, the stand-in gets no call any more, and the attempt stands where it stood. The
+// config of the service keeps the model of the command line alone: the effective model the check
+// of the flags read from the file does not outlive the file.
+func TestTheLeadingServiceStopsTheCallOfTheRoleWhenTheFileStopsNamingAModel(t *testing.T) {
+	openGitHub(t)
+	root := t.TempDir()
+	// The pause of the rounds is 5 ms by the policy, so that the rounds follow each other quickly
+	// whatever happens to the file of the defaults.
+	db := reserveProject(t, root, leadingPolicy(`"agent": {"automation": true}, "interval": "5ms"`))
+	policyPath := filepath.Join(root, "policy.json")
+	// A task with an active attempt, as the poll of an earlier round left it.
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	reserved, err := st.Reserve(context.Background(), github.Issue{RepoID: "R_kgDOB", IssueID: "I_kwD", Number: 11,
+		Title: "Доработка в том же PR", Body: "Тело", URL: "https://github.com/example/tp/issues/11"}, 2)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	st.Close()
+	path := defaultsOf(t, db, `{"model": "provider/defaults"}`)
+	roles := &recordingRoles{}
+	former := buildCalls
+	buildCalls = func(opened *store.Store, _ runner.Containers, _ runner.ExecutorSpec, _ runner.Workspace, _ string, _ int, _ string) (dispatch.Roles, error) {
+		roles.st = opened
+		return roles, nil
+	}
+	t.Cleanup(func() { buildCalls = former })
+	ctx, cancel := context.WithCancel(context.Background())
+	service := startService(func(stderr *syncBuffer) int {
+		return serveLead(ctx, db, leadingFlags("", "", "", "", nil), &executorFlags{}, stderr)
+	})
+	// The model of the file reaches the call of the role.
+	step := fmt.Sprintf("задача %d: шаг не выполнен", reserved.Task.ID)
+	awaitText(t, service.stderr, step)
+	if calls := roles.asked(); len(calls) == 0 || calls[0].Model != "provider/defaults" {
+		t.Fatalf("вызовы двойника = %+v; want вызов роли с моделью provider/defaults из файла", calls)
+	}
+
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	missing := fmt.Sprintf("задача %d: шаг не выполнен, прежнее состояние сохранено: не задана модель ролей: назовите model в файле умолчаний ",
+		reserved.Task.ID) + path + " или в политике ТП " + policyPath
+	awaitText(t, service.stderr, missing)
+	asked := len(roles.asked())
+	awaitLines(t, service.stderr, missing, 3)
+	if got := len(roles.asked()); got != asked {
+		t.Errorf("вызовов у двойника после удаления файла %d, было %d; want ни одного нового", got, asked)
+	}
+	if code := service.stop(t, cancel); code != 0 {
+		t.Errorf("coordinator --lead завершился с кодом %d; want 0 после отмены", code)
+	}
+	if st, err = store.Open(db); err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	defer st.Close()
+	if attempt, err := st.ActiveAttempt(context.Background(), reserved.Task.ID); err != nil || attempt.Stage != store.StageDeveloping {
+		t.Errorf("попытка = %+v, %v; want стоит в %s", attempt, err, store.StageDeveloping)
 	}
 }
