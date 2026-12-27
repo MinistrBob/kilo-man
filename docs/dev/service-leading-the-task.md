@@ -192,7 +192,8 @@ exit status 128 (fatal: cannot change to '/work/tp': No such file or directory)�
     сервис `leader` и только для чтения: перед каждым опросом метки `queue.prepare` сверяет
     принятое ТЗ по `spec.repo` политики git-ом в контейнере службы — `projectspec.Check` читает
     (`rev-parse`, `ls-tree`, `cat-file`), рабочие копии готовит и меняет исполнитель. Монтирование
-    закреплено тестом `docker compose config` (`deploy_test.go`). Оба сервиса могут работать на одной
+    закреплено тестом `docker compose config` (`deploy_test.go`), чтение по клону без права на
+    запись — подтестом `read-only clone` теста `TestCheckSpec` (`main_test.go`). Оба сервиса могут работать на одной
     базе: сверку остановков они выполняют одинаково, шаги задач ведёт только `leader`.
 12. **Вызов передаётся исполнителю, шаг не ждёт конца** (issue #157). `runner.Calls.Call` в
     контейнерном режиме ждёт конца вызова — до таймаута команды, — поэтому служба, ведущая шаги
@@ -264,4 +265,5 @@ M4-07.
 неизвестная остановка, FAIL на A → исправление B → squash M, рестарт между мержем и
 подтверждением); `dispatch/branch_test.go`; `dispatch/admission_hold_test.go`; `web/approval_test.go`;
 `cmd/kilo-man/deploy_test.go` (`TestComposeGivesTheLeadingServiceTheCloneOfTheProject`);
-`cmd/kilo-man/main_test.go` (`TestCommandsRefuseTheStepAnotherProcessHolds`, `TestUsageListsEveryCommand`).
+`cmd/kilo-man/main_test.go` (`TestCheckSpec` — подтест `read-only clone`,
+`TestCommandsRefuseTheStepAnotherProcessHolds`, `TestUsageListsEveryCommand`).
