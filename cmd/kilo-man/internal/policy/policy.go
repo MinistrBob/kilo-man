@@ -368,6 +368,30 @@ func (p Policy) WaitsForTheHuman(flag string) bool {
 	return true
 }
 
+// FlagsVersion is the fold of the effective flags of the target project — human.* and agent.* —
+// (change 003, section 7.3): the SHA-256 of the canonical JSON record of the two objects with
+// the values that act, every flag of HumanFlags and of AgentKeys by its effective value. A
+// notice of the wait for a human decision stores the fold with the versions, and a repeated
+// call, and the check of a decision before the action it allows, compare the folds: the same
+// fold means the question stands as it was asked, whatever else the file of the defaults or the
+// policy says — the version of the defaults alone decides nothing. The record is canonical —
+// encoding/json writes the keys of every object in order —, so one set of effective values has
+// one fold in every run of every version of the program; a change of the record would take back
+// the decisions and replace the notices stored before it.
+func (p Policy) FlagsVersion() string {
+	human := make(map[string]bool, len(HumanFlags))
+	for _, flag := range HumanFlags {
+		human[flag] = p.WaitsForTheHuman(flag)
+	}
+	agent := make(map[string]bool, len(AgentKeys))
+	for _, flag := range AgentKeys {
+		agent[flag] = p.Agent[flag]
+	}
+	// A map of strings and booleans is always written; the fold of nothing is not a value.
+	record, _ := json.Marshal(map[string]map[string]bool{"human": human, "agent": agent})
+	return versionOf(record)
+}
+
 // SameSet reports whether both lists name the same values: the spaces and the trailing slash
 // of every value are dropped, empty values and repetitions are ignored, the order does not
 // matter. Two empty lists are the same set.

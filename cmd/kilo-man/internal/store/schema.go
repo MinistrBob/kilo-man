@@ -25,7 +25,9 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 // version 4 keeps the repeats of an action of an attempt that failed because GitHub was
 // unavailable; version 5 gives a notice the cause of the answer that was not taken; version 6
 // keeps the closing of the issue of an attempt after its result was confirmed; version 7 keeps
-// the exclusive right of one process of the coordinator to act on an attempt.
+// the exclusive right of one process of the coordinator to act on an attempt; version 8 gives
+// the notices and the decisions the version of the defaults of the installation and the fold of
+// the effective flags of the project the question was asked and the answer was given under.
 var migrations = []struct {
 	version int
 	apply   func(tx *sql.Tx) error
@@ -67,6 +69,28 @@ var migrations = []struct {
 	{version: 7, apply: func(tx *sql.Tx) error {
 		_, err := tx.Exec(stepSchema)
 		return err
+	}},
+	{version: 8, apply: func(tx *sql.Tx) error {
+		// Every column is added only where it is missing, as in version 5. The empty value is
+		// the record of a former version of the program, which knew neither the version of the
+		// defaults nor the fold of the flags; the former image keeps writing the tables — it
+		// names the columns it knows, and the new ones take their default.
+		for _, table := range []string{"notices", "decisions"} {
+			for _, column := range []string{"defaults_version", "flags_version"} {
+				var present int
+				if err := tx.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name = ?`, table, column).
+					Scan(&present); err != nil {
+					return err
+				}
+				if present > 0 {
+					continue
+				}
+				if _, err := tx.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s TEXT NOT NULL DEFAULT ''", table, column)); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	}},
 }
 
