@@ -22,8 +22,10 @@ import (
 var labeledAt = time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
 
 // servicePolicy is the policy of the registered project of the service tests, with the two keys
-// of the assignment, the owner who decides for the project and the key that turns the leading of
-// the tasks over to the service.
+// of the assignment, the owner who decides for the project, the key that turns the leading of
+// the tasks over to the service, and the model of the roles and the directory of the worktrees
+// the service takes from their effective values: the first %s is that directory, the second the
+// clone of the spec and the third the commit accepted.
 const servicePolicy = `{
 	"repo": "example/tp",
 	"branches": {"working": "origin/develop", "release": "main"},
@@ -33,6 +35,8 @@ const servicePolicy = `{
 	"initiators": ["MinistrBob"],
 	"agent": {"automation": true},
 	"owner": "MinistrBob",
+	"model": "provider/model",
+	"worktrees": "%s",
 	"spec": {"repo": "%s", "path": "docs/spec.md", "ref": "accepted", "accepted": "%s"}
 }`
 
@@ -40,6 +44,11 @@ const servicePolicy = `{
 // human.close_issue are off, as a project that wants no approval of the owner sets them.
 func autoPolicy(content string) string {
 	return strings.Replace(content, `"owner"`, `"human": {"pr": false, "close_issue": false}, "owner"`, 1)
+}
+
+// squashPolicy makes the project merge by squash: the key merge_method of its policy.
+func squashPolicy(content string) string {
+	return strings.Replace(content, `"owner"`, `"merge_method": "squash", "owner"`, 1)
 }
 
 // serviceGitHub is the fake GitHub of the dispatcher with what the poll of the label asks: the
@@ -66,13 +75,15 @@ func (s *serviceGitHub) BlockedBy(context.Context, string, int) ([]github.Issue,
 }
 
 // serviceFixture is the registered project with its local clone of the spec, the database of the
-// coordinator, the fakes of GitHub and of the executor, and the service over them.
+// coordinator, the fakes of GitHub and of the executor, and the service over them. worktrees is
+// the directory of the worktrees the policy of the project names.
 type serviceFixture struct {
 	*fixture
-	svc      *Service
-	gh       *serviceGitHub
-	cfg      ServiceConfig
-	accepted string // the commit of the accepted spec
+	svc       *Service
+	gh        *serviceGitHub
+	cfg       ServiceConfig
+	worktrees string // the directory of the worktrees of the policy
+	accepted  string // the commit of the accepted spec
 }
 
 // gitOf runs Git in dir with the identity of the tests and returns its output.
@@ -91,8 +102,10 @@ func gitOf(t *testing.T, dir string, args ...string) string {
 
 // serviceFixtureOf prepares the registered project: a local clone whose spec was accepted, the
 // policy built from servicePolicy by edit, the registration in the database, and the fake of
-// GitHub with the issue 11 labeled by the initiator. With reserve the task is reserved already,
-// as a command reserve or an earlier poll left it; otherwise the poll of the service reserves it.
+// GitHub with the issue 11 labeled by the initiator. The policy names the model of the roles and
+// the directory of the worktrees under the root of the test, so the config of the service names
+// neither. With reserve the task is reserved already, as a command reserve or an earlier poll
+// left it; otherwise the poll of the service reserves it.
 func serviceFixtureOf(t *testing.T, edit func(content string) string, reserve bool) *serviceFixture {
 	t.Helper()
 	t.Setenv("GIT_ALLOW_PROTOCOL", "")
@@ -109,7 +122,8 @@ func serviceFixtureOf(t *testing.T, edit func(content string) string, reserve bo
 	gitOf(t, clone, "commit", "--quiet", "-m", "accepted spec")
 	gitOf(t, clone, "branch", "accepted")
 	accepted := gitOf(t, clone, "rev-parse", "HEAD")
-	content := fmt.Sprintf(servicePolicy, clone, accepted)
+	worktrees := filepath.Join(root, "worktrees")
+	content := fmt.Sprintf(servicePolicy, worktrees, clone, accepted)
 	if edit != nil {
 		content = edit(content)
 	}
@@ -140,13 +154,12 @@ func serviceFixtureOf(t *testing.T, edit func(content string) string, reserve bo
 	inner.issueLabels = []string{queue.DefaultLabel}
 	remote := &serviceGitHub{fakeGitHub: inner}
 	remote.listed = []github.Issue{{RepoID: "R_kgDOB", IssueID: "I_kwD", Number: 11}}
-	s := &serviceFixture{}
+	s := &serviceFixture{worktrees: worktrees}
 	s.fixture = &fixture{t: t, st: st, dbPath: dbPath, roles: &fakeRoles{st: st, dir: t.TempDir()}}
 	s.gh = remote
 	// The helpers of the fixture read and change the same fake GitHub through fixture.gh.
 	s.fixture.gh = inner
-	s.cfg = ServiceConfig{Project: "example/tp", Slots: 2, Model: "provider/model", Timeout: time.Minute}
-	s.cfg.Worktrees, s.cfg.MergeMethod = filepath.Join(root, "worktrees"), github.MergeCommit
+	s.cfg = ServiceConfig{Project: "example/tp", Slots: 2, Timeout: time.Minute}
 	s.cfg.Lease = StepLease{Owner: "service", Term: time.Minute}
 	s.accepted = accepted
 	s.gh.trace, s.roles.trace = &s.trace, &s.trace
@@ -261,7 +274,7 @@ func TestTheServiceLeadsATaskFromTheReserveToTheConfirmedResult(t *testing.T) {
 		t.Fatalf("вызовы = %+v, назначения = %q; want один вызов developer в одном worktree", f.roles.commands, f.roles.assigned)
 	}
 	first := f.roles.commands[0]
-	if first.Worktree != filepath.Join(s.cfg.Worktrees, "issue-11") || first.Branch != "feature/11-issue" ||
+	if first.Worktree != filepath.Join(s.worktrees, "issue-11") || first.Branch != "feature/11-issue" ||
 		!strings.Contains(first.Message, "https://github.com/example/tp/blob/"+s.accepted+"/docs/spec.md") {
 		t.Errorf("команда: worktree %q, ветка %q, ТЗ в задании %t; want worktree службы issue-11 на feature/11-issue со ссылкой на принятое ТЗ",
 			first.Worktree, first.Branch, strings.Contains(first.Message, s.accepted))
@@ -367,7 +380,7 @@ func TestTheServiceStartsOnWhatItDidNotFinish(t *testing.T) {
 		f.openPull(headA)
 		ctx := context.Background()
 		// The dead process had assigned the worktree of the task and started the developer there.
-		if _, err := s.st.SetWorkspace(ctx, s.task.ID, filepath.Join(s.cfg.Worktrees, "issue-11"), "feature/11-issue"); err != nil {
+		if _, err := s.st.SetWorkspace(ctx, s.task.ID, filepath.Join(s.worktrees, "issue-11"), "feature/11-issue"); err != nil {
 			t.Fatalf("SetWorkspace() error = %v", err)
 		}
 		attempt := s.attempt
