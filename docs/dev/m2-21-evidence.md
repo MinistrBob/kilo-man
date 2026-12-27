@@ -198,7 +198,13 @@ EXIT=0
 ```
 
 ### `08-worktrees.txt`
+```text
+## 2026-12-27T22:29:54Z критерий 6 (worktrees): в политике ТП worktrees: /work/wt-003
+код 0; worktrees: {'value': '/work/wt-003', 'source': 'policy'} human.pr: {'value': False, 'source': 'policy'}
 
+## 2026-12-27T22:35:01Z рабочая копия задачи #194 (M2-38), выданной после правки политики:
+/work/wt-003/issue-194
+/work/wt-003/issue-194  385501a [feature/194-issue]
 ```text
 ## 2026-12-27T22:29:54Z критерий 6 (worktrees): в политике ТП worktrees: /work/wt-003
 код 0; worktrees: {'value': '/work/wt-003', 'source': 'policy'} human.pr: {'value': False, 'source': 'policy'}
