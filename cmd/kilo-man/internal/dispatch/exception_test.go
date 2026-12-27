@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/notice"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/policy"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/runner"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
@@ -920,6 +921,80 @@ func TestTheDecisionOfTheCoordinatorNamesTheFileTheFlagComesFrom(t *testing.T) {
 	g.setCI(mergeM, notStarted)
 	if merged := g.merge(); merged.Stage != store.StageTargetCI || merged.Merge != mergeM {
 		t.Errorf("Merge() после выключения флага = %+v; want мерж по правилу политики", merged)
+	}
+}
+
+// TestAnAutomaticMergeAndClosingNameTheDecisionInTheirReason covers the first row of the table of
+// the contract of change 003, section 4, by the decision of the owner: when the policy of the
+// project turns human.pr off, the merge step merges by its rule and the reason of the attempt
+// — the result of the step and the journal — names the decision of the coordinator with the file
+// the flag comes from. The same for the closing of the issue by human.close_issue off. Without
+// the flag off — the merge after the approval of the owner, or no policy at all — the reason
+// names no decision.
+func TestAnAutomaticMergeAndClosingNameTheDecisionInTheirReason(t *testing.T) {
+	const defaultsVersion = "defaults-7"
+	for _, tc := range []struct {
+		name   string
+		source policy.Source
+		named  string
+	}{
+		{name: "the defaults of the installation", source: policy.SourceDefaults, named: " (умолчания " + defaultsVersion + ")"},
+		{name: "the policy of the project", source: policy.SourcePolicy, named: " (политика " + policyVersion + ")"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, 0)
+			f.config.Exception = &Exception{Human: true, AutoMerge: true, Version: policyVersion, Deciders: theOwner,
+				DefaultsVersion: defaultsVersion, From: map[string]policy.Source{PRKind: tc.source, CloseKind: tc.source}}
+			f.rebuild()
+			f.reviewedOn(headB, commentB, fixedOnB)
+			f.setCI(mergeM, notStarted)
+			merged := f.merge()
+			decision := "; решение КМ: human.pr = false" + tc.named
+			if merged.Stage != store.StageTargetCI || !strings.HasSuffix(merged.Reason, decision) || len(f.gh.merges) != 1 {
+				t.Fatalf("Merge() = %+v, запросы %+v; want мерж по правилу КМ с причиной, кончающейся %q", merged, f.gh.merges, decision)
+			}
+			f.expectStage(store.StageTargetCI, headB, decision)
+			if last := lastEvent(t, f); last.Stage != store.StageTargetCI || !strings.HasSuffix(last.Reason, decision) {
+				t.Errorf("последняя запись журнала = %+v; want ожидание CI с решением КМ %q", last, decision)
+			}
+		})
+	}
+	// human.close_issue выключен: подтверждённый результат ведёт к закрытию issue КМ, и причина
+	// стадии closing называет решение с источником.
+	const closingDecision = "; решение КМ: human.close_issue = false (умолчания " + defaultsVersion + ")"
+	f := newFixture(t, 0)
+	f.config.Exception = &Exception{Human: true, AutoMerge: true, AutoClose: true, Version: policyVersion, Deciders: theOwner,
+		DefaultsVersion: defaultsVersion, From: map[string]policy.Source{CloseKind: policy.SourceDefaults}}
+	f.rebuild()
+	f.merged()
+	delete(f.gh.ci, mergeM)
+	if done := f.merge(); done.Stage != store.StageDone || len(f.gh.closes) != 1 {
+		t.Fatalf("Merge() после успеха CI = %+v, запросы закрытия %d; want закрытие issue КМ", done, len(f.gh.closes))
+	}
+	found := false
+	for _, entry := range events(t, f) {
+		if entry.Stage == store.StageClosing && strings.HasSuffix(entry.Reason, closingDecision) {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("журнал = %+v; want запись о стадии closing с решением КМ %q", events(t, f), closingDecision)
+	}
+
+	// Флаг включён — мерж после одобрения владельца: причина ожидания CI без решения КМ.
+	g := newFixture(t, 0)
+	g.approvalPolicy(false, false)
+	if reviewed := g.reviewedOn(headB, commentB, fixedOnB); reviewed.Stage != store.StageReviewed {
+		t.Fatalf("Step() = %+v; want reviewed на %s", reviewed, headB)
+	}
+	_, open := g.asksFor(PRKind)
+	g.answered(open, notice.ActionApprove, headB, "MinistrBob")
+	if decided := g.step(); decided.Stage != store.StageReviewed {
+		t.Fatalf("Step() с одобрением = %+v; want reviewed", decided)
+	}
+	g.setCI(mergeM, notStarted)
+	if merged := g.merge(); merged.Stage != store.StageTargetCI || strings.Contains(merged.Reason, CoordinatorDecision) {
+		t.Errorf("Merge() после одобрения = %+v; want ожидание CI без решения КМ: мерж решил владелец", merged)
 	}
 }
 

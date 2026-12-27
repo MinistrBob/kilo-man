@@ -421,7 +421,9 @@ func TestMergeTakesTheMethodFromTheEffectiveValueOfTheProject(t *testing.T) {
 	// cause is the cause of the refusal, with {policy} and {defaults} standing for the paths of
 	// the two files: the one the effective value comes in is named; for the value built into the
 	// program the cause names both files the project can set it in. value is the effective value
-	// named in the cause or sent to GitHub; squash when the table leaves it out.
+	// named in the cause or sent to GitHub; squash when the table leaves it out. by names the file
+	// human.pr is off in for a merge: the reason of the attempt names the decision of the
+	// coordinator with that file and its version.
 	for _, tc := range []struct {
 		name     string
 		policy   string
@@ -430,10 +432,11 @@ func TestMergeTakesTheMethodFromTheEffectiveValueOfTheProject(t *testing.T) {
 		stage    string
 		cause    string
 		value    string
+		by       string
 	}{
-		{name: "the flag left out takes the effective value", defaults: defaults, stage: store.StageTargetCI},
+		{name: "the flag left out takes the effective value", defaults: defaults, stage: store.StageTargetCI, by: "defaults"},
 		{name: "the flag naming the effective value is taken", defaults: defaults,
-			flags: []string{"--merge-method", "squash"}, stage: store.StageTargetCI},
+			flags: []string{"--merge-method", "squash"}, stage: store.StageTargetCI, by: "defaults"},
 		{name: "the flag naming another value than the defaults refuses the command", defaults: defaults,
 			flags: []string{"--merge-method", "merge"}, value: "squash",
 			cause: `аргумент --merge-method "merge" расходится с умолчаниями установки для ТП example/tp: в файле умолчаний {defaults} задано "squash"`},
@@ -444,12 +447,15 @@ func TestMergeTakesTheMethodFromTheEffectiveValueOfTheProject(t *testing.T) {
 			value: "merge",
 			cause: `аргумент --merge-method "squash" расходится с действующим для ТП example/tp значением "merge", вшитым в программу: назовите merge_method в политике {policy} или в файле умолчаний {defaults}`},
 		{name: "the built-in value merges without the flag", defaults: `{"human": {"pr": false}}`, value: "merge",
-			stage: store.StageTargetCI},
+			stage: store.StageTargetCI, by: "defaults"},
+		{name: "the policy alone turns the flag off and names the method",
+			policy: `,"merge_method": "squash", "human": {"pr": false}`, stage: store.StageTargetCI, by: "policy"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
-			db, task, policyPath := registeredProject(t, root, withPolicy(`"reviewer": "reviewer-bot"`,
-				`"reviewer": "reviewer-bot", "owner": "MinistrBob"`+tc.policy))
+			content := withPolicy(`"reviewer": "reviewer-bot"`,
+				`"reviewer": "reviewer-bot", "owner": "MinistrBob"`+tc.policy)
+			db, task, policyPath := registeredProject(t, root, content)
 			db, task = reviewedTask(t, db, task)
 			defaultsPath := policy.DefaultsPath(db)
 			if tc.defaults != "" {
@@ -489,6 +495,17 @@ func TestMergeTakesTheMethodFromTheEffectiveValueOfTheProject(t *testing.T) {
 			}
 			if result.Admission == nil || !result.Admission.Admitted {
 				t.Errorf("merge(%q): допуск = %+v; want выполнен без одобрения владельца: human.pr = false", tc.flags, result.Admission)
+			}
+			// The first row of the table of the contract: the reason of the attempt names the
+			// decision of the coordinator with the file the flag comes from and its version.
+			version := sha256Of(tc.defaults)
+			if tc.by == "policy" {
+				version = sha256Of(content)
+			}
+			if decision := "; решение КМ: human.pr = false (" + map[string]string{"defaults": "умолчания", "policy": "политика"}[tc.by] +
+				" " + version + ")"; !strings.Contains(result.Reason, decision) ||
+				!strings.Contains(attemptOf(t, db, task).Reason, decision) {
+				t.Errorf("merge(%q): причина = %q; want с решением КМ %q", tc.flags, result.Reason, decision)
 			}
 			if after := attemptOf(t, db, task); after.Stage != store.StageTargetCI || after.MergeSHA != policyMerge {
 				t.Errorf("попытка после мержа = %+v; want %s с коммитом мержа %s", after, store.StageTargetCI, policyMerge)

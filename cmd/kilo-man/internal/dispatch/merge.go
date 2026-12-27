@@ -251,10 +251,13 @@ func (d *Dispatcher) mergePull(ctx context.Context, attempt store.Attempt) (Merg
 }
 
 // merged saves the commit of the merge with the stage target-ci and observes the checks of the
-// push to the working branch on it, so one step merges and starts the wait.
+// push to the working branch on it, so one step merges and starts the wait. When the policy of
+// the project turns human.pr off, the coordinator merged by its rule, and the reason names the
+// decision with the file the flag comes from — as change 003, section 4, says of the first row.
 func (d *Dispatcher) merged(ctx context.Context, attempt store.Attempt, pull store.PullRequest, merge string,
 	decision *Decision) (MergeResult, error) {
-	reason := fmt.Sprintf("%s%s на %s: PR #%d слит с HEAD %s", TargetCIWait, d.config.Base, merge, pull.Number, attempt.SHA)
+	reason := fmt.Sprintf("%s%s на %s: PR #%d слит с HEAD %s", TargetCIWait, d.config.Base, merge, pull.Number, attempt.SHA) +
+		d.mergeDecision()
 	if _, err := d.store.Merged(ctx, attempt.ID, merge, store.StageTargetCI, reason, attempt.SHA); err != nil {
 		return MergeResult{}, err
 	}
@@ -350,6 +353,17 @@ func (d *Dispatcher) targetCI(ctx context.Context, attempt store.Attempt, decisi
 		}
 	}
 	done.Reason = fmt.Sprintf("%s%s на %s: обязательный CI идёт, ещё не запущен или отменён: %s",
-		TargetCIWait, d.config.Base, attempt.MergeSHA, strings.Join(open, "; "))
+		TargetCIWait, d.config.Base, attempt.MergeSHA, strings.Join(open, "; ")) + d.mergeDecision()
 	return done, nil
+}
+
+// mergeDecision is the tail of the reason of an attempt the coordinator merged by the rule of
+// the policy — human.pr is off —: the decision with the file the flag comes from. Empty when the
+// owner approved the merge or when there is no policy, as in M1: then the coordinator decided
+// nothing about the merge.
+func (d *Dispatcher) mergeDecision() string {
+	if d.config.Exception == nil || !d.config.Exception.AutoMerge {
+		return ""
+	}
+	return d.config.Exception.DecidedBy(policy.FlagPR)
 }
