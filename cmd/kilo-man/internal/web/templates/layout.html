@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="{{.Layout.Refresh}}">
+<title>{{.Layout.Title}}</title>
+<link rel="stylesheet" href="/assets/panel.css">
+</head>
+<body>
+<div class="layout">
+<nav aria-label="Навигация">
+<p class="brand">kilo-man</p>
+<ul>
+{{- template "item" .Layout.Nav.Tasks}}
+</ul>
+<p class="nav-caption">Стадии</p>
+<ul>
+{{- range .Layout.Nav.Stages}}
+{{- template "item" .}}
+{{- end}}
+</ul>
+<p class="nav-caption">Вехи</p>
+<ul>
+{{- range .Layout.Nav.Milestones}}
+{{- template "item" .}}
+{{- end}}
+</ul>
+</nav>
+<main>
+{{- if .Layout.Crumbs}}
+<nav aria-label="Хлебные крошки">
+<p>{{range $index, $crumb := .Layout.Crumbs}}{{if $index}} › {{end}}{{if .URL}}<a href="{{.URL}}">{{.Label}}</a>{{else}}<span class="current">{{.Label}}</span>{{end}}{{end}}</p>
+</nav>
+{{- end}}
+{{template "content" .}}
+</main>
+</div>
+</body>
+</html>
+{{- define "item"}}
+<li><a href="{{.URL}}"{{if .Active}} aria-current="page"{{end}}>{{.Label}}{{if .Counted}}<span class="count">{{.Count}}</span>{{end}}</a></li>
+{{- end}}

@@ -91,6 +91,23 @@ type TaskRow struct {
 	PullURL   string
 }
 
+// StageCount is the counter of one item of the navigation by stage: the stage and the number
+// of the tasks that open by the link of the item.
+type StageCount struct {
+	Stage string
+	Count int
+}
+
+// Nav is the counters of the items of the navigation panel. Tasks is the number of all the
+// tasks of the database. Stages holds one counter for every item of the stage filter, in its
+// order: the tasks of the stage that open by the link of the item — in the milestone of the
+// filter when it names one, in all the milestones otherwise. A task on a stage no item names
+// is in Tasks and in no counter; an item without tasks keeps the zero.
+type Nav struct {
+	Tasks  int
+	Stages []StageCount
+}
+
 // Pull is the pull request of the attempt with the HEAD GitHub reported last.
 type Pull struct {
 	Number     int
@@ -214,6 +231,7 @@ type Overview struct {
 	Runs       []Run
 	Filter     Filter
 	Tasks      []TaskRow
+	Nav        Nav
 }
 
 // Reader reads the stored state of the coordinator for the owner through the source, on
@@ -249,7 +267,10 @@ func (r *Reader) Overview(ctx context.Context, filter Filter) (Overview, error) 
 
 func (r *Reader) overview(ctx context.Context, st *store.Store, filter Filter) (Overview, error) {
 	overview := Overview{Filter: filter, Slots: Slots{Limit: r.slotLimit}, Milestones: []string{},
-		Runs: []Run{}, Tasks: []TaskRow{}}
+		Runs: []Run{}, Tasks: []TaskRow{}, Nav: Nav{Stages: []StageCount{}}}
+	for _, stage := range stages {
+		overview.Nav.Stages = append(overview.Nav.Stages, StageCount{Stage: stage})
+	}
 	var err error
 	if overview.Sync, err = r.sync(ctx, st); err != nil {
 		return Overview{}, err
@@ -279,6 +300,15 @@ func (r *Reader) overview(ctx context.Context, st *store.Store, filter Filter) (
 			overview.Milestones = append(overview.Milestones, row.Milestone)
 			if newest.IsZero() || row.ChangedAt.After(newest) {
 				overview.Milestone, newest = row.Milestone, row.ChangedAt
+			}
+		}
+		// The counters of the navigation come from the same rows as the list: every task is in
+		// the number of «Задачи», and a task is in the counter of an item of a stage when the
+		// link of the item opens the list with it.
+		overview.Nav.Tasks++
+		for i, stage := range stages {
+			if matches(Filter{Milestone: filter.Milestone, Stage: stage}, row) {
+				overview.Nav.Stages[i].Count++
 			}
 		}
 		if matches(filter, row) {
@@ -311,6 +341,22 @@ func (r *Reader) Card(ctx context.Context, taskID int64) (Card, error) {
 		return err
 	})
 	return card, err
+}
+
+// CardWithOverview returns the card of the task together with the overview of the project,
+// both read through one connection: the layout of the card page carries the panel of the
+// navigation, whose counters the overview counts over all the tasks.
+func (r *Reader) CardWithOverview(ctx context.Context, taskID int64) (Card, Overview, error) {
+	var card Card
+	var overview Overview
+	err := r.source.read(func(st *store.Store) (err error) {
+		if card, err = r.card(ctx, st, taskID); err != nil {
+			return err
+		}
+		overview, err = r.overview(ctx, st, Filter{})
+		return err
+	})
+	return card, overview, err
 }
 
 func (r *Reader) card(ctx context.Context, st *store.Store, taskID int64) (Card, error) {

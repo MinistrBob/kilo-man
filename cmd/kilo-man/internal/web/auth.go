@@ -60,7 +60,7 @@ func (a *Auth) wrap(next http.Handler) http.Handler {
 		header.Set("Cache-Control", "no-store")
 		header.Set("X-Content-Type-Options", "nosniff")
 		header.Set("Referrer-Policy", "no-referrer")
-		header.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
+		header.Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 		if !a.allows(r) {
 			header.Set("WWW-Authenticate", `Basic realm="kilo-man", charset="UTF-8"`)
 			http.Error(w, "Требуется вход владельца", http.StatusUnauthorized)
