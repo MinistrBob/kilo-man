@@ -39,6 +39,7 @@ Developer указывает новую заметку в описании св�
 - [notice-after-policy-change.md](notice-after-policy-change.md) — смена политики не делает обращение нерешаемым: без ответа оно переиздаётся под действующей версией, а решение прежней версии снимается правилом 003 и спрашивается заново.
 - [panel-entry-and-readonly-store.md](panel-entry-and-readonly-store.md) — панель открывает базу на каждый запрос.
 - [reissue-by-label-after-unsuccessful.md](reissue-by-label-after-unsuccessful.md) — метка `status:ready`, поставленная снова после конца попытки без успеха, выдаёт задачу снова: `store.Reissue`, `queue.putAgain`.
+- [readonly-command-leaves-wal-files.md](readonly-command-leaves-wal-files.md) — команда только чтения оставляет у базы файлы `-wal` и `-shm`: «база не изменилась» — главный файл, а не снимок каталога.
 - [ready-label-poll.md](ready-label-poll.md) — правка тела issue после метки и сверка чтения перед резервом.
 - [recover-after-restart.md](recover-after-restart.md) — сверка остановок и прерванные вызовы.
 - [remark-outcome-by-stored-records.md](remark-outcome-by-stored-records.md) — исход замечаний по сохранённым записям.
