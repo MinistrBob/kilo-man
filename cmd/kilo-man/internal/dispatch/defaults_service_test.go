@@ -182,9 +182,12 @@ func TestTheServiceWritesAboutTheDefaultsWhenTheirVersionChanges(t *testing.T) {
 	ctx := context.Background()
 	path := policy.DefaultsPath(s.dbPath)
 	absent := "умолчания: файл " + path + " отсутствует, действуют вшитые значения"
+	// Without a file, a flag and a variable the pause of the rounds is the interval built in — 30 s,
+	// as change 003 says —, and the file of 45 s below changes it from the next round on.
 	round, err := s.svc.Round(ctx)
-	if err != nil || round.Defaults != absent {
-		t.Fatalf("первый раунд = %q, %v; want строка о файле без файла: %q", round.Defaults, err, absent)
+	if err != nil || round.Defaults != absent || round.Pause != 30*time.Second {
+		t.Fatalf("первый раунд = %q, пауза %s, %v; want строка о файле без файла: %q и пауза 30s", round.Defaults,
+			round.Pause, err, absent)
 	}
 	if round, err = s.svc.Round(ctx); err != nil || round.Defaults != "" {
 		t.Fatalf("раунд без смены версии = %q, %v; want без строки об умолчаниях", round.Defaults, err)
