@@ -62,10 +62,10 @@ type Exception struct {
 	AutoUpdate bool
 	// Gates are the changes of the gates the policy lists for AutoGates.
 	Gates []string
-	// Version is the version of the policy that stands now: an open notice of another version
-	// is issued anew under it (reissue), and a decision is not taken back because the version
-	// changed. Deciders says whose answer decides for the project. The policy of the project
-	// satisfies it.
+	// Version is the version of the policy the decisions are checked against: a decision taken
+	// under another version is taken back before it acts, and an open notice of another version
+	// is issued anew under it (reissue) while nobody answered. Deciders says whose answer
+	// decides for the project. The policy of the project satisfies it.
 	Version  string
 	Deciders notice.Deciders
 }
@@ -399,11 +399,11 @@ func (d *Dispatcher) unanswered(ctx context.Context, saved Result, latest store.
 // and the discussion — is stored with its own identifier and its delivery event under the
 // current version of the policy; the cause names that version where it named the former one.
 // The answer of the owner names the new identifier; an answer by the former one decides
-// nothing. The discussion is read for the former notice before the notice comes here, so an
-// answer the owner wrote before is executed (decided, decidedApproval): a decision is not
-// taken back because the policy changed alone (notice.Recheck). A notice that is not open, or
-// that stands under the version of the policy that stands now, is returned with false and
-// nothing is stored.
+// nothing. The discussion is read for the former notice before the notice comes here: an answer
+// the owner wrote before is taken and checked by the rule of the policy (notice.Recheck) — a
+// decision under another version of the policy is taken back and asked anew —, and only without
+// an answer is the notice issued anew. A notice that is not open, or that stands under the
+// version of the policy that stands now, is returned with false and nothing is stored.
 func (d *Dispatcher) reissue(ctx context.Context, latest store.Notice) (store.Notice, bool, error) {
 	if latest.State != store.NoticeOpen || latest.PolicyVersion == d.config.Exception.Version {
 		return store.Notice{}, false, nil
@@ -424,15 +424,15 @@ func reissuedCause(latest, reissued store.Notice) string {
 }
 
 // decided applies the decision of the owner to the attempt whose exception it answers. Before
-// anything follows, the decision is checked again against the object: a decision on another
-// version of the object was taken back and decides nothing, and the next step asks anew. The
-// label of the wait leaves the issue first — while it stands, the attempt waits —: the refusal
-// ends the attempt without success, and the approval returns the attempt to the stage the wait
-// began in with one step past the limit that stopped it (store.Decided): a new budget is granted
-// by an explicit decision alone. A wait for a pull request returns to the developer instead: a
-// wait that ran out is not waited for again.
+// anything follows, the decision is checked again against the policy and the object: a decision
+// taken back decides nothing, and the next step asks anew under the version of the policy that
+// stands now. The label of the wait leaves the issue first — while it stands, the attempt waits
+// —: the refusal ends the attempt without success, and the approval returns the attempt to the
+// stage the wait began in with one step past the limit that stopped it (store.Decided): a new
+// budget is granted by an explicit decision alone. A wait for a pull request returns to the
+// developer instead: a wait that ran out is not waited for again.
 func (d *Dispatcher) decided(ctx context.Context, attempt store.Attempt, decision store.Decision) (Result, error) {
-	stands, err := notice.Recheck(ctx, d.store, decision, versionOf(attempt))
+	stands, err := notice.Recheck(ctx, d.store, decision, d.config.Exception.Version, versionOf(attempt))
 	if err != nil {
 		return Result{}, err
 	}

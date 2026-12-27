@@ -77,9 +77,10 @@
    детерминированы: номер PR, HEAD, версия политики и отсортированные имена файлов гейтов; ничего
    от «сейчас» и от состояния CI. Повторный шаг находит то же открытое обращение.
 4. **Ответы и изменения во время ожидания.** `approve`: метка снимается, запись `Decided` возвращает
-    попытку в `reviewed`, и следующий шаг мержа повторяет допуск (`notice.Recheck` сверяет HEAD;
-    версия политики сама по себе решение не отменяет — #173, открытое обращение при иной версии
-    переиздаётся `reissue`, [notice-after-policy-change](notice-after-policy-change.md)) перед
+    попытку в `reviewed`, и следующий шаг мержа повторяет допуск (`notice.Recheck` сверяет HEAD и
+    версию политики — правило 003; одобрение иной версии политики снимается, и шаг мержа спрашивает
+    заново под действующей. Пока ответа нет, открытое обращение при иной версии политики переиздаёт
+    `reissue` — #173, [notice-after-policy-change](notice-after-policy-change.md)) перед
     запросом. `reject`: попытка завершается без успеха — «<причина
    обращения>; прекращено по решению <автор> (<ссылка>)», PR остаётся открытым. Новый коммит PR,
    пока вопрос открыт: обращение закрывается, метка снимается, проверки нового коммита
@@ -194,7 +195,7 @@
 `TestMergeWaitsForASeparateApprovalOfTheGatesByTheFlagHumanProtected`,
 `TestTheFlagHumanProtectedOffLetsTheCoordinatorDecideByTheList`,
 `TestMergeStartsTheChecksAnewWhenTheHeadMovedAfterTheReview`,
-`TestTheApprovalOfTheMergeSurvivesTheChangeOfThePolicy`), `dispatch/admit_gates_test.go`
+`TestTheWaitForTheMergeApprovalSurvivesTheChangeOfThePolicy`), `dispatch/admit_gates_test.go`
 (`TestAdmitJudgesTheGatesByThePolicyOfTheProject`,
 `TestAdmitCountsTheCheckOfAnApplicationOnlyFromItsObservation`,
 `TestAPassIsCountedOnlyFromTheCallOfTheReviewerOfTheAttemptOnTheCommit`,

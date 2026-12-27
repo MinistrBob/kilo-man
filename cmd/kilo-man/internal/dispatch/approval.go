@@ -36,10 +36,11 @@ const (
 var readKinds = []string{ExceptionKind, PRKind, ProtectedKind, CloseKind, BaseMovedKind, CriteriaEditedKind}
 
 // approval reports whether the approval of the owner stands for the commit: the latest notice of
-// the kind about the pull request of the attempt was resolved by approve on this commit and
-// nobody took the decision back. A decision of another commit is taken back as it is read, and
-// allows nothing; the version of the policy it was taken under takes nothing back.
-func approval(ctx context.Context, st *store.Store, attemptID int64, kind, head string) (bool, error) {
+// the kind about the pull request of the attempt was resolved by approve on this commit, under
+// this version of the policy, and nobody took the decision back. A decision of another commit or
+// of another version of the policy is taken back as it is read, and allows nothing: the merge
+// step then asks anew under the version that stands now.
+func approval(ctx context.Context, st *store.Store, attemptID int64, kind, version, head string) (bool, error) {
 	notices, err := st.AttemptNotices(ctx, attemptID, "")
 	if err != nil {
 		return false, err
@@ -63,7 +64,7 @@ func approval(ctx context.Context, st *store.Store, attemptID int64, kind, head 
 	if decision.Action != notice.ActionApprove {
 		return false, nil
 	}
-	return notice.Recheck(ctx, st, decision, head)
+	return notice.Recheck(ctx, st, decision, version, head)
 }
 
 // gateRule is what the admission takes for the gates from what the config says of the policy of
@@ -90,7 +91,7 @@ func (d *Dispatcher) approvalWaiting(ctx context.Context, attemptID int64, decis
 	if rule.AutoMerge {
 		return "", nil
 	}
-	approved, err := approval(ctx, d.store, attemptID, PRKind, decision.Expected)
+	approved, err := approval(ctx, d.store, attemptID, PRKind, rule.Version, decision.Expected)
 	if err != nil || approved {
 		return "", err
 	}
@@ -277,15 +278,15 @@ func (d *Dispatcher) backToReview(ctx context.Context, attempt store.Attempt, la
 }
 
 // decidedApproval applies the decision of the owner to the attempt whose approval of the merge
-// it answers. Before anything follows, the decision is checked again against the commit
-// (notice.Recheck): a decision taken back decides nothing, and the next step ends the wait so
-// that the merge step asks anew. The refusal ends the attempt without success; the approval
-// takes the label off the issue and returns the attempt to the reviewed stage, where the merge
-// step repeats the admission before it asks GitHub for the merge. The record of the decision
-// (store.Decided) is the entry of the journal.
+// it answers. Before anything follows, the decision is checked again against the policy and the
+// commit (notice.Recheck): a decision taken back decides nothing, and the next step ends the wait
+// so that the merge step asks anew under the version of the policy that stands now. The refusal
+// ends the attempt without success; the approval takes the label off the issue and returns the
+// attempt to the reviewed stage, where the merge step repeats the admission before it asks GitHub
+// for the merge. The record of the decision (store.Decided) is the entry of the journal.
 func (d *Dispatcher) decidedApproval(ctx context.Context, attempt store.Attempt, pull store.PullRequest,
 	latest store.Notice, decision store.Decision) (Result, error) {
-	stands, err := notice.Recheck(ctx, d.store, decision, attempt.SHA)
+	stands, err := notice.Recheck(ctx, d.store, decision, d.config.Exception.Version, attempt.SHA)
 	if err != nil {
 		return Result{}, err
 	}

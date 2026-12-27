@@ -339,7 +339,7 @@ func (a *Admission) gates(ctx context.Context, attemptID int64, head string, fil
 	case rule.Auto:
 		return gateHold{reason: gatesRefused + names, refused: changed}, nil
 	}
-	approved, err := approval(ctx, a.store, attemptID, ProtectedKind, head)
+	approved, err := approval(ctx, a.store, attemptID, ProtectedKind, rule.Version, head)
 	if err != nil {
 		return gateHold{}, err
 	}

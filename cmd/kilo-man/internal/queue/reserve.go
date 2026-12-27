@@ -43,12 +43,15 @@ var ErrInputChanged = errors.New("вход изменился после про�
 // Checked is the issue of the background path as the poll verified it: the body it read, the
 // event that confirmed the issue and the predecessors it found, all at one reading. With it
 // the reserve reads the issue and the predecessors again and issues only what stands as
-// verified.
+// verified. Reissue is the active attempt of the task that ended without success and is issued
+// anew by the confirmation of this reading — the label was put on the issue again after the
+// attempt ended —; zero for a plain reserve.
 type Checked struct {
 	Body     string
 	EventID  string
 	EventAt  time.Time
 	Blockers []github.Issue
+	Reissue  int64
 }
 
 // Input selects the assignment: the registered project by its name owner/name, the number of
@@ -83,11 +86,12 @@ type Reservation struct {
 // is cancelled with ErrLabelRemoved — unless the task has an active attempt already, which
 // the label no longer concerns. With Checked the reserve reads the issue and its predecessors
 // again and refuses with ErrInputChanged what differs from the verified reading, so that the
-// attempt keeps exactly the body that was confirmed. A refusal names its cause and reserves
-// nothing, and a busy slot leaves no partial reservation. When the task has an active attempt
-// already — a repeated command or a race with the background poll —, the identifiers of that
-// attempt are returned: no second attempt is created, and the slot is reported as absent when
-// the attempt released it for a wait.
+// attempt keeps exactly the body that was confirmed; with Checked.Reissue the attempt that
+// ended without success gives the task away to a new attempt instead of a repeated answer. A
+// refusal names its cause and reserves nothing, and a busy slot leaves no partial reservation.
+// When the task has an active attempt already — a repeated command or a race with the
+// background poll —, the identifiers of that attempt are returned: no second attempt is
+// created, and the slot is reported as absent when the attempt released it for a wait.
 func Reserve(ctx context.Context, st *store.Store, gh IssueReader, in Input) (Reservation, error) {
 	if in.Issue <= 0 {
 		return Reservation{}, fmt.Errorf("%w: номер issue должен быть положительным, получен %d", store.ErrInvalid, in.Issue)
@@ -106,15 +110,23 @@ func Reserve(ctx context.Context, st *store.Store, gh IssueReader, in Input) (Re
 	if err := admitted(project, settings, issue); err != nil {
 		return Reservation{}, err
 	}
+	var reissue int64
+	if in.Checked != nil {
+		reissue = in.Checked.Reissue
+	}
 	if in.Label != "" {
 		if err := labelStands(ctx, gh, project.Name, issue.Number, in.Label); err != nil {
 			if !errors.Is(err, ErrLabelRemoved) {
 				return Reservation{}, err
 			}
 			// After a reserve the label is no longer needed: the active attempt keeps running.
-			if task, taskErr := st.Task(ctx, issue.RepoID, issue.IssueID); taskErr == nil {
-				if _, attemptErr := st.ActiveAttempt(ctx, task.ID); attemptErr == nil {
-					return active(ctx, st, issue)
+			// An attempt that ended without success does not: the label taken off again cancels
+			// the new input, and nothing is issued.
+			if reissue == 0 {
+				if task, taskErr := st.Task(ctx, issue.RepoID, issue.IssueID); taskErr == nil {
+					if _, attemptErr := st.ActiveAttempt(ctx, task.ID); attemptErr == nil {
+						return active(ctx, st, issue)
+					}
 				}
 			}
 			return Reservation{}, err
@@ -125,7 +137,12 @@ func Reserve(ctx context.Context, st *store.Store, gh IssueReader, in Input) (Re
 			return Reservation{}, err
 		}
 	}
-	reserved, err := st.Reserve(ctx, issue, in.Slots)
+	var reserved store.Reservation
+	if reissue > 0 {
+		reserved, err = st.Reissue(ctx, issue, in.Slots, reissue)
+	} else {
+		reserved, err = st.Reserve(ctx, issue, in.Slots)
+	}
 	if errors.Is(err, store.ErrAttemptActive) {
 		return active(ctx, st, issue)
 	}

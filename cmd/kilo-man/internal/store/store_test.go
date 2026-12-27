@@ -205,6 +205,95 @@ func TestReserveBusySlotLeavesNoAttempt(t *testing.T) {
 	}
 }
 
+// TestReissueEndsTheAttemptThatStoppedWithoutSuccessAndReservesAnew covers the explicit new
+// input of a task whose attempt ended without success: the attempt gives the task away to a new
+// active attempt with the body of the issue as read now and the free slot, and keeps its record
+// as superseded — its stage and reason stay. An attempt that is not the active one of the task,
+// or one that does not stand in unsuccessful, owns the task still (ErrAttemptActive); a busy
+// slot changes nothing (ErrSlotBusy); a plain Reserve keeps answering ErrAttemptActive.
+func TestReissueEndsTheAttemptThatStoppedWithoutSuccessAndReservesAnew(t *testing.T) {
+	store, _ := open(t)
+	ctx := context.Background()
+	first, err := store.Reserve(ctx, issue("R", "I_1", 1, "Первая"), 1)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	// An attempt that runs owns the task still: it is not issued anew.
+	if _, err := store.Reissue(ctx, issue("R", "I_1", 1, "Первая"), 1, first.Attempt.ID); !errors.Is(err, ErrAttemptActive) {
+		t.Fatalf("Reissue() с идущей попыткой error = %v; want %v", err, ErrAttemptActive)
+	}
+	const cause = "исчерпан предел повторов: 3 из 3; прекращено по решению MinistrBob"
+	if _, err := store.SetStage(ctx, first.Attempt.ID, StageUnsuccessful, cause, "", 0, ""); err != nil {
+		t.Fatalf("SetStage(unsuccessful) error = %v", err)
+	}
+	if err := store.ReleaseSlot(ctx, first.Attempt.ID); err != nil {
+		t.Fatalf("ReleaseSlot() error = %v", err)
+	}
+	if _, err := store.Reserve(ctx, issue("R", "I_1", 1, "Первая"), 1); !errors.Is(err, ErrAttemptActive) {
+		t.Errorf("Reserve() с попыткой без успеха error = %v; want %v: без явного нового входа попытка одна", err,
+			ErrAttemptActive)
+	}
+
+	changed := issue("R", "I_1", 1, "Первая")
+	changed.Body = "Тело issue после правки"
+	second, err := store.Reissue(ctx, changed, 1, first.Attempt.ID)
+	if err != nil {
+		t.Fatalf("Reissue() error = %v", err)
+	}
+	if second.Task.ID != first.Task.ID || second.Task.Body != changed.Body || second.Attempt.ID == first.Attempt.ID ||
+		second.Attempt.TaskID != first.Task.ID || second.Attempt.State != StateActive ||
+		second.Attempt.Stage != StageDeveloping || second.Attempt.IssueBody != changed.Body ||
+		second.Slot.Number != 1 || second.Slot.AttemptID != second.Attempt.ID {
+		t.Errorf("Reissue() = %+v; want новая активная попытка той же задачи с телом issue и слотом 1", second)
+	}
+	former, err := store.Attempt(ctx, first.Attempt.ID)
+	if err != nil || former.State != StateSuperseded || former.Stage != StageUnsuccessful || former.Reason != cause ||
+		former.IssueBody != first.Attempt.IssueBody {
+		t.Errorf("Attempt(прежняя) = %+v, %v; want заменённая попытка в стадии unsuccessful с прежней причиной и телом",
+			former, err)
+	}
+	if active, err := store.ActiveAttempt(ctx, second.Task.ID); err != nil || active.ID != second.Attempt.ID {
+		t.Errorf("ActiveAttempt() = %+v, %v; want новая попытка %d", active, err, second.Attempt.ID)
+	}
+	if tasks, attempts, active, slots := counts(t, store); tasks != 1 || attempts != 2 || active != 1 || slots != 1 {
+		t.Errorf("задачи %d, попытки %d, активные %d, слоты %d; want 1, 2, 1, 1", tasks, attempts, active, slots)
+	}
+	if _, err := store.Reserve(ctx, changed, 1); !errors.Is(err, ErrAttemptActive) {
+		t.Errorf("Reserve() после повторной выдачи error = %v; want %v", err, ErrAttemptActive)
+	}
+
+	// The former attempt is no longer the active one: naming it owns nothing.
+	if _, err := store.SetStage(ctx, second.Attempt.ID, StageUnsuccessful, cause, "", 0, ""); err != nil {
+		t.Fatalf("SetStage(unsuccessful) второй попытки error = %v", err)
+	}
+	if _, err := store.Reissue(ctx, changed, 1, first.Attempt.ID); !errors.Is(err, ErrAttemptActive) {
+		t.Errorf("Reissue() с заменённой попыткой error = %v; want %v", err, ErrAttemptActive)
+	}
+	// A busy slot changes nothing: the attempt that ended stays active.
+	if err := store.ReleaseSlot(ctx, second.Attempt.ID); err != nil {
+		t.Fatalf("ReleaseSlot() второй попытки error = %v", err)
+	}
+	if _, err := store.Reserve(ctx, issue("R", "I_2", 2, "Вторая"), 1); err != nil {
+		t.Fatalf("Reserve() второй задачи error = %v", err)
+	}
+	if _, err := store.Reissue(ctx, changed, 1, second.Attempt.ID); !errors.Is(err, ErrSlotBusy) {
+		t.Errorf("Reissue() при занятом слоте error = %v; want %v", err, ErrSlotBusy)
+	}
+	if tasks, attempts, active, slots := counts(t, store); tasks != 2 || attempts != 3 || active != 2 || slots != 1 {
+		t.Errorf("после отказа задачи %d, попытки %d, активные %d, слоты %d; want 2, 3, 2, 1", tasks, attempts, active,
+			slots)
+	}
+	if kept, err := store.Attempt(ctx, second.Attempt.ID); err != nil || kept.State != StateActive {
+		t.Errorf("Attempt(второй) после отказа = %+v, %v; want активная попытка на месте", kept, err)
+	}
+	if _, err := store.Reissue(ctx, changed, 1, 0); !errors.Is(err, ErrInvalid) {
+		t.Errorf("Reissue() без идентификатора попытки error = %v; want %v", err, ErrInvalid)
+	}
+	if _, err := store.Reissue(ctx, changed, 0, second.Attempt.ID); !errors.Is(err, ErrInvalid) {
+		t.Errorf("Reissue() с нулевым пределом слотов error = %v; want %v", err, ErrInvalid)
+	}
+}
+
 func TestReopenKeepsIdentifiers(t *testing.T) {
 	store, path := open(t)
 	ctx := context.Background()
