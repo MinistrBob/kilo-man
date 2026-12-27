@@ -1,10 +1,12 @@
 package web
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -26,6 +28,13 @@ const planMarker = "<!-- kilo-man-plan:"
 
 // Queue is the value of the filter by stage for the tasks without an attempt.
 const Queue = "queue"
+
+// SortNewest is the order of the list by default: the task that appeared in the database last
+// goes first.
+const SortNewest = "newest"
+
+// SortNumber is the order of the list by the number of the issue, the smallest first.
+const SortNumber = "number"
 
 // Sync is what the panel knows about the sync of the coordinator with GitHub.
 type Sync struct {
@@ -69,20 +78,25 @@ type Run struct {
 	FinishedAt time.Time
 }
 
-// Filter is what the list shows: the milestone and the stage, empty for every one.
+// Filter is what the list shows: the milestone and the stage, empty for every one, and the
+// order of the tasks: SortNumber by the number of the issue, anything else — SortNewest among
+// them — by the time the tasks appeared in the database, the newest first.
 type Filter struct {
 	Milestone string
 	Stage     string
+	Sort      string
 }
 
 // TaskRow is one task of the list: the issue, the milestone the body of the issue names, the
-// stage with its reason and its SHA, the time of the last transition and the pull request.
+// time the task appeared in the database, the stage with its reason and its SHA, the time of
+// the last transition and the pull request.
 type TaskRow struct {
 	TaskID    int64
 	Number    int
 	Title     string
 	URL       string
 	Milestone string
+	CreatedAt time.Time
 	Stage     string
 	Reason    string
 	SHA       string
@@ -255,7 +269,9 @@ func New(source *Source, slotLimit int, now func() time.Time) *Reader {
 }
 
 // Overview returns the state of the project for the owner: the sync with GitHub, the active
-// milestone, the slots, the current runs and the tasks the filter selects.
+// milestone, the slots, the current runs and the tasks the filter selects — in the order the
+// filter names: by the time of appearance, the newest first, unless it asks for the number
+// of the issue.
 func (r *Reader) Overview(ctx context.Context, filter Filter) (Overview, error) {
 	var overview Overview
 	err := r.source.read(func(st *store.Store) (err error) {
@@ -294,8 +310,8 @@ func (r *Reader) overview(ctx context.Context, st *store.Store, filter Filter) (
 			return Overview{}, err
 		}
 		row := TaskRow{TaskID: task.ID, Number: task.Number, Title: task.Title, URL: task.URL,
-			Milestone: milestoneOf(task.Body), Stage: where.stage, Reason: where.reason, SHA: where.sha,
-			ChangedAt: where.changed, Pull: where.pull, PullURL: where.pullURL}
+			Milestone: milestoneOf(task.Body), CreatedAt: task.CreatedAt, Stage: where.stage,
+			Reason: where.reason, SHA: where.sha, ChangedAt: where.changed, Pull: where.pull, PullURL: where.pullURL}
 		if row.Milestone != "" && !contains(overview.Milestones, row.Milestone) {
 			overview.Milestones = append(overview.Milestones, row.Milestone)
 			if newest.IsZero() || row.ChangedAt.After(newest) {
@@ -315,6 +331,9 @@ func (r *Reader) overview(ctx context.Context, st *store.Store, filter Filter) (
 			overview.Tasks = append(overview.Tasks, row)
 		}
 	}
+	// The counters and the active milestone are counted over the rows as the database gives
+	// them; the order of the list is set afterwards, over the rows the filter let through.
+	orderTasks(filter.Sort, overview.Tasks)
 	if filter.Milestone != "" {
 		overview.Milestone = filter.Milestone
 	}
@@ -330,6 +349,31 @@ func (r *Reader) overview(ctx context.Context, st *store.Store, filter Filter) (
 		overview.Runs = append(overview.Runs, run)
 	}
 	return overview, nil
+}
+
+// orderTasks puts the rows of the list in the order the filter asks for: by the number of the
+// issue when it is SortNumber, by the time of appearance otherwise — the newest first. Every
+// order is complete: the number of the issue and the identifier of the task break the ties, so
+// the order does not depend on the one the rows came from the database in.
+func orderTasks(sort string, rows []TaskRow) {
+	if sort == SortNumber {
+		slices.SortFunc(rows, func(a, b TaskRow) int {
+			if by := cmp.Compare(a.Number, b.Number); by != 0 {
+				return by
+			}
+			return cmp.Compare(a.TaskID, b.TaskID)
+		})
+		return
+	}
+	slices.SortFunc(rows, func(a, b TaskRow) int {
+		if by := b.CreatedAt.Compare(a.CreatedAt); by != 0 {
+			return by
+		}
+		if by := cmp.Compare(b.Number, a.Number); by != 0 {
+			return by
+		}
+		return cmp.Compare(b.TaskID, a.TaskID)
+	})
 }
 
 // Card returns the task with its active attempt for the owner, or store.ErrNotFound. A task

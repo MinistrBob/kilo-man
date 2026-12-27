@@ -34,6 +34,7 @@
 
 <p class="filters">Веха: {{range .Milestones}}<a href="{{.URL}}"{{if .Active}} class="active"{{end}}>{{.Label}}</a> {{end}}</p>
 <p class="filters">Стадия: {{range .Stages}}<a href="{{.URL}}"{{if .Active}} class="active"{{end}}>{{.Label}}</a> {{end}}</p>
+<p><a href="{{.Order.URL}}">{{.Order.Label}}</a></p>
 <div class="scroll">
 <table>
 <tr><th>Задача</th><th>Веха</th><th>Стадия</th><th>Изменение</th><th>PR</th><th>SHA</th></tr>
