@@ -3620,7 +3620,7 @@ func TestComposeAndTheEnvExampleKeepTheProjectAsTheOnlyLeadVariable(t *testing.T
 		}
 	}
 	// service is the block of the service leader of compose.yml without its comments: from its
-	// name to the next service.
+	// name to the next service or key of the file, across the empty lines inside it.
 	lines := strings.Split(string(compose), "\n")
 	start := -1
 	for i, line := range lines {
@@ -3633,8 +3633,8 @@ func TestComposeAndTheEnvExampleKeepTheProjectAsTheOnlyLeadVariable(t *testing.T
 	}
 	var service []string
 	for _, line := range lines[start+1:] {
-		if !strings.HasPrefix(line, "    ") {
-			break // the next service or a key of the file
+		if line != "" && !strings.HasPrefix(line, "    ") {
+			break // the next service or a key of the file: an empty line does not end the block
 		}
 		if trimmed := strings.TrimSpace(line); trimmed != "" && !strings.HasPrefix(trimmed, "#") {
 			service = append(service, line)
@@ -3666,5 +3666,73 @@ func TestComposeAndTheEnvExampleKeepTheProjectAsTheOnlyLeadVariable(t *testing.T
 	}
 	if !strings.Contains(string(env), "defaults.json") || !strings.Contains(string(env), "model") {
 		t.Errorf("комментарий .env.example не называет файл умолчаний и место модели в нём")
+	}
+}
+
+// TestPolicyRefusesTheBaseOfTheFormerSchemaUntilTheCoordinatorMigrates pins what the update of
+// the stand says about checking the file of the defaults (docs/deploy.md, «Обновление стенда»):
+// policy opens the base for reading only and does not migrate it, so against the base of a
+// stand at the version before migration 8 — where the update from the version before the file
+// of the defaults starts — it answers 1 with the cause and the pointer at the coordinator,
+// whatever the file says. The first start of the coordinator of the new version adds the
+// columns; after it policy answers 0 and describes the file. The file is checked after that
+// start, not before it.
+func TestPolicyRefusesTheBaseOfTheFormerSchemaUntilTheCoordinatorMigrates(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "km.sqlite")
+	defaultsOf(t, db, defaultsOfTheInstallation)
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// former is the base before migration 8, as a stand at the version before the file of the
+	// defaults left it — the way the reader of the panel is tested against it.
+	former, err := sql.Open("sqlite", "file:"+db+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{
+		`ALTER TABLE notices DROP COLUMN defaults_version`, `ALTER TABLE notices DROP COLUMN flags_version`,
+		`ALTER TABLE decisions DROP COLUMN defaults_version`, `ALTER TABLE decisions DROP COLUMN flags_version`,
+		`DELETE FROM schema_migrations WHERE version = 8`,
+	} {
+		if _, err := former.Exec(statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	if err := former.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// command runs policy over the base and returns its code and the streams.
+	command := func() (int, string, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"policy", "--db", db}, &stdout, &stderr)
+		return code, stdout.String(), stderr.String()
+	}
+	// Before the coordinator started: the refusal names the base, the missing column and the one
+	// who migrates; the file is not described and nothing goes to stdout.
+	code, out, errs := command()
+	cause := fmt.Sprintf("база %s: база создана прежней схемой: нет столбца decisions.defaults_version; "+
+		"запустите координатор этой версии, панель базу не обновляет", db)
+	if code != 1 || out != "" || !strings.Contains(errs, cause) {
+		t.Errorf("policy() над базой прежней схемы = %d, stdout = %q, stderr = %q; want 1 с причиной %q",
+			code, out, errs, cause)
+	}
+	// The first start of the coordinator of the new version adds the columns; from then on the
+	// command describes the file.
+	migrated, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() базы прежней схемы error = %v", err)
+	}
+	if err := migrated.Close(); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs = command()
+	if code != 0 || errs != "" || !strings.Contains(out, sha256Of(defaultsOfTheInstallation)) {
+		t.Errorf("policy() после старта координатора = %d, stdout = %q, stderr = %q; want 0 с версией файла умолчаний",
+			code, out, errs)
 	}
 }
