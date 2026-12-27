@@ -67,8 +67,8 @@ func TestCardShowsTheWaitForTheClosingOfTheIssue(t *testing.T) {
 		t.Errorf("карточка вида close просит строку решения; want ответ — само закрытие issue:\n%s", body)
 	}
 	assertNoSecrets(t, body)
-	if list := get(handler, "/", owner, password); list.Code != http.StatusOK ||
-		!strings.Contains(list.Body.String(), `href="/?stage=closing"`) {
-		t.Errorf("GET / = %d; want 200 с фильтром стадии %s в списке", list.Code, store.StageClosing)
+	if list := get(handler, tpTasks, owner, password); list.Code != http.StatusOK ||
+		!strings.Contains(list.Body.String(), `href="`+tpTasks+`?stage=closing"`) {
+		t.Errorf("GET %s = %d; want 200 с фильтром стадии %s в списке", tpTasks, list.Code, store.StageClosing)
 	}
 }

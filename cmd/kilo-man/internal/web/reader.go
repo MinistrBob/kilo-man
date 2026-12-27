@@ -112,8 +112,9 @@ type StageCount struct {
 	Count int
 }
 
-// Nav is the counters of the items of the navigation panel. Tasks is the number of all the
-// tasks of the database. Stages holds one counter for every item of the stage filter, in its
+// Nav is the counters of the items of the navigation panel, counted within the scope of the
+// overview — the project of the page or the tasks without a project. Tasks is the number of
+// the tasks of the scope. Stages holds one counter for every item of the stage filter, in its
 // order: the tasks of the stage that open by the link of the item — in the milestone of the
 // filter when it names one, in all the milestones otherwise. A task on a stage no item names
 // is in Tasks and in no counter; an item without tasks keeps the zero.
@@ -235,8 +236,38 @@ type Card struct {
 	Resolution *Resolution
 }
 
-// Overview is the state of the project for the owner. Milestone is the active one: the
-// milestone of the most recently changed task, or the one the filter names.
+// Scope is the tasks a page of the list shows: those of the project registered under the name
+// owner/name — Project, found as store.ProjectByName finds it, ignoring the case —, or, when
+// Project is empty, the tasks whose repository is not registered: the tasks without a project.
+type Scope struct {
+	Project string
+}
+
+// Project of the tree of the navigation is a registered project as the panel shows it: the
+// name owner/name, the identity of its repository in GitHub — the tasks of the project carry
+// it — and the number of its tasks. The panel reads no file of a policy to build the tree, so
+// a project is shown whatever its policy is.
+type Project struct {
+	Name   string
+	RepoID string
+	Tasks  int
+}
+
+// Tree is what the layout of every page reads about the projects. Projects are the registered
+// ones by name, Loose is the number of the tasks without a project — the item «Без проекта»
+// stands in the tree while there are any —, and Project is the project of the page: its name as
+// the database spells it, empty for the tasks without a project and for a page that shows no
+// set of tasks.
+type Tree struct {
+	Projects []Project
+	Loose    int
+	Project  string
+}
+
+// Overview is the state of one set of tasks for the owner: the tasks, the milestones, the
+// counters of the navigation and the current runs are those of the scope alone, while the sync
+// and the slots are those of the installation. Milestone is the active one: the milestone of
+// the most recently changed task, or the one the filter names.
 type Overview struct {
 	Sync       Sync
 	Milestone  string
@@ -268,46 +299,84 @@ func New(source *Source, slotLimit int, now func() time.Time) *Reader {
 	return &Reader{source: source, slotLimit: slotLimit, now: now}
 }
 
-// Overview returns the state of the project for the owner: the sync with GitHub, the active
-// milestone, the slots, the current runs and the tasks the filter selects — in the order the
-// filter names: by the time of appearance, the newest first, unless it asks for the number
-// of the issue.
-func (r *Reader) Overview(ctx context.Context, filter Filter) (Overview, error) {
+// Overview returns the state of the scope for the owner — the sync with GitHub, the active
+// milestone, the slots, the current runs and the tasks the filter selects — together with the
+// tree of the navigation, everything read through one connection for reading only. The tasks
+// go in the order the filter names: by the time of appearance, the newest first, unless it asks
+// for the number of the issue. A project that is not registered is store.ErrNotFound.
+func (r *Reader) Overview(ctx context.Context, scope Scope, filter Filter) (Overview, Tree, error) {
 	var overview Overview
+	var tree Tree
 	err := r.source.read(func(st *store.Store) (err error) {
-		overview, err = r.overview(ctx, st, filter)
+		overview, tree, err = r.overview(ctx, st, scope, filter)
 		return err
 	})
-	return overview, err
+	return overview, tree, err
 }
 
-func (r *Reader) overview(ctx context.Context, st *store.Store, filter Filter) (Overview, error) {
+// Tree returns the tree of the navigation alone, for the pages that show no set of tasks:
+// where the former address of the list leads, and the page that says no project is registered.
+func (r *Reader) Tree(ctx context.Context) (Tree, error) {
+	var tree Tree
+	err := r.source.read(func(st *store.Store) (err error) {
+		var projects []store.Project
+		var tasks []store.Task
+		if projects, tasks, err = registered(ctx, st); err != nil {
+			return err
+		}
+		tree = countOf(projects, tasks)
+		return nil
+	})
+	return tree, err
+}
+
+func (r *Reader) overview(ctx context.Context, st *store.Store, scope Scope, filter Filter) (Overview, Tree, error) {
+	projects, tasks, err := registered(ctx, st)
+	if err != nil {
+		return Overview{}, Tree{}, err
+	}
+	tree := countOf(projects, tasks)
+	// The tasks of the page are those of the repository of its project, or — for the tasks
+	// without a project — those of a repository no registered project names.
+	var repo string
+	if scope.Project != "" {
+		project, err := st.ProjectByName(ctx, scope.Project)
+		if err != nil {
+			return Overview{}, Tree{}, err
+		}
+		repo, tree.Project = project.RepoID, project.Name
+	}
+	inScope := func(task store.Task) bool {
+		if repo != "" {
+			return task.RepoID == repo
+		}
+		_, ofProject := tree.indexOf(task.RepoID)
+		return !ofProject
+	}
 	overview := Overview{Filter: filter, Slots: Slots{Limit: r.slotLimit}, Milestones: []string{},
 		Runs: []Run{}, Tasks: []TaskRow{}, Nav: Nav{Stages: []StageCount{}}}
 	for _, stage := range stages {
 		overview.Nav.Stages = append(overview.Nav.Stages, StageCount{Stage: stage})
 	}
-	var err error
 	if overview.Sync, err = r.sync(ctx, st); err != nil {
-		return Overview{}, err
+		return Overview{}, Tree{}, err
 	}
 	slots, err := st.Slots(ctx)
 	if err != nil {
-		return Overview{}, err
+		return Overview{}, Tree{}, err
 	}
 	overview.Slots.Busy = len(slots)
 	if free := r.slotLimit - len(slots); free > 0 {
 		overview.Slots.Free = free
 	}
-	tasks, err := st.Tasks(ctx)
-	if err != nil {
-		return Overview{}, err
-	}
 	var newest time.Time
 	for _, task := range tasks {
+		if !inScope(task) {
+			continue
+		}
 		where, err := r.progress(ctx, st, task.ID)
 		if err != nil {
-			return Overview{}, err
+			return Overview{}, Tree{}, err
 		}
 		row := TaskRow{TaskID: task.ID, Number: task.Number, Title: task.Title, URL: task.URL,
 			Milestone: milestoneOf(task.Body), CreatedAt: task.CreatedAt, Stage: where.stage,
@@ -318,9 +387,9 @@ func (r *Reader) overview(ctx context.Context, st *store.Store, filter Filter) (
 				overview.Milestone, newest = row.Milestone, row.ChangedAt
 			}
 		}
-		// The counters of the navigation come from the same rows as the list: every task is in
-		// the number of «Задачи», and a task is in the counter of an item of a stage when the
-		// link of the item opens the list with it.
+		// The counters of the navigation come from the same rows as the list: every task of the
+		// scope is in the number of «Задачи», and a task is in the counter of an item of a
+		// stage when the link of the item opens the list with it.
 		overview.Nav.Tasks++
 		for i, stage := range stages {
 			if matches(Filter{Milestone: filter.Milestone, Stage: stage}, row) {
@@ -339,16 +408,75 @@ func (r *Reader) overview(ctx context.Context, st *store.Store, filter Filter) (
 	}
 	calls, err := st.ActiveCalls(ctx)
 	if err != nil {
-		return Overview{}, err
+		return Overview{}, Tree{}, err
 	}
 	for _, call := range calls {
-		run, err := r.run(ctx, st, call)
+		task, err := r.taskOfCall(ctx, st, call)
 		if err != nil {
-			return Overview{}, err
+			return Overview{}, Tree{}, err
 		}
-		overview.Runs = append(overview.Runs, run)
+		if !inScope(task) {
+			continue
+		}
+		overview.Runs = append(overview.Runs, runOf(call, task))
 	}
-	return overview, nil
+	return overview, tree, nil
+}
+
+// registered reads the registered projects and every task of the database: the panel counts
+// the tree of the navigation over them without a new query of the store.
+func registered(ctx context.Context, st *store.Store) ([]store.Project, []store.Task, error) {
+	projects, err := st.Projects(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	tasks, err := st.Tasks(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return projects, tasks, nil
+}
+
+// countOf builds the tree over the registered projects — by name, as the store gives them — and
+// the tasks: the tasks of a project are those of its repository, the tasks without a project —
+// those of a repository no project names.
+func countOf(projects []store.Project, tasks []store.Task) Tree {
+	tree := Tree{Projects: []Project{}}
+	for _, project := range projects {
+		tree.Projects = append(tree.Projects, Project{Name: project.Name, RepoID: project.RepoID})
+	}
+	for _, task := range tasks {
+		if at, ok := tree.indexOf(task.RepoID); ok {
+			tree.Projects[at].Tasks++
+		} else {
+			tree.Loose++
+		}
+	}
+	return tree
+}
+
+// indexOf returns the position of the project registered under the repository in Projects, and
+// whether there is one.
+func (t Tree) indexOf(repoID string) (int, bool) {
+	for i, project := range t.Projects {
+		if project.RepoID == repoID {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// first returns the scope the former address of the list leads to: the first project by name,
+// or the tasks without a project when there are any and no project is registered. ok is false
+// when there is neither.
+func (t Tree) first() (scope Scope, ok bool) {
+	if len(t.Projects) > 0 {
+		return Scope{Project: t.Projects[0].Name}, true
+	}
+	if t.Loose > 0 {
+		return Scope{}, true
+	}
+	return Scope{}, false
 }
 
 // orderTasks puts the rows of the list in the order the filter asks for: by the number of the
@@ -381,35 +509,48 @@ func orderTasks(sort string, rows []TaskRow) {
 func (r *Reader) Card(ctx context.Context, taskID int64) (Card, error) {
 	var card Card
 	err := r.source.read(func(st *store.Store) (err error) {
-		card, err = r.card(ctx, st, taskID)
+		task, err := st.TaskByID(ctx, taskID)
+		if err != nil {
+			return err
+		}
+		card, err = r.card(ctx, st, task)
 		return err
 	})
 	return card, err
 }
 
-// CardWithOverview returns the card of the task together with the overview of the project,
-// both read through one connection: the layout of the card page carries the panel of the
-// navigation, whose counters the overview counts over all the tasks.
-func (r *Reader) CardWithOverview(ctx context.Context, taskID int64) (Card, Overview, error) {
+// CardWithTree returns the card of the task together with the tree of the navigation, both read
+// through one connection: the layout of the card page carries the tree and marks the item of
+// the set the task belongs to — Tree.Project names the project of the task, empty for a task
+// without a project.
+func (r *Reader) CardWithTree(ctx context.Context, taskID int64) (Card, Tree, error) {
 	var card Card
-	var overview Overview
+	var tree Tree
 	err := r.source.read(func(st *store.Store) (err error) {
-		if card, err = r.card(ctx, st, taskID); err != nil {
+		task, err := st.TaskByID(ctx, taskID)
+		if err != nil {
 			return err
 		}
-		overview, err = r.overview(ctx, st, Filter{})
-		return err
+		if card, err = r.card(ctx, st, task); err != nil {
+			return err
+		}
+		projects, tasks, err := registered(ctx, st)
+		if err != nil {
+			return err
+		}
+		tree = countOf(projects, tasks)
+		if at, ok := tree.indexOf(task.RepoID); ok {
+			tree.Project = tree.Projects[at].Name
+		}
+		return nil
 	})
-	return card, overview, err
+	return card, tree, err
 }
 
-func (r *Reader) card(ctx context.Context, st *store.Store, taskID int64) (Card, error) {
-	task, err := st.TaskByID(ctx, taskID)
-	if err != nil {
-		return Card{}, err
-	}
+func (r *Reader) card(ctx context.Context, st *store.Store, task store.Task) (Card, error) {
 	card := Card{TaskID: task.ID, Number: task.Number, Title: task.Title, URL: task.URL,
 		Milestone: milestoneOf(task.Body), Checks: []Observation{}, Events: []Event{}, Calls: []Run{}}
+	var err error
 	if card.Sync, err = r.sync(ctx, st); err != nil {
 		return Card{}, err
 	}
@@ -450,11 +591,7 @@ func (r *Reader) card(ctx context.Context, st *store.Store, taskID int64) (Card,
 		return Card{}, err
 	}
 	for _, call := range calls {
-		run, err := r.run(ctx, st, call)
-		if err != nil {
-			return Card{}, err
-		}
-		card.Calls = append(card.Calls, run)
+		card.Calls = append(card.Calls, runOf(call, task))
 	}
 	// The task that waits for the decision of the owner shows what it is asked and where to
 	// answer: the open notice of the attempt, the latest one when there are several.
@@ -627,18 +764,20 @@ func (r *Reader) progress(ctx context.Context, st *store.Store, taskID int64) (p
 	return where, nil
 }
 
-// run returns the call with the task it was made for.
-func (r *Reader) run(ctx context.Context, st *store.Store, call store.Call) (Run, error) {
+// taskOfCall returns the task the call was made for, through its attempt: the overview keeps
+// the call when the task is in its scope.
+func (r *Reader) taskOfCall(ctx context.Context, st *store.Store, call store.Call) (store.Task, error) {
 	attempt, err := st.Attempt(ctx, call.AttemptID)
 	if err != nil {
-		return Run{}, err
+		return store.Task{}, err
 	}
-	task, err := st.TaskByID(ctx, attempt.TaskID)
-	if err != nil {
-		return Run{}, err
-	}
+	return st.TaskByID(ctx, attempt.TaskID)
+}
+
+// runOf returns the call with the task it was made for.
+func runOf(call store.Call, task store.Task) Run {
 	return Run{CallID: call.ID, TaskID: task.ID, Number: task.Number, Title: task.Title, Role: call.Role,
-		State: call.State, StartedAt: call.StartedAt, FinishedAt: call.FinishedAt}, nil
+		State: call.State, StartedAt: call.StartedAt, FinishedAt: call.FinishedAt}
 }
 
 // observation turns the saved observation into what the owner sees: the checks with the links

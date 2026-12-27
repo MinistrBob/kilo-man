@@ -61,7 +61,7 @@ func TestTheListLosesTheTaskWhoseAttemptEndedByAClosingOutsideTheService(t *test
 			handler := Handler(readerOf(path), auth)
 
 			// До завершения задача стоит среди активных: ожидание мержа.
-			before := get(handler, "/?stage=reviewed", owner, password).Body.String()
+			before := get(handler, tpTasks+"?stage=reviewed", owner, password).Body.String()
 			for _, want := range []string{"#17 Задача 17", "Ревью пройдено, ожидание мержа", `href="` + pull + `"`} {
 				if !strings.Contains(before, want) {
 					t.Errorf("список по стадии reviewed до завершения не содержит %q", want)
@@ -81,14 +81,14 @@ func TestTheListLosesTheTaskWhoseAttemptEndedByAClosingOutsideTheService(t *test
 
 			// Строка ушла из активных стадий, а во всём списке стоит как завершённая без успеха;
 			// фильтр стадии без успеха её находит.
-			if stage := get(handler, "/?stage=reviewed", owner, password).Body.String(); strings.Contains(stage, "#17") {
+			if stage := get(handler, tpTasks+"?stage=reviewed", owner, password).Body.String(); strings.Contains(stage, "#17") {
 				t.Errorf("список по стадии reviewed после завершения содержит задачу; want строка ушла из активных:\n%s", stage)
 			}
-			whole := get(handler, "/", owner, password).Body.String()
+			whole := get(handler, tpTasks, owner, password).Body.String()
 			if !strings.Contains(whole, active+"<td>Завершена без успеха</td>") {
 				t.Errorf("список не показывает строку задачи завершённой без успеха:\n%s", whole)
 			}
-			if ended := get(handler, "/?stage=unsuccessful", owner, password).Body.String(); !strings.Contains(ended, "#17 Задача 17") {
+			if ended := get(handler, tpTasks+"?stage=unsuccessful", owner, password).Body.String(); !strings.Contains(ended, "#17 Задача 17") {
 				t.Errorf("список по стадии unsuccessful не содержит задачу:\n%s", ended)
 			}
 

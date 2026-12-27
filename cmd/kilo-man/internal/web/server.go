@@ -25,7 +25,7 @@ const refreshSeconds = 20
 // is parsed together with it and executes it with its data.
 const layoutTemplate = "layout.html"
 
-//go:embed templates/layout.html templates/list.html templates/card.html
+//go:embed templates/layout.html templates/list.html templates/card.html templates/no-projects.html
 var pages embed.FS
 
 //go:embed static/panel.css
@@ -53,14 +53,14 @@ type panel struct {
 	templates map[string]*template.Template
 }
 
-// layoutData is the data of the layout every page is built by: the panel of the navigation on
+// layoutData is the data of the layout every page is built by: the tree of the navigation on
 // the left and the working area on the right, where the page puts its content.
 type layoutData struct {
 	// Refresh is the seconds after which the browser reloads the page.
 	Refresh int
 	// Title is the title of the page in the browser.
 	Title string
-	// Nav is the panel of the navigation.
+	// Nav is the tree of the navigation.
 	Nav navigation
 	// Crumbs are the breadcrumbs, the first line of the working area. Every link but the last
 	// leads to its page; the last is the open page itself and is text. A page at the root of
@@ -68,16 +68,29 @@ type layoutData struct {
 	Crumbs []Crumb
 }
 
-// navigation is the panel of the navigation: the item «Задачи», the stages and the milestones.
+// navigation is the tree of the navigation panel: the registered projects by name, each with
+// the items «Задачи» and «Настройки»; the item «Без проекта» with its «Задачи» alone while
+// there are tasks without a project; and the last item, «Настройки» of the program. The stages
+// and the milestones are the filters of the working area of the list, not items of the tree.
 type navigation struct {
-	Tasks      Item
-	Stages     []Item
-	Milestones []Item
+	Projects []projectItems
+	// Loose is the item «Без проекта»; nil when there are no tasks without a project.
+	Loose *projectItems
+	// Settings is the item «Настройки» of the program.
+	Settings Item
+}
+
+// projectItems is the name of a project of the tree — a text, not a link: the item «Задачи»
+// under it already leads to the tasks — with the items under it.
+type projectItems struct {
+	Name     string
+	Tasks    Item
+	Settings Item
 }
 
 // Item is one item of the navigation: the label, the address and whether the page it leads to
 // is the open one. Count is the number of the tasks that open by the address, shown when
-// Counted is set: the milestones have no counter.
+// Counted is set: only «Задачи» counts, the other items have no counter.
 type Item struct {
 	Label   string
 	URL     string
@@ -103,6 +116,8 @@ type Section struct {
 type listView struct {
 	Layout layoutData
 	Overview
+	// Heading is the heading of the working area: «Задачи — owner/name» or «Задачи без проекта».
+	Heading string
 	// Order is the link of the switch of the order of the list over the table: it offers the
 	// other order and keeps the filters of the milestone and the stage.
 	Order Choice
@@ -110,6 +125,12 @@ type listView struct {
 	Milestones []Choice
 	// Stages are the links of the filter by stage.
 	Stages []Choice
+}
+
+// noProjectsView is the data of the page that says no project is registered: the layout alone —
+// the content is the same whatever the database holds.
+type noProjectsView struct {
+	Layout layoutData
 }
 
 // cardView is the data of the card page.
@@ -127,23 +148,49 @@ type Choice struct {
 	Active bool
 }
 
+// Addresses of the pages outside the projects: the tasks without a project and the settings of
+// the program — the latter is served by its own record; the addresses of a project are built by
+// projectAddress.
+const (
+	looseAddress    = "/tasks"
+	settingsAddress = "/settings"
+)
+
+// How the panel names the tasks without a project: looseName is the item of the tree,
+// looseHeading — the heading of their page and the first crumb of the card of such a task.
+const (
+	looseName    = "Без проекта"
+	looseHeading = "Задачи без проекта"
+)
+
 // Handler returns the HTTP handler of the panel. Every page and every JSON answer asks for
 // the credentials of the owner first. The pages reload themselves after refreshSeconds.
 //
-//	GET /                        the overview with the list of the tasks
-//	GET /tasks/{id}              the card of the task with its history
-//	GET /state.json              the model of the overview as JSON
-//	GET /tasks/{id}/state.json   the model of the card as JSON
-//	GET /assets/panel.css        the style sheet of the pages
+//	GET /                              308 to the tasks of the first project by name — to the
+//	                                   tasks without a project when there are any and no project
+//	                                   is registered —, or the page «Проекты не зарегистрированы»
+//	GET /state.json                    308 to the model of the same set
+//	GET /projects/{owner}/{name}/tasks the overview with the tasks of the project
+//	GET /tasks                         the overview with the tasks without a project
+//	GET /tasks/{id}                    the card of the task with its history
+//	GET /projects/{owner}/{name}/state.json, /tasks/state.json
+//	                                   the model of the overview as JSON
+//	GET /tasks/{id}/state.json         the model of the card as JSON
+//	GET /assets/panel.css              the style sheet of the pages
 //
-// The list is filtered by the query parameters milestone and stage and ordered by sort:
-// number is the order by the number of the issue, anything else — the newest first.
+// The lists are filtered by the query parameters milestone and stage and ordered by sort:
+// number is the order by the number of the issue, anything else — the newest first. The
+// project of an address is looked up by its name owner/name ignoring the case.
 func Handler(reader *Reader, auth *Auth) http.Handler {
 	p := &panel{reader: reader, templates: map[string]*template.Template{
-		"list": page("list"), "card": page("card")}}
+		"list": page("list"), "card": page("card"), "no-projects": page("no-projects")}}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", p.listPage)
-	mux.HandleFunc("GET /state.json", p.stateJSON)
+	mux.HandleFunc("GET /{$}", p.home)
+	mux.HandleFunc("GET /state.json", p.homeJSON)
+	mux.HandleFunc("GET /projects/{owner}/{name}/tasks", p.listPage)
+	mux.HandleFunc("GET /projects/{owner}/{name}/state.json", p.stateJSON)
+	mux.HandleFunc("GET /tasks", p.listPage)
+	mux.HandleFunc("GET /tasks/state.json", p.stateJSON)
 	mux.HandleFunc("GET /tasks/{id}", p.cardPage)
 	mux.HandleFunc("GET /tasks/{id}/state.json", p.cardJSON)
 	mux.HandleFunc("GET /assets/{file}", p.asset)
@@ -158,59 +205,101 @@ func page(name string) *template.Template {
 		ParseFS(pages, "templates/"+layoutTemplate, "templates/"+name+".html"))
 }
 
-// listPage shows the overview with the tasks the filters of the query select, in the order
-// the query asks for.
+// listPage shows the overview of the set of the address — the project, or the tasks without a
+// project — with the tasks the filters of the query select, in the order the query asks for. A
+// project that is not registered is 404.
 func (p *panel) listPage(w http.ResponseWriter, r *http.Request) {
 	filter := filterOf(r)
-	overview, err := p.reader.Overview(r.Context(), filter)
+	overview, tree, err := p.reader.Overview(r.Context(), scopeOf(r), filter)
 	if err != nil {
-		failed(w, err)
+		failed(w, err, "Проект не зарегистрирован")
 		return
 	}
-	view := listView{Overview: overview, Layout: layoutData{Refresh: refreshSeconds, Title: "kilo-man — задачи",
-		Nav: navigationOf(overview, filter)}}
+	// The links of the page stand on the address of the set and keep the filters and the order.
+	base := tasksAddress(tree.Project)
+	view := listView{Overview: overview, Heading: listHeading(tree.Project), Layout: layoutData{
+		Refresh: refreshSeconds, Title: listTitle(tree.Project), Nav: navigationOf(tree, base)}}
 	// The switch over the table offers the other order and keeps the filters.
-	view.Order = Choice{Label: "По номеру", URL: filterLink(filter.Milestone, filter.Stage, SortNumber)}
+	view.Order = Choice{Label: "По номеру", URL: filterLink(base, filter.Milestone, filter.Stage, SortNumber)}
 	if filter.Sort == SortNumber {
-		view.Order = Choice{Label: "Сначала новые", URL: filterLink(filter.Milestone, filter.Stage, "")}
+		view.Order = Choice{Label: "Сначала новые", URL: filterLink(base, filter.Milestone, filter.Stage, "")}
 	}
-	view.Milestones = append(view.Milestones, Choice{Label: "Все вехи", URL: filterLink("", filter.Stage, filter.Sort),
+	view.Milestones = append(view.Milestones, Choice{Label: "Все вехи", URL: filterLink(base, "", filter.Stage, filter.Sort),
 		Active: filter.Milestone == ""})
 	for _, milestone := range overview.Milestones {
 		view.Milestones = append(view.Milestones, Choice{Label: milestone,
-			URL: filterLink(milestone, filter.Stage, filter.Sort), Active: milestone == filter.Milestone})
+			URL: filterLink(base, milestone, filter.Stage, filter.Sort), Active: milestone == filter.Milestone})
 	}
-	view.Stages = append(view.Stages, Choice{Label: "Все стадии", URL: filterLink(filter.Milestone, "", filter.Sort),
+	view.Stages = append(view.Stages, Choice{Label: "Все стадии", URL: filterLink(base, filter.Milestone, "", filter.Sort),
 		Active: filter.Stage == ""})
 	for _, stage := range stages {
 		view.Stages = append(view.Stages, Choice{Label: StageLabel(stage),
-			URL: filterLink(filter.Milestone, stage, filter.Sort), Active: stage == filter.Stage})
+			URL: filterLink(base, filter.Milestone, stage, filter.Sort), Active: stage == filter.Stage})
 	}
 	p.render(w, "list", view)
 }
 
-// stateJSON answers the model of the overview as JSON.
+// stateJSON answers the model of the overview of the set of the address as JSON.
 func (p *panel) stateJSON(w http.ResponseWriter, r *http.Request) {
-	overview, err := p.reader.Overview(r.Context(), filterOf(r))
+	overview, _, err := p.reader.Overview(r.Context(), scopeOf(r), filterOf(r))
 	if err != nil {
-		failed(w, err)
+		failed(w, err, "Проект не зарегистрирован")
 		return
 	}
 	writeJSON(w, overview)
 }
 
-// cardPage shows the card of the task with its history: the breadcrumbs lead to it, the table
-// of contents names the sections of the card, and the panel of the navigation is the one of the
-// list without filters.
-func (p *panel) cardPage(w http.ResponseWriter, r *http.Request) {
-	card, overview, err := p.reader.CardWithOverview(r.Context(), taskID(r))
+// home is the former address of the list: it answers 308 to the tasks of the first project by
+// name — to the tasks without a project when there are any and no project is registered —,
+// keeping the filters and the order of the query. When there is neither, it shows the page that
+// says no project is registered.
+func (p *panel) home(w http.ResponseWriter, r *http.Request) {
+	tree, err := p.reader.Tree(r.Context())
 	if err != nil {
-		failed(w, err)
+		failed(w, err, "Проект отсутствует")
 		return
 	}
+	scope, ok := tree.first()
+	if !ok {
+		p.render(w, "no-projects", noProjectsView{Layout: layoutData{Refresh: refreshSeconds,
+			Title: "kilo-man — проекты не зарегистрированы", Nav: navigationOf(tree, "")}})
+		return
+	}
+	filter := filterOf(r)
+	moved(w, filterLink(tasksAddress(scope.Project), filter.Milestone, filter.Stage, filter.Sort))
+}
+
+// homeJSON answers 308 from the former address of the model of the overview to the model of the
+// set / leads to; when there is none, the model is 404, as the page says no project exists.
+func (p *panel) homeJSON(w http.ResponseWriter, r *http.Request) {
+	tree, err := p.reader.Tree(r.Context())
+	if err != nil {
+		failed(w, err, "Проект отсутствует")
+		return
+	}
+	scope, ok := tree.first()
+	if !ok {
+		http.Error(w, "Проект отсутствует", http.StatusNotFound)
+		return
+	}
+	filter := filterOf(r)
+	moved(w, filterLink(stateAddress(scope.Project), filter.Milestone, filter.Stage, filter.Sort))
+}
+
+// cardPage shows the card of the task with its history: the breadcrumbs lead to the tasks of
+// the set of the task, the table of contents names the sections of the card, and the tree of
+// the navigation marks the item «Задачи» of that set.
+func (p *panel) cardPage(w http.ResponseWriter, r *http.Request) {
+	card, tree, err := p.reader.CardWithTree(r.Context(), taskID(r))
+	if err != nil {
+		failed(w, err, "Задача отсутствует")
+		return
+	}
+	base := tasksAddress(tree.Project)
 	view := cardView{Card: card, Contents: contentsOf(card), Layout: layoutData{Refresh: refreshSeconds,
-		Title: fmt.Sprintf("kilo-man — задача #%d", card.Number), Nav: navigationOf(overview, Filter{}),
-		Crumbs: []Crumb{{Label: "Задачи", URL: "/"}, {Label: fmt.Sprintf("#%d %s", card.Number, card.Title)}}}}
+		Title: fmt.Sprintf("kilo-man — задача #%d", card.Number), Nav: navigationOf(tree, base),
+		Crumbs: []Crumb{{Label: rootCrumb(tree.Project), URL: base},
+			{Label: fmt.Sprintf("#%d %s", card.Number, card.Title)}}}}
 	p.render(w, "card", view)
 }
 
@@ -218,7 +307,7 @@ func (p *panel) cardPage(w http.ResponseWriter, r *http.Request) {
 func (p *panel) cardJSON(w http.ResponseWriter, r *http.Request) {
 	card, err := p.reader.Card(r.Context(), taskID(r))
 	if err != nil {
-		failed(w, err)
+		failed(w, err, "Задача отсутствует")
 		return
 	}
 	writeJSON(w, card)
@@ -235,26 +324,95 @@ func (p *panel) asset(w http.ResponseWriter, r *http.Request) {
 	w.Write(styleSheet)
 }
 
-// navigationOf returns the panel of the navigation of a page over the overview. «Задачи» leads
-// to the list without filters and in the default order and counts every task of the database.
-// An item of a stage leads to the list with the stage, keeping the milestone and the order of
-// the filter, and counts the tasks that open by its link; an item of a milestone keeps the
-// stage and the order of the filter. The open items are the chosen values of the filter; when
-// it chooses none, «Задачи» is the open one.
-func navigationOf(overview Overview, filter Filter) navigation {
-	nav := navigation{Tasks: Item{Label: "Задачи", URL: "/",
-		Active: filter.Milestone == "" && filter.Stage == "", Counted: true, Count: overview.Nav.Tasks},
-		Stages: []Item{}, Milestones: []Item{}}
-	for _, counter := range overview.Nav.Stages {
-		nav.Stages = append(nav.Stages, Item{Label: StageLabel(counter.Stage),
-			URL:    filterLink(filter.Milestone, counter.Stage, filter.Sort),
-			Active: counter.Stage == filter.Stage, Counted: true, Count: counter.Count})
+// navigationOf returns the tree of the navigation over the projects the reader counted. The
+// item whose address is the one of the open page is marked as the open one — «Задачи» of the
+// project of the page or of the tasks without a project —; a page outside the tree, as the one
+// that says no project is registered, marks none. «Задачи» leads to the list without filters and
+// in the default order and counts every task of its set: as many as open by its link. The links
+// are built by the names of the projects as the database spells them.
+func navigationOf(tree Tree, open string) navigation {
+	nav := navigation{Projects: []projectItems{},
+		Settings: Item{Label: "Настройки", URL: settingsAddress, Active: settingsAddress == open}}
+	for _, project := range tree.Projects {
+		tasks, settings := projectAddress(project.Name, "/tasks"), projectAddress(project.Name, "/settings")
+		nav.Projects = append(nav.Projects, projectItems{Name: project.Name,
+			Tasks:    Item{Label: "Задачи", URL: tasks, Active: tasks == open, Counted: true, Count: project.Tasks},
+			Settings: Item{Label: "Настройки", URL: settings, Active: settings == open}})
 	}
-	for _, milestone := range overview.Milestones {
-		nav.Milestones = append(nav.Milestones, Item{Label: milestone,
-			URL: filterLink(milestone, filter.Stage, filter.Sort), Active: milestone == filter.Milestone})
+	if tree.Loose > 0 {
+		nav.Loose = &projectItems{Name: looseName, Tasks: Item{Label: "Задачи", URL: looseAddress,
+			Active: looseAddress == open, Counted: true, Count: tree.Loose}}
 	}
 	return nav
+}
+
+// scopeOf reads the set of the page from the path: the project of the address
+// /projects/{owner}/{name}/…, or the tasks without a project under /tasks.
+func scopeOf(r *http.Request) Scope {
+	owner, name := r.PathValue("owner"), r.PathValue("name")
+	if owner == "" || name == "" {
+		return Scope{}
+	}
+	return Scope{Project: owner + "/" + name}
+}
+
+// projectAddress returns the address of the project under the path — /projects/<owner>/<name>
+// with the two segments of the name escaped apart, so each stays one segment —, by the name as
+// the database spells it.
+func projectAddress(name, path string) string {
+	owner, repo, _ := strings.Cut(name, "/")
+	return "/projects/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + path
+}
+
+// tasksAddress returns the address of the page of tasks of the project without filters, and of
+// the tasks without a project when the name is empty.
+func tasksAddress(project string) string {
+	if project == "" {
+		return looseAddress
+	}
+	return projectAddress(project, "/tasks")
+}
+
+// stateAddress returns the address of the model of the page of tasks of the project, and of the
+// tasks without a project when the name is empty.
+func stateAddress(project string) string {
+	if project == "" {
+		return looseAddress + "/state.json"
+	}
+	return projectAddress(project, "/state.json")
+}
+
+// listHeading is the heading of the working area of the page of tasks: «Задачи — owner/name»,
+// or «Задачи без проекта».
+func listHeading(project string) string {
+	if project == "" {
+		return looseHeading
+	}
+	return "Задачи — " + project
+}
+
+// listTitle is the title of the page of tasks in the browser.
+func listTitle(project string) string {
+	if project == "" {
+		return "kilo-man — задачи без проекта"
+	}
+	return "kilo-man — задачи — " + project
+}
+
+// rootCrumb is the first crumb of the card of a task of the project: the name of the project as
+// the link to its tasks; the card of a task without a project starts with the name of their page.
+func rootCrumb(project string) string {
+	if project == "" {
+		return looseHeading
+	}
+	return project
+}
+
+// moved answers that the address of the request moved to target: 308 keeps the bookmarks and
+// the links to the old address working.
+func moved(w http.ResponseWriter, target string) {
+	w.Header().Set("Location", target)
+	w.WriteHeader(http.StatusPermanentRedirect)
 }
 
 // contentsOf returns the table of contents of the card: the sections the card has. «Вопрос
@@ -290,11 +448,12 @@ func taskID(r *http.Request) int64 {
 	return id
 }
 
-// filterLink returns the address of the list with the filters and the order set: an empty value
-// drops a filter, and only the order by number is named — the default one needs no parameter.
-// The parameters stand in the order milestone, stage, sort: url.Values would encode them
-// alphabetically, with sort before stage.
-func filterLink(milestone, stage, sort string) string {
+// filterLink returns the address of the list of the set with the filters and the order set —
+// base is the address of the list without them —: an empty value drops a filter, and only the
+// order by number is named — the default one needs no parameter. The parameters stand in the
+// order milestone, stage, sort: url.Values would encode them alphabetically, with sort before
+// stage.
+func filterLink(base, milestone, stage, sort string) string {
 	var parameters []string
 	add := func(name, value string) {
 		if value != "" {
@@ -307,9 +466,9 @@ func filterLink(milestone, stage, sort string) string {
 		add("sort", sort)
 	}
 	if len(parameters) == 0 {
-		return "/"
+		return base
 	}
-	return "/?" + strings.Join(parameters, "&")
+	return base + "?" + strings.Join(parameters, "&")
 }
 
 // render answers the page as HTML: the layout executed with the data. The template of the page
@@ -331,13 +490,14 @@ func writeJSON(w http.ResponseWriter, model any) {
 	_ = json.NewEncoder(w).Encode(model)
 }
 
-// failed answers why a page could not be built: a task that does not exist is 404; a database
-// of a former schema and a storage that cannot be opened are 503 with the cause and the next
-// step. The panel keeps running and tries again on the next request.
-func failed(w http.ResponseWriter, err error) {
+// failed answers why a page could not be built: a task or a project that does not exist is 404
+// with the text missing — the subject of the page; a database of a former schema and a storage
+// that cannot be opened are 503 with the cause and the next step. The panel keeps running and
+// tries again on the next request.
+func failed(w http.ResponseWriter, err error, missing string) {
 	switch {
 	case errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalid):
-		http.Error(w, "Задача отсутствует", http.StatusNotFound)
+		http.Error(w, missing, http.StatusNotFound)
 	case errors.Is(err, store.ErrSchema):
 		http.Error(w, err.Error()+". Панель читает базу и не обновляет схему: запустите координатор этой версии, "+
 			"он дополнит схему, и обновите страницу.", http.StatusServiceUnavailable)
