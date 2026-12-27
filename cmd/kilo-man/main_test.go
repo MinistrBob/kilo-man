@@ -17,6 +17,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -3530,4 +3532,139 @@ func kiloCalls(t *testing.T, kiloDir string) []string {
 		}
 	}
 	return calls
+}
+
+// TestTheExampleOfTheDefaultsIsReadByTheLoaderAndNamesEveryBuiltInValue covers change 003,
+// section 2.3: deploy/defaults.example.json is read by the loader of the defaults without an
+// error, names every key that has a value built into the program with that value — the source of
+// each is defaults —, and does not name the model. An operator who copies the sample onto the
+// host without editing it holds a valid file that does not start the service with a model that
+// does not exist: without a model named the service does not start, with the cause.
+func TestTheExampleOfTheDefaultsIsReadByTheLoaderAndNamesEveryBuiltInValue(t *testing.T) {
+	example, err := os.ReadFile(filepath.Join("..", "..", "deploy", "defaults.example.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// copied is the installation of an operator who copied the sample next to the database
+	// without editing it; empty is an installation without the file — the values built into the
+	// program.
+	db := filepath.Join(t.TempDir(), "km.sqlite")
+	if err := os.WriteFile(policy.DefaultsPath(db), example, 0644); err != nil {
+		t.Fatal(err)
+	}
+	copied, err := policy.LoadDefaults(db)
+	if err != nil {
+		t.Fatalf("LoadDefaults() образца = %v; want файл читается без ошибки", err)
+	}
+	empty, err := policy.LoadDefaults(filepath.Join(t.TempDir(), "km.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if copied.DefaultsPath != policy.DefaultsPath(db) || copied.DefaultsVersion != sha256Of(string(example)) ||
+		copied.DefaultsAbsent {
+		t.Errorf("LoadDefaults() образца: путь %s, версия %s, отсутствует %t; want путь %s и версия байтов образца",
+			copied.DefaultsPath, copied.DefaultsVersion, copied.DefaultsAbsent, policy.DefaultsPath(db))
+	}
+	// The model is the one key without a value built into the program: the sample must not name
+	// it, so its effective value is the one built in — none.
+	settings, builtIn := copied.Settings(), empty.Settings()
+	if len(settings) != len(builtIn) {
+		t.Fatalf("settings образца: %d элементов; want по одному на каждый из %d ключей", len(settings), len(builtIn))
+	}
+	for key, want := range builtIn {
+		got := settings[key]
+		switch {
+		case key == "model":
+			if got.Value != nil || got.Source != policy.SourceBuiltIn {
+				t.Errorf("settings[model] = %+v; want nil из built-in: образец не называет модель", got)
+			}
+		case got.Source != policy.SourceDefaults:
+			t.Errorf("settings[%q] = %+v; want значение из defaults: образец не называет ключ", key, got)
+		case got.Value != want.Value:
+			t.Errorf("settings[%q] = %+v; want вшитое значение %v из defaults", key, got, want.Value)
+		}
+	}
+	if err := copied.WithoutModel(); err == nil || !strings.HasPrefix(err.Error(), "не задана модель ролей") {
+		t.Errorf("WithoutModel() образца = %v; want причина «не задана модель ролей»: служба с образцом не запускается", err)
+	}
+}
+
+// TestComposeAndTheEnvExampleKeepTheProjectAsTheOnlyLeadVariable covers change 003, section 8.1:
+// the service leader of compose.yml passes --worktrees, --model, --interval, --label and
+// --merge-method no more — the values come from the file of the defaults or from the policy of
+// the project —, and of the variables KILO_MAN_LEAD_* compose.yml and .env.example name
+// KILO_MAN_LEAD_PROJECT alone, until the service leads many projects (M4-01). The parameters of
+// the containers stay in .env.example, and the comment that came in place of the five variables
+// names the file of the defaults and the model in it.
+func TestComposeAndTheEnvExampleKeepTheProjectAsTheOnlyLeadVariable(t *testing.T) {
+	compose, err := os.ReadFile(filepath.Join("..", "..", "compose.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := os.ReadFile(filepath.Join("..", "..", ".env.example"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Every variable KILO_MAN_LEAD_* either file names is the project of the service.
+	lead := regexp.MustCompile(`KILO_MAN_LEAD_[A-Z_]*`)
+	for name, content := range map[string]string{"compose.yml": string(compose), ".env.example": string(env)} {
+		others := map[string]bool{}
+		for _, variable := range lead.FindAllString(content, -1) {
+			if variable != "KILO_MAN_LEAD_PROJECT" {
+				others[variable] = true
+			}
+		}
+		if len(others) > 0 {
+			t.Errorf("%s называет переменные %v; want только KILO_MAN_LEAD_PROJECT до M4-01", name,
+				slices.Sorted(maps.Keys(others)))
+		}
+	}
+	// service is the block of the service leader of compose.yml without its comments: from its
+	// name to the next service.
+	lines := strings.Split(string(compose), "\n")
+	start := -1
+	for i, line := range lines {
+		if line == "  leader:" {
+			start = i
+		}
+	}
+	if start < 0 {
+		t.Fatal("в compose.yml нет сервиса leader")
+	}
+	var service []string
+	for _, line := range lines[start+1:] {
+		if !strings.HasPrefix(line, "    ") {
+			break // the next service or a key of the file
+		}
+		if trimmed := strings.TrimSpace(line); trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+			service = append(service, line)
+		}
+	}
+	command := strings.Join(service, "\n")
+	if !strings.Contains(command, "--lead") || !strings.Contains(command, "${KILO_MAN_LEAD_PROJECT") {
+		t.Errorf("сервис leader без --lead или без --project ${KILO_MAN_LEAD_PROJECT}:\n%s", command)
+	}
+	var passed []string
+	for _, flag := range []string{"--worktrees", "--model", "--interval", "--label", "--merge-method"} {
+		if strings.Contains(command, flag) {
+			passed = append(passed, flag)
+		}
+	}
+	if len(passed) > 0 {
+		t.Errorf("сервис leader передаёт флаги %s; want значения из файла умолчаний или политики ТП:\n%s",
+			strings.Join(passed, ", "), command)
+	}
+	// The parameters of the containers stay, and the comment names the file of the defaults.
+	for _, key := range []string{"KILO_MAN_COORDINATOR_IMAGE", "KILO_MAN_EXECUTOR_IMAGE", "KILO_MAN_COORDINATOR_DATA",
+		"KILO_MAN_EXECUTOR_DATA", "KILO_MAN_SECRETS_DIR", "KILO_MAN_UID", "KILO_MAN_GID", "DOCKER_GID",
+		"KILO_MAN_SLOTS", "KILO_MAN_WEB_HOST", "KILO_MAN_WEB_USER", "KILO_MAN_WEB_TLS_CERT",
+		"KILO_MAN_WEB_TLS_KEY", "KILO_MAN_WEB_LISTEN", "KILO_MAN_WEB_PORT", "KILO_MAN_ANGIE_IMAGE",
+		"KILO_MAN_LEAD_PROJECT"} {
+		if !strings.Contains(string(env), "\n"+key+"=") {
+			t.Errorf("в .env.example нет параметра %s", key)
+		}
+	}
+	if !strings.Contains(string(env), "defaults.json") || !strings.Contains(string(env), "model") {
+		t.Errorf("комментарий .env.example не называет файл умолчаний и место модели в нём")
+	}
 }
