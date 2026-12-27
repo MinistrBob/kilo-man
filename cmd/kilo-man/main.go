@@ -1409,7 +1409,8 @@ const admitParams = "Укажите --db, положительный --task, --g
 // settings of the application a flag repeats — the model of the roles and the method of the
 // merge —, whose effective values the policy, the file of the defaults of the installation or
 // the program names. Every pointer is nil for a command without that flag: run passes the
-// branch and the model alone, merge the method, and only dispatch and merge pass them all.
+// branch and the model; dispatch everything but the method and the allowed paths; admit
+// everything but the model and the method; merge everything but the model.
 type governed struct {
 	repo     *string
 	base     *string

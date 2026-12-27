@@ -630,4 +630,22 @@ func TestTheReserveOfTheBackgroundPathTakesTheEffectiveLabel(t *testing.T) {
 		t.Errorf("Reserve() с меткой %s = %+v, %v, чтений меток %d; want резервацию: метка входа стоит над меткой политики",
 			DefaultLabel, got, err, gh.labelCalls)
 	}
+
+	// Метка из файла умолчаний установки: политика её не называет, а резерв фонового пути без
+	// метки во входе берёт её оттуда.
+	g := reserveFixture(t, nil)
+	if err := os.WriteFile(policy.DefaultsPath(g.db), []byte(`{"label": "km:defaults"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	g.gh.updated = putAt
+	fromDefaults := &pollStandIn{standIn: g.gh, labels: map[int][]string{8: {DefaultLabel}}}
+	if got, err := Reserve(ctx, g.st, fromDefaults, background); got != (Reservation{}) || !errors.Is(err, ErrLabelRemoved) ||
+		!strings.Contains(err.Error(), `меткой "km:defaults"`) {
+		t.Errorf("Reserve() без метки km:defaults = %+v, %v; want отмена с ErrLabelRemoved о метке km:defaults из файла умолчаний",
+			got, err)
+	}
+	fromDefaults.labels[8] = []string{"km:defaults"}
+	if got, err := Reserve(ctx, g.st, fromDefaults, background); err != nil || got.Task < 1 || got.Slot == nil {
+		t.Errorf("Reserve() с меткой km:defaults = %+v, %v; want резервация фонового пути", got, err)
+	}
 }
