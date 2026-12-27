@@ -80,11 +80,11 @@ type Exception struct {
 // the file of it.
 const CoordinatorDecision = "решение КМ: human."
 
-// decidedBy names the source of the decision of the coordinator by a flag of the human that is
+// DecidedBy names the source of the decision of the coordinator by a flag of the human that is
 // turned off — not a human —, by the file the effective value of the flag comes from: the file
 // of the defaults of the installation or the policy of the project, each by its version. The
 // value built into the program is on for every flag of the human, so it decides nothing here.
-func (e *Exception) decidedBy(flag string) string {
+func (e *Exception) DecidedBy(flag string) string {
 	if e.From[flag] == policy.SourceDefaults {
 		return "; " + CoordinatorDecision + flag + " = false (умолчания " + e.DefaultsVersion + ")"
 	}
@@ -94,7 +94,7 @@ func (e *Exception) decidedBy(flag string) string {
 // coordinatorDecision names the source of the decision that ends an attempt without success:
 // the coordinator by the flag human.exception, not a human.
 func (e *Exception) coordinatorDecision() string {
-	return e.decidedBy(policy.FlagException)
+	return e.DecidedBy(policy.FlagException)
 }
 
 // versionOf is the version of the object of the notice of the attempt: the commit of the pull

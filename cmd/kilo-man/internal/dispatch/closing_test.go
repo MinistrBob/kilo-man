@@ -279,7 +279,7 @@ func TestTheFlagOfTheClosingTurnedOffEndsTheWaitForTheOwner(t *testing.T) {
 	f.restart()
 	returned := f.step()
 	if returned.Stage != store.StageClosing || returned.SHA != headB || !strings.HasPrefix(returned.Reason, ResultConfirmed) ||
-		!strings.Contains(returned.Reason, f.config.Exception.decidedBy(CloseKind)) || len(f.gh.closes) != 0 {
+		!strings.Contains(returned.Reason, f.config.Exception.DecidedBy(CloseKind)) || len(f.gh.closes) != 0 {
 		t.Fatalf("Step() после смены флага = %+v, запросов %d; want возврат в %s с решением КМ", returned,
 			len(f.gh.closes), store.StageClosing)
 	}

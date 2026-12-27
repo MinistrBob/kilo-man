@@ -873,12 +873,12 @@ func TestTheDecisionOfTheCoordinatorNamesTheFileTheFlagComesFrom(t *testing.T) {
 		"; "+CoordinatorDecision+"exception = false (умолчания "+defaultsVersion+")"; got != want {
 		t.Errorf("решение КМ по исключению из умолчаний = %q; want %q", got, want)
 	}
-	if got, want := overTheDefaults(PRKind).decidedBy(PRKind),
+	if got, want := overTheDefaults(PRKind).DecidedBy(PRKind),
 		"; "+CoordinatorDecision+"pr = false (умолчания "+defaultsVersion+")"; got != want {
 		t.Errorf("решение КМ по мержу из умолчаний = %q; want %q", got, want)
 	}
 	// Флаг, названный политикой, и правило без источника называют политику.
-	if got, want := overTheDefaults(ExceptionKind).decidedBy(PRKind),
+	if got, want := overTheDefaults(ExceptionKind).DecidedBy(PRKind),
 		"; "+CoordinatorDecision+"pr = false (политика "+policyVersion+")"; got != want {
 		t.Errorf("решение КМ по флагу из политики = %q; want %q", got, want)
 	}

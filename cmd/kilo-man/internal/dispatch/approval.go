@@ -190,7 +190,7 @@ func (d *Dispatcher) waitedApproval(ctx context.Context, attempt store.Attempt, 
 			fmt.Sprintf("PR #%d слит вне КМ: вопрос об одобрении снят, мерж подтверждается шагом мержа", pull.Number))
 	}
 	if d.coordinatorDecides(latest.Kind) {
-		return d.backToReview(ctx, attempt, latest, latest.Reason+d.config.Exception.decidedBy(latest.Kind)+
+		return d.backToReview(ctx, attempt, latest, latest.Reason+d.config.Exception.DecidedBy(latest.Kind)+
 			"; одобрение не требуется, шаг мержа оценит допуск по правилу политики")
 	}
 	// A hold that asks the owner may be gone before any answer: the working branch is back at
