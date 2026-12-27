@@ -46,6 +46,11 @@ const sessionUsage = "kilo-man session --db <база SQLite> --call <id> [--for
 	"Результат бывает большим — перенаправляйте в файл на хосте. Рассуждения модели в GitHub не публикуются.\n"
 const webUsage = "kilo-man web --db <база SQLite> --listen <адрес> --user <имя> --password-file <файл> [--slots <предел>]\n"
 
+// policyCommandUsage is the usage line of the command policy. It is named apart from policyUsage
+// below — the paragraph of the general usage about the policy of a registered project, which
+// existed before the command and keeps its name.
+const policyCommandUsage = "kilo-man policy --db <база SQLite> [--project <ТП>]\n"
+
 // policyUsage says where the arguments in square brackets come from for a registered project: the
 // trusted parameters from its policy, and the settings of the application — the model of the roles
 // and the method of the merge — from their effective values, as change 003 says. Without a
@@ -56,7 +61,7 @@ const policyUsage = "\nДля зарегистрированного ТП реп
 // web from it in PR #38; TestUsageListsEveryCommand catches such a loss.
 const usage = "kilo-man — координатор разработки\n\nkilo-man [--help]\n" + checkSpecUsage + connectUsage +
 	runUsage + dispatchUsage + admitUsage + mergeUsage + executorUsage + coordinatorUsage +
-	confirmUsage + sessionUsage + webUsage + reserveUsage + policyUsage
+	confirmUsage + sessionUsage + webUsage + reserveUsage + policyCommandUsage + policyUsage
 
 // githubAPIEnv overrides the GitHub REST API base URL.
 const githubAPIEnv = "KILO_MAN_GITHUB_API_URL"
@@ -138,6 +143,19 @@ type reserveResult struct {
 	Repeated bool  `json:"repeated"`
 }
 
+// policyResult is the answer of policy: the file of the defaults of the installation — its path,
+// its version and the effective value of every setting of the application with its source —, and
+// with --project the registered project before them: its repository and the path and the version
+// of its policy.
+type policyResult struct {
+	Repo            string                    `json:"repo,omitempty"`
+	PolicyPath      string                    `json:"policy_path,omitempty"`
+	PolicyVersion   string                    `json:"policy_version,omitempty"`
+	DefaultsPath    string                    `json:"defaults_path"`
+	DefaultsVersion string                    `json:"defaults_version"`
+	Settings        map[string]policy.Setting `json:"settings"`
+}
+
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
@@ -172,6 +190,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runSession(args[1:], stdout, stderr)
 	case "web":
 		return runWeb(args[1:], stdout, stderr)
+	case "policy":
+		return runPolicy(args[1:], stdout, stderr)
 	}
 
 	fmt.Fprintf(stderr, "Неизвестный аргумент %q.\n", args[0])
@@ -436,6 +456,71 @@ func takenFromDefaults(settings policy.Policy) []string {
 			settings.Repo, flag, settings.DefaultsPath, takenOver[flag]))
 	}
 	return lines
+}
+
+// runPolicy describes the configuration of the installation — and, with --project, of one
+// registered project —, as change 003, section 10.5, says: the path and the version of the file
+// of the defaults and, with the project, of its policy, and the effective value of every setting
+// of the application with its source — policy, defaults or built-in. The command only reads: the
+// database is opened for reading only, GitHub is not asked and nothing is changed. The exit code
+// is 0 when the configuration can be used and 1 with the cause — the path and the text of
+// section 6 for a file that cannot be read or cannot be used, the project that is not registered
+// and the policy that names another repository —; 2 for wrong arguments.
+func runPolicy(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("policy", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.Usage = func() { fmt.Fprint(stderr, policyCommandUsage) }
+	db := flags.String("db", "", "база SQLite КМ, только для чтения")
+	project := flags.String("project", "", "зарегистрированный ТП в виде owner/name")
+	if err := flags.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	if flags.NArg() != 0 || *db == "" {
+		fmt.Fprintln(stderr, "Укажите --db без позиционных аргументов.")
+		flags.Usage()
+		return 2
+	}
+	// The command only reads: the database is opened for reading only — a base that is missing is
+	// not created, and one of a former schema is not migrated here. The file of the defaults is
+	// told by the directory of the base alone, but a base that is not there refuses the command
+	// all the same: a wrong path must not answer with the built-in values in silence.
+	st, err := store.OpenReadonly(*db)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer st.Close()
+	var result policyResult
+	if *project == "" {
+		defaults, err := policy.LoadDefaults(*db)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		result = policyResult{DefaultsPath: defaults.DefaultsPath, DefaultsVersion: defaults.DefaultsVersion,
+			Settings: defaults.Settings()}
+	} else {
+		registered, err := st.ProjectByName(context.Background(), *project)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		loaded, err := policyOf(st, registered)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		result = policyResult{Repo: loaded.Repo, PolicyPath: loaded.Path, PolicyVersion: loaded.Version,
+			DefaultsPath: loaded.DefaultsPath, DefaultsVersion: loaded.DefaultsVersion, Settings: loaded.Settings()}
+	}
+	if err := json.NewEncoder(stdout).Encode(result); err != nil {
+		fmt.Fprintf(stderr, "Не удалось вывести настройки: %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 // runReserve verifies the inputs of the assignment of the issue of the registered project and
