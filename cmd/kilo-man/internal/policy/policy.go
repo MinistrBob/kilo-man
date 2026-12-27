@@ -274,6 +274,58 @@ func LoadRegistered(db, path, name string) (Policy, error) {
 	return loaded, nil
 }
 
+// LoadDefaults reads the file of the defaults of the installation next to the database at db
+// alone, as every reader of a policy reads it, and returns the settings of the application over
+// it: the value the file names, else the value built into the program, so the source of every
+// value is SourceDefaults or SourceBuiltIn. The policy carries no key of a project — only the
+// settings, the path of the file and its version —: it describes the installation, as the
+// command policy does without --project. A file that is not there is no error: the built-in
+// values act, with the version of the file {}. A file that cannot be read is
+// ErrDefaultsUnavailable and one that cannot be used is ErrDefaultsInvalid; both name the path
+// and the cause.
+func LoadDefaults(db string) (Policy, error) {
+	def, err := readDefaults(DefaultsPath(db))
+	if err != nil {
+		return Policy{}, err
+	}
+	var loaded Policy
+	loaded.apply(settings{}, def)
+	return loaded, nil
+}
+
+// Setting is the effective value of one setting of the application with its source, as the
+// command policy prints it. The pause is a string in the Go notation — 30s, 1m0s —, and the
+// model without a value is nil.
+type Setting struct {
+	Value  any    `json:"value"`
+	Source Source `json:"source"`
+}
+
+// Settings returns the effective value of every setting of the application — each key of the
+// table of change 003, section 1, by its dotted name — with its source: one element for every
+// flag of human and agent, and for app_checks, label, merge_method, interval, model and
+// worktrees.
+func (p Policy) Settings() map[string]Setting {
+	values := make(map[string]Setting, len(HumanFlags)+len(AgentKeys)+6)
+	for _, flag := range HumanFlags {
+		values["human."+flag] = Setting{p.WaitsForTheHuman(flag), p.Source("human." + flag)}
+	}
+	for _, flag := range AgentKeys {
+		values["agent."+flag] = Setting{p.Agent[flag], p.Source("agent." + flag)}
+	}
+	var model any
+	if p.Model != "" {
+		model = p.Model
+	}
+	values["app_checks"] = Setting{p.AppChecks, p.Source("app_checks")}
+	values["label"] = Setting{p.Label, p.Source("label")}
+	values["merge_method"] = Setting{p.MergeMethod, p.Source("merge_method")}
+	values["interval"] = Setting{p.Interval.String(), p.Source("interval")}
+	values["model"] = Setting{model, p.Source("model")}
+	values["worktrees"] = Setting{p.Worktrees, p.Source("worktrees")}
+	return values
+}
+
 // Source says where the effective value of the setting comes from, by its dotted name — human.pr,
 // agent.automation, label and so on. A setting neither file names is built in, and so is every
 // setting of a value built without the files.

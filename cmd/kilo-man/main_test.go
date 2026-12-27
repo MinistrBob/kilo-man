@@ -47,6 +47,7 @@ func TestHelp(t *testing.T) {
 func TestUsageListsEveryCommand(t *testing.T) {
 	commands := []string{
 		"check-spec", "connect", "reserve", "run", "dispatch", "admit", "merge", "executor", "coordinator", "confirm", "session", "web",
+		"policy",
 	}
 	for _, args := range [][]string{nil, {"--help"}, {"-h"}} {
 		var stdout, stderr bytes.Buffer
@@ -2629,6 +2630,335 @@ func TestAnInstallationWithoutRegisteredProjectsDoesNotReadTheDefaults(t *testin
 	}
 	if said := service.stderr.String(); strings.Contains(said, "умолчания") || strings.Contains(said, "Конфигурация") {
 		t.Errorf("stderr = %q; want строки сверки без чтения умолчаний", said)
+	}
+}
+
+// policyOfTheProjectA is the policy of the project A of change 003, section 4: the keys of the
+// project alone, none of the settings of the application.
+const policyOfTheProjectA = `{
+  "repo": "example/tp-a",
+  "branches": {"working": "origin/develop", "release": "origin/main"},
+  "checks": [{"source": "github-actions", "name": "ci"}],
+  "paths": ["cmd/"],
+  "reviewer": "km-reviewer",
+  "initiators": ["km-owner"],
+  "spec": {
+    "repo": "/work/example/tp-a/tp",
+    "path": "docs/spec.md",
+    "ref": "origin/develop",
+    "accepted": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+  }
+}`
+
+// TestPolicyShowsTheEffectiveSettingsAndTheirSources covers change 003, section 10.5, and its
+// criterion 5: the command policy only reads. Without --project it describes the file of the
+// defaults of the installation — its path, its version and the effective value of every setting
+// of the application with its source —, and with it the effective settings of the registered
+// project with the path and the version of both files; the answers are the three examples of the
+// section. The database and the files stand as they were, and GitHub is not asked. A file that
+// cannot be read or cannot be used, a project that is not registered and a policy of another
+// project answer 1 with the cause — the path and the text of section 6.
+func TestPolicyShowsTheEffectiveSettingsAndTheirSources(t *testing.T) {
+	asks := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asks++
+		w.WriteHeader(http.StatusNotFound)
+		io.WriteString(w, `{"message":"Not Found"}`)
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+
+	root := t.TempDir()
+	policyPath, db := filepath.Join(root, "tp-a.json"), filepath.Join(root, "km.sqlite")
+	if err := os.WriteFile(policyPath, []byte(policyOfTheProjectA), 0644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	if _, err := st.RegisterProject(context.Background(), store.Project{RepoID: "R_kgLOA", Name: "example/tp-a",
+		PolicyPath: policyPath}); err != nil {
+		t.Fatalf("RegisterProject() error = %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	// command runs policy over the database and returns its code, the answer with the keys it was
+	// printed with, and the streams; the answer is zero when the code is not 0.
+	command := func(args ...string) (int, policyResult, map[string]json.RawMessage, string, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		code := run(append([]string{"policy", "--db", db}, args...), &stdout, &stderr)
+		var result policyResult
+		printed := map[string]json.RawMessage{}
+		if code == 0 {
+			if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+				t.Fatalf("policy(%q) = %d, stdout = %q: %v", args, code, stdout.String(), err)
+			}
+			if err := json.Unmarshal(stdout.Bytes(), &printed); err != nil {
+				t.Fatalf("policy(%q) = %d, stdout = %q: %v", args, code, stdout.String(), err)
+			}
+		}
+		return code, result, printed, stdout.String(), stderr.String()
+	}
+	// element is the element of settings as the command printed it.
+	element := func(out, name string) string {
+		t.Helper()
+		var answer, settings map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(out), &answer); err != nil {
+			t.Fatalf("policy = %s: %v", out, err)
+		}
+		if err := json.Unmarshal(answer["settings"], &settings); err != nil {
+			t.Fatalf("settings = %s: %v", answer["settings"], err)
+		}
+		return string(settings[name])
+	}
+	// names are the dotted names of the settings of the application, in the order of the table of
+	// change 003, section 1.
+	var names []string
+	for _, flag := range policy.HumanFlags {
+		names = append(names, "human."+flag)
+	}
+	for _, flag := range policy.AgentKeys {
+		names = append(names, "agent."+flag)
+	}
+	names = append(names, "app_checks", "label", "merge_method", "interval", "model", "worktrees")
+	// everySetting wants one element in settings for every key of the table, each with one of the
+	// three sources.
+	everySetting := func(result policyResult) {
+		t.Helper()
+		if len(result.Settings) != len(names) {
+			t.Errorf("в settings %d элементов; want по одному на каждый из %d ключей таблицы", len(result.Settings), len(names))
+		}
+		for _, name := range names {
+			setting, named := result.Settings[name]
+			if !named || (setting.Source != policy.SourcePolicy && setting.Source != policy.SourceDefaults &&
+				setting.Source != policy.SourceBuiltIn) {
+				t.Errorf("settings[%q] = %+v, %t; want элемент с источником policy, defaults или built-in", name, setting, named)
+			}
+		}
+	}
+	// wants the element of settings to be the value from the source.
+	wants := func(result policyResult, name string, value any, from policy.Source) {
+		t.Helper()
+		if got := result.Settings[name]; got.Value != value || got.Source != from {
+			t.Errorf("settings[%q] = %+v; want %v из %s", name, got, value, from)
+		}
+	}
+	// snapshot is what the command must leave as it was: every file of the directory of the
+	// database with the SHA-256 of its bytes. The files -wal and -shm of the base are not
+	// compared: a connection mode=ro touches them, as the panel and session do — the base itself
+	// stands as it was.
+	snapshot := func() map[string]string {
+		t.Helper()
+		got := map[string]string{}
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if name := entry.Name(); name == filepath.Base(db)+"-wal" || name == filepath.Base(db)+"-shm" {
+				continue
+			}
+			content, err := os.ReadFile(filepath.Join(root, entry.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got[entry.Name()] = sha256Of(string(content))
+		}
+		return got
+	}
+	// refused runs the command and wants the refusal: code 1, the cause on stderr and nothing on
+	// stdout.
+	refused := func(args []string, cause string) {
+		t.Helper()
+		code, _, _, out, errs := command(args...)
+		if code != 1 || out != "" || !strings.Contains(errs, cause) {
+			t.Errorf("policy(%q) = %d, stdout = %q, stderr = %q; want 1 с причиной %q", args, code, out, errs, cause)
+		}
+	}
+	withProject := []string{"--project", "example/tp-a"}
+
+	// The command has its own help, as every command has.
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"policy", "--help"}, &stdout, &stderr); code != 0 || stdout.Len() != 0 ||
+		!strings.Contains(stderr.String(), "kilo-man policy --db") {
+		t.Errorf("policy --help = %d, stdout = %q, stderr = %q; want 0 и справку", code, stdout.String(), stderr.String())
+	}
+
+	// Without the file of the defaults the command describes the installation with the values
+	// built into the program: the third example. The version is the one of the file {}, and the
+	// model has no value.
+	before := snapshot()
+	database := before["km.sqlite"]
+	code, result, printed, out, errs := command()
+	if code != 0 || errs != "" {
+		t.Fatalf("policy() = %d, stdout = %q, stderr = %q; want успех", code, out, errs)
+	}
+	if len(printed) != 3 || printed["defaults_path"] == nil || printed["defaults_version"] == nil || printed["settings"] == nil {
+		keys := ""
+		for key := range printed {
+			keys += " " + key
+		}
+		t.Errorf("ключи ответа без --project:%s; want defaults_path, defaults_version и settings", keys)
+	}
+	if result.DefaultsPath != policy.DefaultsPath(db) || result.DefaultsVersion != sha256Of("{}") {
+		t.Errorf("умолчания без файла = %s, версия %s; want путь %s и версия файла {}", result.DefaultsPath,
+			result.DefaultsVersion, policy.DefaultsPath(db))
+	}
+	wants(result, "human.pr", true, policy.SourceBuiltIn)
+	wants(result, "label", "status:ready", policy.SourceBuiltIn)
+	wants(result, "model", nil, policy.SourceBuiltIn)
+	if got := element(out, "model"); got != `{"value":null,"source":"built-in"}` {
+		t.Errorf("model без значения = %s; want значение null и вшитый источник", got)
+	}
+	everySetting(result)
+	if after := snapshot(); !reflect.DeepEqual(after, before) {
+		t.Errorf("файлы после команды = %v; want как были: %v", after, before)
+	}
+
+	// With the file of section 2 the command describes it: the second example.
+	defaultsPath := defaultsOf(t, db, defaultsOfTheInstallation)
+	code, result, printed, out, errs = command()
+	if code != 0 || errs != "" || len(printed) != 3 {
+		t.Fatalf("policy() с файлом умолчаний = %d, stdout = %q, stderr = %q; want успех с тремя ключами", code, out, errs)
+	}
+	if result.DefaultsPath != defaultsPath || result.DefaultsVersion != sha256Of(defaultsOfTheInstallation) {
+		t.Errorf("умолчания = %s, версия %s; want путь %s и версия SHA-256 байтов файла", result.DefaultsPath,
+			result.DefaultsVersion, defaultsPath)
+	}
+	wants(result, "human.pr", false, policy.SourceDefaults)
+	wants(result, "human.plan", true, policy.SourceBuiltIn)
+	wants(result, "worktrees", "/work", policy.SourceDefaults)
+	if got := element(out, "human.pr"); got != `{"value":false,"source":"defaults"}` {
+		t.Errorf("human.pr = %s; want значение false из умолчаний", got)
+	}
+	everySetting(result)
+
+	// With --project the command describes the effective settings of the project: the first
+	// example — both files with their versions, and every value with its source.
+	before = snapshot()
+	code, result, printed, out, errs = command(withProject...)
+	if code != 0 || errs != "" {
+		t.Fatalf("policy --project = %d, stdout = %q, stderr = %q; want успех", code, out, errs)
+	}
+	for _, key := range []string{"repo", "policy_path", "policy_version", "defaults_path", "defaults_version", "settings"} {
+		if printed[key] == nil {
+			t.Errorf("в ответе с --project нет %s: %s", key, out)
+		}
+	}
+	if len(printed) != 6 {
+		t.Errorf("в ответе с --project %d ключей; want шесть: %s", len(printed), out)
+	}
+	if result.Repo != "example/tp-a" || result.PolicyPath != policyPath || result.PolicyVersion != sha256Of(policyOfTheProjectA) ||
+		result.DefaultsPath != defaultsPath || result.DefaultsVersion != sha256Of(defaultsOfTheInstallation) {
+		t.Errorf("ответ = %s; want ТП example/tp-a, политика %s и умолчания %s с версиями SHA-256 их байтов",
+			out, policyPath, defaultsPath)
+	}
+	wants(result, "human.pr", false, policy.SourceDefaults)
+	wants(result, "human.exception", true, policy.SourceBuiltIn)
+	wants(result, "agent.automation", true, policy.SourceDefaults)
+	wants(result, "label", "status:ready", policy.SourceDefaults)
+	wants(result, "merge_method", "squash", policy.SourceDefaults)
+	wants(result, "interval", "30s", policy.SourceDefaults)
+	wants(result, "model", "provider/model", policy.SourceDefaults)
+	wants(result, "worktrees", "/work", policy.SourceDefaults)
+	everySetting(result)
+	if after := snapshot(); !reflect.DeepEqual(after, before) {
+		t.Errorf("файлы после команды = %v; want как были: %v", after, before)
+	}
+
+	// The policy is older than the file: a pause it names is shown from the policy, as a string in
+	// the Go notation.
+	named := strings.Replace(policyOfTheProjectA, `"reviewer"`, `"interval": "1m", "reviewer"`, 1)
+	if err := os.WriteFile(policyPath, []byte(named), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if code, result, _, out, errs = command(withProject...); code != 0 || errs != "" || result.PolicyVersion != sha256Of(named) {
+		t.Errorf("policy --project с интервалом в политике = %d, stdout = %q, stderr = %q; want успех с версией её байтов",
+			code, out, errs)
+	}
+	wants(result, "interval", "1m0s", policy.SourcePolicy)
+	wants(result, "merge_method", "squash", policy.SourceDefaults)
+	if err := os.WriteFile(policyPath, []byte(policyOfTheProjectA), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Without a model in either file the project has none: the value is null with the built-in
+	// source, as it is for the installation without the file.
+	defaultsOf(t, db, "{}")
+	if code, result, _, out, errs = command(withProject...); code != 0 || errs != "" || result.DefaultsVersion != sha256Of("{}") {
+		t.Errorf("policy --project над файлом {} = %d, stdout = %q, stderr = %q; want успех и версию файла {}", code, out, errs)
+	}
+	wants(result, "model", nil, policy.SourceBuiltIn)
+	wants(result, "human.pr", true, policy.SourceBuiltIn)
+	wants(result, "agent.automation", false, policy.SourceBuiltIn)
+	if got := element(out, "model"); got != `{"value":null,"source":"built-in"}` {
+		t.Errorf("model без значения у ТП = %s; want значение null и вшитый источник", got)
+	}
+	everySetting(result)
+
+	// A file of the defaults that cannot be used refuses both ways with the path and the cause of
+	// section 6 — the built-in values do not step in —, and so does a file that cannot be read.
+	defaultsOf(t, db, `{"human": {"pr": false}, "lable": "status:ready"}`)
+	cause := fmt.Sprintf("умолчания %s: недействительны: неизвестный ключ %q", defaultsPath, "lable")
+	refused(nil, cause)
+	refused(withProject, cause)
+	if err := os.Remove(defaultsPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(defaultsPath, 0755); err != nil {
+		t.Fatal(err)
+	}
+	cause = fmt.Sprintf("умолчания %s: недоступны: ", defaultsPath)
+	refused(nil, cause)
+	refused(withProject, cause)
+	if err := os.Remove(defaultsPath); err != nil {
+		t.Fatal(err)
+	}
+	defaultsOf(t, db, defaultsOfTheInstallation)
+
+	// The policy of the project is refused alike, and so is a policy of another project. Without
+	// --project the command reads the defaults alone and does not need the policy.
+	if err := os.WriteFile(policyPath, []byte(`{"repo": "example/tp-a", "lable": "status:ready"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	refused(withProject, fmt.Sprintf("политика %s: недействительна: неизвестный ключ %q", policyPath, "lable"))
+	if err := os.Remove(policyPath); err != nil {
+		t.Fatal(err)
+	}
+	refused(withProject, fmt.Sprintf("политика %s: недоступна: ", policyPath))
+	if code, _, _, out, errs = command(); code != 0 || errs != "" {
+		t.Errorf("policy() без политики ТП = %d, stdout = %q, stderr = %q; want умолчания описаны и без политики",
+			code, out, errs)
+	}
+	other := strings.Replace(policyOfTheProjectA, `"example/tp-a"`, `"example/tp-b"`, 1)
+	if err := os.WriteFile(policyPath, []byte(other), 0644); err != nil {
+		t.Fatal(err)
+	}
+	refused(withProject, "политика "+policyPath+" относится к ТП example/tp-b, а в базе зарегистрирован example/tp-a")
+	if err := os.WriteFile(policyPath, []byte(policyOfTheProjectA), 0644); err != nil {
+		t.Fatal(err)
+	}
+	refused([]string{"--project", "example/tp-b"}, "ТП example/tp-b не зарегистрирован в этой базе")
+
+	// The corrected files lift the refusal; the refusals changed neither the base nor the files,
+	// and GitHub was not asked once.
+	before = snapshot()
+	if code, result, _, _, errs = command(withProject...); code != 0 || errs != "" {
+		t.Errorf("policy --project после исправления = %d, stderr = %q; want успех", code, errs)
+	}
+	wants(result, "model", "provider/model", policy.SourceDefaults)
+	if after := snapshot(); !reflect.DeepEqual(after, before) {
+		t.Errorf("файлы после команды = %v; want как были: %v", after, before)
+	}
+	if after := snapshot(); after["km.sqlite"] != database {
+		t.Errorf("база после команды изменилась: %s; want %s", after["km.sqlite"], database)
+	}
+	if asks != 0 {
+		t.Errorf("обращений к GitHub %d; want 0: команда только читает", asks)
 	}
 }
 

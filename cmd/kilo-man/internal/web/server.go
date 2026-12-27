@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
@@ -102,6 +103,9 @@ type Section struct {
 type listView struct {
 	Layout layoutData
 	Overview
+	// Order is the link of the switch of the order of the list over the table: it offers the
+	// other order and keeps the filters of the milestone and the stage.
+	Order Choice
 	// Milestones are the links of the filter by milestone.
 	Milestones []Choice
 	// Stages are the links of the filter by stage.
@@ -132,7 +136,8 @@ type Choice struct {
 //	GET /tasks/{id}/state.json   the model of the card as JSON
 //	GET /assets/panel.css        the style sheet of the pages
 //
-// The list is filtered by the query parameters milestone and stage.
+// The list is filtered by the query parameters milestone and stage and ordered by sort:
+// number is the order by the number of the issue, anything else — the newest first.
 func Handler(reader *Reader, auth *Auth) http.Handler {
 	p := &panel{reader: reader, templates: map[string]*template.Template{
 		"list": page("list"), "card": page("card")}}
@@ -153,7 +158,8 @@ func page(name string) *template.Template {
 		ParseFS(pages, "templates/"+layoutTemplate, "templates/"+name+".html"))
 }
 
-// listPage shows the overview with the tasks the filters of the query select.
+// listPage shows the overview with the tasks the filters of the query select, in the order
+// the query asks for.
 func (p *panel) listPage(w http.ResponseWriter, r *http.Request) {
 	filter := filterOf(r)
 	overview, err := p.reader.Overview(r.Context(), filter)
@@ -163,17 +169,22 @@ func (p *panel) listPage(w http.ResponseWriter, r *http.Request) {
 	}
 	view := listView{Overview: overview, Layout: layoutData{Refresh: refreshSeconds, Title: "kilo-man — задачи",
 		Nav: navigationOf(overview, filter)}}
-	view.Milestones = append(view.Milestones, Choice{Label: "Все вехи", URL: filterLink("", filter.Stage),
+	// The switch over the table offers the other order and keeps the filters.
+	view.Order = Choice{Label: "По номеру", URL: filterLink(filter.Milestone, filter.Stage, SortNumber)}
+	if filter.Sort == SortNumber {
+		view.Order = Choice{Label: "Сначала новые", URL: filterLink(filter.Milestone, filter.Stage, "")}
+	}
+	view.Milestones = append(view.Milestones, Choice{Label: "Все вехи", URL: filterLink("", filter.Stage, filter.Sort),
 		Active: filter.Milestone == ""})
 	for _, milestone := range overview.Milestones {
-		view.Milestones = append(view.Milestones, Choice{Label: milestone, URL: filterLink(milestone, filter.Stage),
-			Active: milestone == filter.Milestone})
+		view.Milestones = append(view.Milestones, Choice{Label: milestone,
+			URL: filterLink(milestone, filter.Stage, filter.Sort), Active: milestone == filter.Milestone})
 	}
-	view.Stages = append(view.Stages, Choice{Label: "Все стадии", URL: filterLink(filter.Milestone, ""),
+	view.Stages = append(view.Stages, Choice{Label: "Все стадии", URL: filterLink(filter.Milestone, "", filter.Sort),
 		Active: filter.Stage == ""})
 	for _, stage := range stages {
-		view.Stages = append(view.Stages, Choice{Label: StageLabel(stage), URL: filterLink(filter.Milestone, stage),
-			Active: stage == filter.Stage})
+		view.Stages = append(view.Stages, Choice{Label: StageLabel(stage),
+			URL: filterLink(filter.Milestone, stage, filter.Sort), Active: stage == filter.Stage})
 	}
 	p.render(w, "list", view)
 }
@@ -225,21 +236,23 @@ func (p *panel) asset(w http.ResponseWriter, r *http.Request) {
 }
 
 // navigationOf returns the panel of the navigation of a page over the overview. «Задачи» leads
-// to the list without filters and counts every task of the database. An item of a stage leads
-// to the list with the stage, keeping the milestone of the filter, and counts the tasks that
-// open by its link; an item of a milestone keeps the stage of the filter. The open items are
-// the chosen values of the filter; when it chooses none, «Задачи» is the open one.
+// to the list without filters and in the default order and counts every task of the database.
+// An item of a stage leads to the list with the stage, keeping the milestone and the order of
+// the filter, and counts the tasks that open by its link; an item of a milestone keeps the
+// stage and the order of the filter. The open items are the chosen values of the filter; when
+// it chooses none, «Задачи» is the open one.
 func navigationOf(overview Overview, filter Filter) navigation {
 	nav := navigation{Tasks: Item{Label: "Задачи", URL: "/",
 		Active: filter.Milestone == "" && filter.Stage == "", Counted: true, Count: overview.Nav.Tasks},
 		Stages: []Item{}, Milestones: []Item{}}
 	for _, counter := range overview.Nav.Stages {
-		nav.Stages = append(nav.Stages, Item{Label: StageLabel(counter.Stage), URL: filterLink(filter.Milestone, counter.Stage),
+		nav.Stages = append(nav.Stages, Item{Label: StageLabel(counter.Stage),
+			URL:    filterLink(filter.Milestone, counter.Stage, filter.Sort),
 			Active: counter.Stage == filter.Stage, Counted: true, Count: counter.Count})
 	}
 	for _, milestone := range overview.Milestones {
-		nav.Milestones = append(nav.Milestones, Item{Label: milestone, URL: filterLink(milestone, filter.Stage),
-			Active: milestone == filter.Milestone})
+		nav.Milestones = append(nav.Milestones, Item{Label: milestone,
+			URL: filterLink(milestone, filter.Stage, filter.Sort), Active: milestone == filter.Milestone})
 	}
 	return nav
 }
@@ -259,10 +272,16 @@ func contentsOf(card Card) []Section {
 		Section{ID: "history", Title: "История"})
 }
 
-// filterOf reads the filters of the query: the milestone and the stage, empty for every one.
+// filterOf reads the filters of the query: the milestone and the stage, empty for every one,
+// and the order of the list — sort asks for the order by number with its value, anything else,
+// a missing or an unknown one included, is the default order, the newest first.
 func filterOf(r *http.Request) Filter {
 	query := r.URL.Query()
-	return Filter{Milestone: query.Get("milestone"), Stage: query.Get("stage")}
+	order := SortNewest
+	if query.Get("sort") == SortNumber {
+		order = SortNumber
+	}
+	return Filter{Milestone: query.Get("milestone"), Stage: query.Get("stage"), Sort: order}
 }
 
 // taskID reads the identifier of the task from the path; an unreadable one names no task.
@@ -271,19 +290,26 @@ func taskID(r *http.Request) int64 {
 	return id
 }
 
-// filterLink returns the address of the list with the filters set; an empty value drops one.
-func filterLink(milestone, stage string) string {
-	query := url.Values{}
-	if milestone != "" {
-		query.Set("milestone", milestone)
+// filterLink returns the address of the list with the filters and the order set: an empty value
+// drops a filter, and only the order by number is named — the default one needs no parameter.
+// The parameters stand in the order milestone, stage, sort: url.Values would encode them
+// alphabetically, with sort before stage.
+func filterLink(milestone, stage, sort string) string {
+	var parameters []string
+	add := func(name, value string) {
+		if value != "" {
+			parameters = append(parameters, name+"="+url.QueryEscape(value))
+		}
 	}
-	if stage != "" {
-		query.Set("stage", stage)
+	add("milestone", milestone)
+	add("stage", stage)
+	if sort == SortNumber {
+		add("sort", sort)
 	}
-	if encoded := query.Encode(); encoded != "" {
-		return "/?" + encoded
+	if len(parameters) == 0 {
+		return "/"
 	}
-	return "/"
+	return "/?" + strings.Join(parameters, "&")
 }
 
 // render answers the page as HTML: the layout executed with the data. The template of the page

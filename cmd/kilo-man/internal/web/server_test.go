@@ -8,10 +8,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
@@ -71,6 +73,31 @@ func stripColumns(t *testing.T, path string) {
 	} {
 		if _, err := db.Exec(statement); err != nil {
 			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+}
+
+// connect opens the database at path for writing: the tests bring the fixed database to the
+// state the coordinator does not make itself.
+func connect(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatalf("open %s: %v", path, err)
+	}
+	return db
+}
+
+// retime sets the time of the appearance of the tasks by the number of their issue: the fixture
+// stores the tasks one after another, so their time follows the number, and the tests of the
+// order give the tasks another one.
+func retime(t *testing.T, path string, created map[int]string) {
+	t.Helper()
+	db := connect(t, path)
+	defer db.Close()
+	for number, stamp := range created {
+		if _, err := db.Exec(`UPDATE tasks SET created_at = ? WHERE number = ?`, stamp, number); err != nil {
+			t.Fatalf("created_at задачи %d: %v", number, err)
 		}
 	}
 }
@@ -188,6 +215,178 @@ func TestListPageFiltersByMilestoneAndStage(t *testing.T) {
 			if strings.Contains(body, unwanted) {
 				t.Errorf("GET %s содержит %q", tc.target, unwanted)
 			}
+		}
+	}
+}
+
+// listed returns the numbers of the issues in the order the rows of the table of the tasks
+// name them — the table is the last one of the page —, and nothing when the table is empty.
+func listed(t *testing.T, body string) []int {
+	t.Helper()
+	from := strings.LastIndex(body, "<table")
+	if from < 0 {
+		t.Fatalf("страница не содержит таблицы задач:\n%s", body)
+	}
+	var numbers []int
+	for _, row := range regexp.MustCompile(`<a href="/tasks/\d+">#(\d+) `).FindAllStringSubmatch(body[from:], -1) {
+		number, _ := strconv.Atoi(row[1])
+		numbers = append(numbers, number)
+	}
+	return numbers
+}
+
+// TestListPageSwitchesTheOrderOfTheTasks covers the switch of the order over the table: by
+// default — and with an unknown or empty sort — the rows go by the time of appearance, the
+// newest first, and «По номеру» leads to the order by the number of the issue with the filters
+// kept; there «Сначала новые» leads back. Under the order by number the items of the
+// navigation and the filters carry it and keep the other filter; «Задачи» resets everything.
+func TestListPageSwitchesTheOrderOfTheTasks(t *testing.T) {
+	handler, path := panelFixture(t)
+	retime(t, path, appeared)
+	for _, tc := range []struct {
+		target string
+		link   string
+		other  string
+		want   []int
+	}{
+		{target: "/", link: `<a href="/?sort=number">По номеру</a>`, other: "Сначала новые", want: []int{16, 18, 17, 15}},
+		{target: "/?sort=number", link: `<a href="/">Сначала новые</a>`, other: "По номеру", want: []int{15, 16, 17, 18}},
+		{target: "/?sort=other", link: `<a href="/?sort=number">По номеру</a>`, other: "Сначала новые", want: []int{16, 18, 17, 15}},
+		{target: "/?sort=", link: `<a href="/?sort=number">По номеру</a>`, other: "Сначала новые", want: []int{16, 18, 17, 15}},
+		{target: "/?milestone=M1&stage=queue", link: `<a href="/?milestone=M1&amp;stage=queue&amp;sort=number">По номеру</a>`,
+			other: "Сначала новые", want: nil},
+	} {
+		got := get(handler, tc.target, owner, password)
+		body := got.Body.String()
+		if got.Code != http.StatusOK {
+			t.Errorf("GET %s = %d; want 200", tc.target, got.Code)
+			continue
+		}
+		// Переключатель стоит над таблицей задач — последней таблицей страницы.
+		if at := strings.Index(body, tc.link); at < 0 || at > strings.LastIndex(body, "<table") {
+			t.Errorf("GET %s: переключатель %q не над таблицей", tc.target, tc.link)
+		}
+		if strings.Contains(body, tc.other) {
+			t.Errorf("GET %s содержит %q — подпись другого порядка", tc.target, tc.other)
+		}
+		if rows := listed(t, body); !reflect.DeepEqual(rows, tc.want) {
+			t.Errorf("GET %s: строки задач %v; want %v", tc.target, rows, tc.want)
+		}
+	}
+
+	// Порядок «По номеру» несут переключатель, пункты навигации и связки фильтров, сохраняя
+	// другой фильтр; «Задачи» сбрасывает фильтры и порядок.
+	byNumber := get(handler, "/?milestone=M1&sort=number", owner, password).Body.String()
+	for _, want := range []string{
+		`<a href="/?milestone=M1">Сначала новые</a>`,
+		`href="/?sort=number">Все вехи</a>`, `href="/?milestone=M1&amp;sort=number" class="active">Все стадии</a>`,
+		`href="/?milestone=M1&amp;stage=queue&amp;sort=number">`,
+	} {
+		if !strings.Contains(byNumber, want) {
+			t.Errorf("список по номеру не содержит %q", want)
+		}
+	}
+	if active, hasCount, href := navItemLabelled(t, byNumber, "M1"); !active || hasCount || href != "/?milestone=M1&amp;sort=number" {
+		t.Errorf("пункт вехи M1 по номеру: открыт %v, счётчик есть %v, адрес %q; want открыт с порядком", active, hasCount, href)
+	}
+	if active, hasCount, count := navItem(t, byNumber, "/"); active || !hasCount || count != "4" {
+		t.Errorf("пункт «Задачи» по номеру: открыт %v, счётчик %q (есть %v); want закрыт со счётчиком 4", active, count, hasCount)
+	}
+
+	// По умолчанию ни один пункт навигации и ни одна связка порядка не несут; переключатель
+	// предлагает порядок по номеру и сохраняет веху.
+	newest := get(handler, "/?milestone=M1", owner, password).Body.String()
+	for _, want := range []string{
+		`<a href="/?milestone=M1&amp;sort=number">По номеру</a>`,
+		`href="/?milestone=M1&amp;stage=queue">`, `href="/">Все вехи</a>`, `href="/?milestone=M1" class="active">Все стадии</a>`,
+	} {
+		if !strings.Contains(newest, want) {
+			t.Errorf("список по умолчанию не содержит %q", want)
+		}
+	}
+	if active, hasCount, href := navItemLabelled(t, newest, "M1"); !active || hasCount || href != "/?milestone=M1" {
+		t.Errorf("пункт вехи M1 по умолчанию: открыт %v, счётчик есть %v, адрес %q; want открыт без порядка", active, hasCount, href)
+	}
+}
+
+// TestStateJSONOrdersTheTasksLikeThePage covers the model of the overview: the parameter sort is
+// read by the same filterOf as the page — Sort is newest without the parameter and with an
+// unknown or empty value, number with sort=number —, the tasks go in the order of the list,
+// and every element carries the time of its appearance.
+func TestStateJSONOrdersTheTasksLikeThePage(t *testing.T) {
+	handler, path := panelFixture(t)
+	retime(t, path, appeared)
+	for _, tc := range []struct {
+		target string
+		sort   string
+		want   []int
+	}{
+		{target: "/state.json", sort: SortNewest, want: []int{16, 18, 17, 15}},
+		{target: "/state.json?sort=number", sort: SortNumber, want: []int{15, 16, 17, 18}},
+		{target: "/state.json?sort=other", sort: SortNewest, want: []int{16, 18, 17, 15}},
+		{target: "/state.json?sort=", sort: SortNewest, want: []int{16, 18, 17, 15}},
+	} {
+		got := get(handler, tc.target, owner, password)
+		var overview Overview
+		if got.Code != http.StatusOK || json.Unmarshal(got.Body.Bytes(), &overview) != nil {
+			t.Errorf("GET %s = %d, %s; want 200 с моделью обзора", tc.target, got.Code, got.Body.String())
+			continue
+		}
+		if overview.Filter.Sort != tc.sort || !reflect.DeepEqual(issueNumbers(overview.Tasks), tc.want) {
+			t.Errorf("GET %s: Sort = %q, задачи %v; want %q и %v", tc.target, overview.Filter.Sort,
+				issueNumbers(overview.Tasks), tc.sort, tc.want)
+		}
+		// Имя поля в JSON — имя поля Go, как у прочих полей модели, без тегов.
+		if !strings.Contains(got.Body.String(), `"Sort":"`+tc.sort+`"`) {
+			t.Errorf("GET %s не несёт %q", tc.target, `"Sort":"`+tc.sort+`"`)
+		}
+		for _, row := range overview.Tasks {
+			want, err := time.Parse(time.RFC3339Nano, appeared[row.Number])
+			if err != nil || !row.CreatedAt.Equal(want) {
+				t.Errorf("GET %s: задача %d с CreatedAt %v; want %s", tc.target, row.Number, row.CreatedAt,
+					appeared[row.Number])
+			}
+		}
+	}
+	// Поле времени появления в элементе tasks названо по полю Go, как прочие поля модели.
+	if body := get(handler, "/state.json", owner, password).Body.String(); !strings.Contains(body,
+		`"CreatedAt":"2026-12-26T10:05:00Z"`) {
+		t.Errorf("state.json не несёт CreatedAt у элемента tasks:\n%s", body)
+	}
+}
+
+// TestSortParameterIsReadByTheListAlone covers the bounds of the order: the parameter sort
+// changes neither the card nor its model, and the order has no address of its own.
+func TestSortParameterIsReadByTheListAlone(t *testing.T) {
+	handler, _ := panelFixture(t)
+	for _, target := range []string{"/tasks/1", "/tasks/1/state.json"} {
+		plain := get(handler, target, owner, password)
+		ordered := get(handler, target+"?sort=number", owner, password)
+		if plain.Code != http.StatusOK || ordered.Code != http.StatusOK || ordered.Body.String() != plain.Body.String() {
+			t.Errorf("GET %s?sort=number = %d, %q; want ответ GET %s = %d без изменений", target, ordered.Code,
+				ordered.Body.String(), target, plain.Code)
+		}
+	}
+	if got := get(handler, "/by-number", owner, password); got.Code != http.StatusNotFound {
+		t.Errorf("GET /by-number = %d; want 404: у порядка нет своего адреса", got.Code)
+	}
+}
+
+// A time of appearance that does not parse is an error of reading the database: 503 with the
+// cause, as every error of reading is, whichever order is asked for.
+func TestUnreadableTimeOfAppearanceIs503WithTheCause(t *testing.T) {
+	handler, path := panelFixture(t)
+	db := connect(t, path)
+	defer db.Close()
+	if _, err := db.Exec(`UPDATE tasks SET created_at = 'не время' WHERE number = 15`); err != nil {
+		t.Fatalf("created_at задачи 15: %v", err)
+	}
+	for _, target := range []string{"/", "/?sort=number", "/state.json"} {
+		got := get(handler, target, owner, password)
+		body := got.Body.String()
+		if got.Code != http.StatusServiceUnavailable || !strings.Contains(body, "База недоступна") ||
+			!strings.Contains(body, "чтение задач") || strings.Contains(body, "<!DOCTYPE") {
+			t.Errorf("GET %s с неразбираемым временем = %d, %q; want 503 с причиной", target, got.Code, body)
 		}
 	}
 }
