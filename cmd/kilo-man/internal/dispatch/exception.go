@@ -76,6 +76,12 @@ type Exception struct {
 	// dispatcher build it, names the policy alone.
 	From            map[string]policy.Source
 	DefaultsVersion string
+	// FlagsVersion is the fold of the effective flags of the project — human.* and agent.* —
+	// (policy.Policy.FlagsVersion). Every notice the dispatcher stores carries it with the two
+	// versions, and a decision is checked against it before it acts (notice.Recheck): the same
+	// policy under other effective flags asks the question anew. Empty in a rule built without
+	// it: then a notice or a decision is checked by the policy alone.
+	FlagsVersion string
 }
 
 // CoordinatorDecision starts the part of a reason that names the source of a decision of the
@@ -242,9 +248,11 @@ func (d *Dispatcher) exceptionNotice(task store.Task, attempt store.Attempt, cau
 			{Action: notice.ActionReject, Title: "Прекратить работу над задачей: попытка завершится без успеха, " +
 				"потомки задачи останутся заблокированы"},
 		},
-		Number:        task.Number,
-		Discussion:    task.URL,
-		PolicyVersion: d.config.Exception.Version,
+		Number:          task.Number,
+		Discussion:      task.URL,
+		PolicyVersion:   d.config.Exception.Version,
+		DefaultsVersion: d.config.Exception.DefaultsVersion,
+		FlagsVersion:    d.config.Exception.FlagsVersion,
 	}
 }
 
@@ -376,14 +384,15 @@ func (d *Dispatcher) waited(ctx context.Context, attempt store.Attempt) (Result,
 // — a comment with a line of an answer that decides nothing, or the label of the wait taken
 // off — is kept with the notice, for the panel to show the owner why it decides nothing; a
 // discussion that holds no answer yet clears the cause. The record is written when the cause
-// changed only: a poll writes nothing. An open notice of another version of the policy is
-// issued anew under the one that stands now (reissue): its refusal is not kept — the former
-// notice is closed, and the next step reads the discussion for the new one —, and Cause names
-// the reissue.
+// changed only: a poll writes nothing. An open notice under another version of the policy, or
+// under other effective flags of the project — the file of the defaults was edited in a flag
+// the project takes from it —, is issued anew under what stands now (reissue): its refusal is
+// not kept — the former notice is closed, and the next step reads the discussion for the new
+// one —, and Cause names the reissue.
 func (d *Dispatcher) unanswered(ctx context.Context, saved Result, latest store.Notice,
 	got notice.Result) (Result, error) {
 	kept := Result{Stage: saved.Stage, Reason: saved.Reason, SHA: saved.SHA, Cause: got.Cause}
-	if latest.PolicyVersion == d.config.Exception.Version {
+	if d.underTheRule(latest) {
 		refusal := ""
 		if got.Refused {
 			refusal = got.Cause
@@ -405,33 +414,49 @@ func (d *Dispatcher) unanswered(ctx context.Context, saved Result, latest store.
 	return kept, nil
 }
 
-// reissue issues the open notice anew under the version of the policy that stands now and
-// returns it with true. The policy may change while the attempt waits — the owner edits the file
-// of the policy —, and the wait must not become unsolvable by that: the former notice is closed
-// as superseded, and the same question — the object and its version, the cause, the decisions
-// and the discussion — is stored with its own identifier and its delivery event under the
-// current version of the policy; the cause names that version where it named the former one.
-// The answer of the owner names the new identifier; an answer by the former one decides
-// nothing. The discussion is read for the former notice before the notice comes here: an answer
-// the owner wrote before is taken and checked by the rule of the policy (notice.Recheck) — a
-// decision under another version of the policy is taken back and asked anew —, and only without
-// an answer is the notice issued anew. A notice that is not open, or that stands under the
-// version of the policy that stands now, is returned with false and nothing is stored.
+// underTheRule reports whether the open notice stands under the policy that stands now: under
+// its version and under its effective flags, as the rule of the config names them. A notice
+// without a fold — of a former version of the program — stands under any fold
+// (store.SameFlags), so the update of the program alone issues nothing anew.
+func (d *Dispatcher) underTheRule(latest store.Notice) bool {
+	return latest.PolicyVersion == d.config.Exception.Version &&
+		store.SameFlags(latest.FlagsVersion, d.config.Exception.FlagsVersion)
+}
+
+// reissue issues the open notice anew under the policy that stands now and returns it with
+// true. The policy may change while the attempt waits — the owner edits the file of the policy,
+// or the file of the defaults in a flag the project takes from it —, and the wait must not
+// become unsolvable by that: the former notice is closed as superseded, and the same question —
+// the object and its version, the cause, the decisions and the discussion — is stored with its
+// own identifier and its delivery event under the current version of the policy, the current
+// version of the defaults and the current fold of the flags; the cause names the version of the
+// policy where it named the former one. The answer of the owner names the new identifier; an
+// answer by the former one decides nothing. The discussion is read for the former notice before
+// the notice comes here: an answer the owner wrote before is taken and checked by the rule of
+// the policy (notice.Recheck) — a decision under another version of the policy or under other
+// flags is taken back and asked anew —, and only without an answer is the notice issued anew.
+// A notice that is not open, or that stands under the policy that stands now, is returned with
+// false and nothing is stored.
 func (d *Dispatcher) reissue(ctx context.Context, latest store.Notice) (store.Notice, bool, error) {
-	if latest.State != store.NoticeOpen || latest.PolicyVersion == d.config.Exception.Version {
+	if latest.State != store.NoticeOpen || d.underTheRule(latest) {
 		return store.Notice{}, false, nil
 	}
 	n := latest
 	n.ID, n.State, n.Refusal = 0, "", ""
-	n.PolicyVersion = d.config.Exception.Version
+	n.PolicyVersion, n.DefaultsVersion, n.FlagsVersion = d.config.Exception.Version,
+		d.config.Exception.DefaultsVersion, d.config.Exception.FlagsVersion
 	n.Reason = strings.ReplaceAll(latest.Reason, latest.PolicyVersion, n.PolicyVersion)
 	return d.store.WaitForDecision(ctx, n)
 }
 
 // reissuedCause says in the cause of a step that the notice was issued anew because the policy
-// changed: the former identifier, the version of the policy that stands now and the identifier
-// the answer names from now on.
+// or its effective flags changed: the former identifier, the version of the policy that stands
+// now and the identifier the answer names from now on.
 func reissuedCause(latest, reissued store.Notice) string {
+	if latest.PolicyVersion == reissued.PolicyVersion {
+		return fmt.Sprintf("; действующие флаги изменились: обращение %d переиздано как обращение %d",
+			latest.ID, reissued.ID)
+	}
 	return fmt.Sprintf("; политика изменилась: обращение %d переиздано под версией %s как обращение %d",
 		latest.ID, reissued.PolicyVersion, reissued.ID)
 }
@@ -445,7 +470,8 @@ func reissuedCause(latest, reissued store.Notice) string {
 // budget is granted by an explicit decision alone. A wait for a pull request returns to the
 // developer instead: a wait that ran out is not waited for again.
 func (d *Dispatcher) decided(ctx context.Context, attempt store.Attempt, decision store.Decision) (Result, error) {
-	stands, err := notice.Recheck(ctx, d.store, decision, d.config.Exception.Version, versionOf(attempt))
+	stands, err := notice.Recheck(ctx, d.store, decision, d.config.Exception.Version, versionOf(attempt),
+		d.config.Exception.FlagsVersion)
 	if err != nil {
 		return Result{}, err
 	}

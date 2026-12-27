@@ -1078,6 +1078,114 @@ func TestThePolicyNamesTheFiveSettingsOfTheService(t *testing.T) {
 	}
 }
 
+// The canonical records of the effective flags the folds of the tests are taken of: the two
+// objects agent and human with the value of every flag, the keys in order.
+const (
+	// flagsBuiltIn is the record without the files: every flag of the human on, of the agent off.
+	flagsBuiltIn = `{"agent":{"automation":false,"branch_autoupdate":false},"human":{"change":true,"cleanup":true,` +
+		`"close_issue":true,"exception":true,"milestone":true,"plan":true,"pr":true,"production":true,"protected":true,` +
+		`"release":true,"spec":true}}`
+	// flagsOfA is the record of the project A over the file of the defaults of section 2: human.pr
+	// and agent.automation come from the file, the rest is built in.
+	flagsOfA = `{"agent":{"automation":true,"branch_autoupdate":false},"human":{"change":true,"cleanup":true,` +
+		`"close_issue":true,"exception":true,"milestone":true,"plan":true,"pr":false,"production":true,` +
+		`"protected":true,"release":true,"spec":true}}`
+	// flagsOfB is the record of the project B over the same file: human.pr, human.exception,
+	// agent.automation and agent.branch_autoupdate come from its policy, the rest is built in.
+	flagsOfB = `{"agent":{"automation":false,"branch_autoupdate":true},"human":{"change":true,"cleanup":true,` +
+		`"close_issue":true,"exception":false,"milestone":true,"plan":true,"pr":true,"production":true,` +
+		`"protected":true,"release":true,"spec":true}}`
+)
+
+// fold is the version of the record: the SHA-256 of its bytes.
+func fold(record string) string {
+	sum := sha256.Sum256([]byte(record))
+	return hex.EncodeToString(sum[:])
+}
+
+// TestFlagsVersionIsTheFoldOfTheEffectiveFlags covers change 003, section 7.3: the fold of the
+// policy is the SHA-256 of the canonical JSON record of the objects human and agent with the
+// values that act. The fold follows the effective values alone: the project A takes two of them
+// from the file of the defaults and the project B four from its policy, and each has its own
+// fold; a policy that names the same values the file gave another has the same fold; a file that
+// changes any other setting — interval, label, merge_method, model, worktrees, app_checks —
+// changes the version of the defaults and leaves the fold as it was; the missing file and the
+// file {} give one fold. A value built in code without the files folds like the built-in values.
+func TestFlagsVersionIsTheFoldOfTheEffectiveFlags(t *testing.T) {
+	for _, tc := range []struct {
+		name, policy, defaults, record string
+	}{
+		{"project A over the file of section 2", projectA, installationDefaults, flagsOfA},
+		{"project B over the file of section 2", projectB, installationDefaults, flagsOfB},
+		{"project A without the file", projectA, "", flagsBuiltIn},
+		{"the file {}", projectA, "{}", flagsBuiltIn},
+		{"project B without the file", projectB, "", flagsOfB},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := bare(t)
+			if tc.defaults != "" {
+				db = withDefaults(t, tc.defaults)
+			}
+			loaded, err := Load(db, write(t, "policy.json", tc.policy))
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if got, want := loaded.FlagsVersion(), fold(tc.record); got != want {
+				t.Errorf("FlagsVersion() = %q; want свёртка %q записи %s", got, want, tc.record)
+			}
+		})
+	}
+	if flagsOfA == flagsOfB || flagsOfA == flagsBuiltIn || flagsOfB == flagsBuiltIn {
+		t.Errorf("записи флагов должны различаться: A берёт два флага из умолчаний, B — четыре из политики")
+	}
+
+	// Та же действующая величина из другого источника: политика, назвавшая сама то, что файл дал
+	// проекту A, сворачивается так же, а версия политики у неё иная.
+	same := edit(`"repo"`, `"human": {"pr": false}, "agent": {"automation": true}, "repo"`)
+	named, err := load(t, write(t, "same.json", same))
+	if err != nil {
+		t.Fatalf("Load() политики с теми же флагами error = %v", err)
+	}
+	if named.FlagsVersion() != fold(flagsOfA) || named.Source("human.pr") != SourcePolicy {
+		t.Errorf("FlagsVersion() политики с теми же значениями = %q, human.pr из %s; want свёртка %q записи %s: "+
+			"свёртка следует действующей величине, не источнику", named.FlagsVersion(), named.Source("human.pr"),
+			fold(flagsOfA), flagsOfA)
+	}
+
+	// Правка прочих настроек умолчаний меняет версию умолчаний и не трогает свёртку.
+	for _, tc := range []struct{ name, old, new string }{
+		{"interval", `"interval": "30s"`, `"interval": "1m"`},
+		{"label", `"label": "status:ready"`, `"label": "km:ready"`},
+		{"merge_method", `"merge_method": "squash"`, `"merge_method": "merge"`},
+		{"model", `"model": "provider/model"`, `"model": "other/model"`},
+		{"worktrees", `"worktrees": "/work"`, `"worktrees": "/srv/work"`},
+		{"app_checks", `"app_checks": false`, `"app_checks": true`},
+	} {
+		t.Run("the file changes "+tc.name, func(t *testing.T) {
+			edited := strings.Replace(installationDefaults, tc.old, tc.new, 1)
+			if edited == installationDefaults {
+				t.Fatalf("правка %s не нашла %q в файле умолчаний", tc.name, tc.old)
+			}
+			loaded, err := Load(withDefaults(t, edited), write(t, "a.json", projectA))
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if loaded.FlagsVersion() != fold(flagsOfA) || loaded.DefaultsVersion == fold(installationDefaults) ||
+				loaded.DefaultsVersion != fold(edited) {
+				t.Errorf("после правки %s: свёртка = %q, версия умолчаний = %q; want свёртка %q без изменений и версия "+
+					"умолчаний %q правленого файла", tc.name, loaded.FlagsVersion(), loaded.DefaultsVersion,
+					fold(flagsOfA), fold(edited))
+			}
+		})
+	}
+
+	// Значение, собранное в коде без файлов, сворачивается как вшитые величины.
+	if built := (Policy{Version: "v1"}); built.FlagsVersion() != fold(flagsBuiltIn) {
+		t.Errorf("FlagsVersion() без файлов = %q; want свёртка %q вшитых значений", built.FlagsVersion(),
+			fold(flagsBuiltIn))
+	}
+}
+
 // TestAValueBuiltWithoutTheFilesTakesEverythingFromTheProgram covers a policy built in code,
 // without the files: it waits for the human, leads nothing and takes every setting from the
 // program.

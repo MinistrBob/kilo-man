@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -209,8 +210,8 @@ func TestUpdateOfTheM1DatabaseKeepsEveryRecord(t *testing.T) {
 		t.Fatalf("Open() базы M1 error = %v", err)
 	}
 	applied, err := updated.Migrations(ctx)
-	if err != nil || len(applied) != 7 {
-		t.Fatalf("Migrations() после обновления = %+v, %v; want версии с 1 по 7", applied, err)
+	if err != nil || len(applied) != 8 {
+		t.Fatalf("Migrations() после обновления = %+v, %v; want версии с 1 по 8", applied, err)
 	}
 	for i, change := range migrations {
 		if applied[i].Version != change.version || applied[i].AppliedAt.IsZero() {
@@ -232,18 +233,34 @@ func TestUpdateOfTheM1DatabaseKeepsEveryRecord(t *testing.T) {
 	if err := updated.ResultConfirmed(ctx, 1, "dddd0000", time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)); err != nil {
 		t.Fatalf("ResultConfirmed() после обновления error = %v", err)
 	}
-	// Миграция 3 даёт обновленной базе ожидание решения: обращение, событие доставки и решение.
+	// Миграция 3 даёт обновленной базе ожидание решения: обращение, событие доставки и решение;
+	// миграция 8 — столбцы версии умолчаний и свёртки флагов: обращение хранит их, решение копирует.
+	for _, part := range []struct{ table, column string }{
+		{"notices", "defaults_version"}, {"notices", "flags_version"},
+		{"decisions", "defaults_version"}, {"decisions", "flags_version"},
+	} {
+		if !columnOf(t, updated.db, part.table, part.column) {
+			t.Errorf("после обновления в таблице %s нет столбца %s; want столбец миграции 8", part.table, part.column)
+		}
+	}
 	wait, created, err := updated.WaitForDecision(ctx, Notice{RepoID: "R_kgDOB", Kind: "exception", Object: "issue 12",
 		Version: "bbbb0000", Reason: "две правки оставили ту же ошибку", Question: "Повторять ли выдачу?",
 		Options: []Option{{Action: "approve", Title: "Повторить"}}, Number: 12,
-		Discussion: "https://github.com/example/tp/issues/12", PolicyVersion: "policy-1"})
+		Discussion: "https://github.com/example/tp/issues/12", PolicyVersion: "policy-1",
+		DefaultsVersion: "defaults-1", FlagsVersion: "flags-1"})
 	if err != nil || !created {
 		t.Fatalf("WaitForDecision() после обновления = %+v, %t, %v; want сохранённое обращение", wait, created, err)
 	}
-	if _, err := updated.ResolveNotice(ctx, wait.ID, Answer{Action: "approve", Author: "MinistrBob",
+	if wait.DefaultsVersion != "defaults-1" || wait.FlagsVersion != "flags-1" {
+		t.Errorf("WaitForDecision() после обновления: версия умолчаний %q, свёртка %q; want defaults-1 и flags-1",
+			wait.DefaultsVersion, wait.FlagsVersion)
+	}
+	if decision, err := updated.ResolveNotice(ctx, wait.ID, Answer{Action: "approve", Author: "MinistrBob",
 		CommentID: "IC_9", CommentURL: "https://github.com/example/tp/issues/12#issuecomment-9",
-		At: time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)}); err != nil {
-		t.Fatalf("ResolveNotice() после обновления error = %v", err)
+		At: time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)}); err != nil || decision.PolicyVersion != "policy-1" ||
+		decision.DefaultsVersion != "defaults-1" || decision.FlagsVersion != "flags-1" {
+		t.Fatalf("ResolveNotice() после обновления = %+v, %v; want решение с версиями и свёрткой своего обращения",
+			decision, err)
 	}
 	if err := updated.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
@@ -447,4 +464,196 @@ func TestNewDatabaseRecordsTheMigrationsOnce(t *testing.T) {
 	if !reflect.DeepEqual(dump(t, path, []string{"schema_migrations"}), before) {
 		t.Errorf("повторное открытие изменило записи миграций")
 	}
+}
+
+// formerNotice and formerDecision are the inserts of the former image of the program — the build
+// before migration 8 —: they name the columns of before the migration alone.
+const (
+	formerNotice = `INSERT INTO notices (repo_id, attempt_id, kind, object, version, reason, question, options, number,
+		discussion, policy_version, state, created_at, updated_at)
+		VALUES (?, ?, 'pr', ?, ?, 'мерж ждёт решения', 'Выполнить мерж?', '[{"action":"approve","title":"Выполнить мерж"}]', ?,
+		?, 'policy-1', 'open', '2026-12-16T10:00:00Z', '2026-12-16T10:00:00Z')`
+	formerDecision = `INSERT INTO decisions (notice_id, repo_id, kind, object, version, action, author, comment_id,
+		comment_url, policy_version, created_at)
+		SELECT id, repo_id, kind, object, version, 'approve', 'MinistrBob', 'IC_1', 'u', policy_version,
+		'2026-12-16T10:05:00Z' FROM notices WHERE id = ?`
+)
+
+// TestTheVersionsOfTheNoticeAreAddedWhereTheyAreMissing covers migration 8 (change 003, section
+// 7.3): the tables of the notices and of the decisions get the columns of the version of the
+// defaults and of the fold of the flags — empty for a record of the former version of the
+// program —; the connection for reading only refuses the database until the coordinator opens it,
+// so the panel of the new version answers 503 with the cause; the former image writes and reads
+// both tables on the new schema as before, by the former columns alone; the table projects stands
+// as it was; and the migration adds a column only where it is missing, so a database that carries
+// the columns without the record of the version is opened without a refusal.
+func TestTheVersionsOfTheNoticeAreAddedWhereTheyAreMissing(t *testing.T) {
+	st, path := open(t)
+	ctx := context.Background()
+	reserved, err := st.Reserve(ctx, issue("R_kgDOB", "I_12", 12, "Задача в ожидании"), 2)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	attempt := reserved.Attempt.ID
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	// Прежняя схема — без столбцов миграции 8 и без её записи — и прежний образ программы: открытое
+	// и решённое обращения с событиями доставки и решение, записанные прежними столбцами.
+	former, err := sql.Open("sqlite", "file:"+path+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatalf("open the database of the former schema: %v", err)
+	}
+	for _, statement := range []string{
+		`ALTER TABLE notices DROP COLUMN defaults_version`, `ALTER TABLE notices DROP COLUMN flags_version`,
+		`ALTER TABLE decisions DROP COLUMN defaults_version`, `ALTER TABLE decisions DROP COLUMN flags_version`,
+		`DELETE FROM schema_migrations WHERE version = 8`,
+	} {
+		if _, err := former.Exec(statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	// formerStore пишет обращение прежними столбцами — как прежний образ программы.
+	formerStore := func(object string, number int) {
+		if _, err := former.Exec(formerNotice, "R_kgDOB", attempt, object, commitB, number,
+			fmt.Sprintf("https://github.com/example/tp/pull/%d", number)); err != nil {
+			t.Fatalf("обращение прежнего образа о %s: %v", object, err)
+		}
+	}
+	formerStore("PR #8", 8)
+	formerStore("PR #9", 9)
+	if _, err := former.Exec(`INSERT INTO deliveries (notice_id, state, created_at, updated_at)
+		SELECT id, 'pending', created_at, updated_at FROM notices`); err != nil {
+		t.Fatalf("события доставки прежнего образа: %v", err)
+	}
+	if _, err := former.Exec(`UPDATE notices SET state = 'resolved' WHERE id = 1`); err != nil {
+		t.Fatalf("решённое обращение прежнего образа: %v", err)
+	}
+	if _, err := former.Exec(formerDecision, 1); err != nil {
+		t.Fatalf("решение прежнего образа: %v", err)
+	}
+	projects := columnsOf(t, former, "projects")
+	if columnOf(t, former, "notices", "flags_version") || columnOf(t, former, "decisions", "defaults_version") {
+		t.Fatalf("прежде миграции в таблицах уже есть столбцы миграции 8")
+	}
+	former.Close()
+
+	// Соединение чтения базу прежней схемы не обновляет: панели нужен координатор этой версии.
+	refused, err := OpenReadonly(path)
+	if !errors.Is(err, ErrSchema) || refused != nil || !strings.Contains(err.Error(), "нет столбца decisions.defaults_version") {
+		t.Errorf("OpenReadonly() базы прежней схемы = %+v, %v; want nil и %v с именем столбца", refused, err, ErrSchema)
+	}
+
+	// Координатор открывает базу: столбцы добавлены, версия записана, записи прежнего образа читаются
+	// с пустыми величинами — признак записи прежней версии программы —, а таблица projects стоит как была.
+	updated, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open() базы прежней схемы error = %v", err)
+	}
+	t.Cleanup(func() { updated.Close() })
+	if applied, err := updated.Migrations(ctx); err != nil || len(applied) != 8 || applied[7].Version != 8 {
+		t.Errorf("Migrations() после обновления = %+v, %v; want версии с 1 по 8", applied, err)
+	}
+	for _, part := range []struct{ table, column string }{
+		{"notices", "defaults_version"}, {"notices", "flags_version"},
+		{"decisions", "defaults_version"}, {"decisions", "flags_version"},
+	} {
+		if !columnOf(t, updated.db, part.table, part.column) {
+			t.Errorf("после обновления в таблице %s нет столбца %s", part.table, part.column)
+		}
+	}
+	if !reflect.DeepEqual(columnsOf(t, updated.db, "projects"), projects) {
+		t.Errorf("столбцы projects = %v после обновления, были %v; want таблица projects не меняется",
+			columnsOf(t, updated.db, "projects"), projects)
+	}
+	for _, old := range []struct {
+		id    int64
+		state string
+	}{{1, NoticeResolved}, {2, NoticeOpen}} {
+		if got, err := updated.Notice(ctx, old.id); err != nil || got.State != old.state || got.PolicyVersion != "policy-1" ||
+			got.DefaultsVersion != "" || got.FlagsVersion != "" || len(got.Options) != 1 {
+			t.Errorf("Notice(%d) прежнего образа = %+v, %v; want %s с пустыми версией умолчаний и свёрткой", old.id, got,
+				err, old.state)
+		}
+		if delivery, err := updated.Delivery(ctx, old.id); err != nil || delivery.NoticeID != old.id ||
+			delivery.State != DeliveryPending {
+			t.Errorf("Delivery(%d) прежнего образа = %+v, %v; want ожидаемое событие", old.id, delivery, err)
+		}
+	}
+	if old, err := updated.Decision(ctx, 1); err != nil || old.Action != "approve" || old.PolicyVersion != "policy-1" ||
+		old.DefaultsVersion != "" || old.FlagsVersion != "" {
+		t.Errorf("Decision(1) прежнего образа = %+v, %v; want решение с пустыми версией умолчаний и свёрткой", old, err)
+	}
+
+	// Прежний образ пишет и на новой схеме прежними столбцами: у новых столбцов пустое умолчание.
+	if _, err := updated.db.Exec(formerNotice, "R_kgDOB", attempt, "PR #10", commitB, 10,
+		"https://github.com/example/tp/pull/10"); err != nil {
+		t.Fatalf("обращение прежнего образа на новой схеме: %v", err)
+	}
+	if _, err := updated.db.Exec(`UPDATE notices SET state = 'resolved' WHERE id = 3`); err != nil {
+		t.Fatalf("решение обращения 3: %v", err)
+	}
+	if _, err := updated.db.Exec(formerDecision, 3); err != nil {
+		t.Fatalf("решение прежнего образа на новой схеме: %v", err)
+	}
+	if written, err := updated.Notice(ctx, 3); err != nil || written.State != NoticeResolved || written.Object != "PR #10" ||
+		written.DefaultsVersion != "" || written.FlagsVersion != "" {
+		t.Errorf("Notice(3), записанное прежним образом = %+v, %v; want обращение с пустыми новыми столбцами", written, err)
+	}
+	if written, err := updated.Decision(ctx, 3); err != nil || written.Object != "PR #10" || written.DefaultsVersion != "" ||
+		written.FlagsVersion != "" {
+		t.Errorf("Decision(3), записанное прежним образом = %+v, %v; want решение с пустыми новыми столбцами", written, err)
+	}
+	if err := updated.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	// Столбцы на месте без записи версии — база, созданная текущей сборкой до записи: повторное
+	// применение миграции только записывает версию, а не падает на повторном столбце.
+	raw, err := sql.Open("sqlite", "file:"+path+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatalf("open the database without the record: %v", err)
+	}
+	if _, err := raw.Exec(`DELETE FROM schema_migrations WHERE version = 8`); err != nil {
+		t.Fatalf("drop the record of version 8: %v", err)
+	}
+	raw.Close()
+	again, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open() базы со столбцами без записи error = %v; want миграция записана без отказа", err)
+	}
+	t.Cleanup(func() { again.Close() })
+	if applied, err := again.Migrations(ctx); err != nil || len(applied) != 8 || applied[7].Version != 8 {
+		t.Errorf("Migrations() после повторного применения = %+v, %v; want версии с 1 по 8", applied, err)
+	}
+}
+
+// columnsOf returns the names of the columns of the table of the database, in the order of their
+// definition.
+func columnsOf(t *testing.T, db *sql.DB, table string) []string {
+	t.Helper()
+	rows, err := db.Query(`SELECT name FROM pragma_table_info(?) ORDER BY cid`, table)
+	if err != nil {
+		t.Fatalf("столбцы %s: %v", table, err)
+	}
+	defer rows.Close()
+	var columns []string
+	for rows.Next() {
+		var column string
+		if err := rows.Scan(&column); err != nil {
+			t.Fatalf("столбец %s: %v", table, err)
+		}
+		columns = append(columns, column)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("столбцы %s: %v", table, err)
+	}
+	return columns
+}
+
+// columnOf reports whether the table of the database has the column.
+func columnOf(t *testing.T, db *sql.DB, table, column string) bool {
+	t.Helper()
+	return slices.Contains(columnsOf(t, db, table), column)
 }
