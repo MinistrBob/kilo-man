@@ -197,7 +197,15 @@ func TestOverviewReadsTheStoredState(t *testing.T) {
 	if len(overview.Tasks) != 4 {
 		t.Fatalf("Tasks = %+v; want четыре задачи", overview.Tasks)
 	}
-	first, second, third, connected := overview.Tasks[0], overview.Tasks[1], overview.Tasks[2], overview.Tasks[3]
+	// По умолчанию — свежие сверху; в фикстуре время появления идёт по номеру.
+	if got := issueNumbers(overview.Tasks); !reflect.DeepEqual(got, []int{18, 17, 16, 15}) {
+		t.Errorf("Tasks = %v; want свежие сверху — 18, 17, 16, 15", got)
+	}
+	byNumber := map[int]TaskRow{}
+	for _, row := range overview.Tasks {
+		byNumber[row.Number] = row
+	}
+	first, second, third, connected := byNumber[15], byNumber[16], byNumber[17], byNumber[18]
 	if first.Number != 15 || first.URL != "https://github.com/example/tp/issues/15" || first.Milestone != "M1" ||
 		first.Stage != store.StageWaitingPRCI || first.Reason != wait15 || first.SHA != head ||
 		first.Pull != 35 || first.PullURL != "https://github.com/example/tp/pull/35" || first.ChangedAt.IsZero() {
@@ -223,7 +231,7 @@ func TestOverviewFiltersByMilestoneAndStage(t *testing.T) {
 		filter Filter
 		want   []int
 	}{
-		{name: "milestone", filter: Filter{Milestone: "M1"}, want: []int{15, 16}},
+		{name: "milestone", filter: Filter{Milestone: "M1"}, want: []int{16, 15}},
 		{name: "stage after merge", filter: Filter{Stage: store.StageTargetCI}, want: []int{16}},
 		{name: "stage in pull request", filter: Filter{Stage: store.StageWaitingPRCI}, want: []int{15}},
 		{name: "stage developing", filter: Filter{Stage: store.StageDeveloping}, want: []int{17}},
@@ -248,6 +256,107 @@ func TestOverviewFiltersByMilestoneAndStage(t *testing.T) {
 				t.Errorf("веха = %q; want выбранная фильтром %q", overview.Milestone, tc.filter.Milestone)
 			}
 		})
+	}
+}
+
+// appeared is the time of the appearance of the tasks of the fixed database for the tests of
+// the order, by the number of the issue: the time does not follow the number — #16 appeared
+// the last, #18 before it, #17 next and #15 before all.
+var appeared = map[int]string{
+	15: "2026-12-26T10:00:00Z",
+	16: "2026-12-26T10:05:00Z",
+	17: "2026-12-26T10:01:00Z",
+	18: "2026-12-26T10:03:00Z",
+}
+
+// issueNumbers returns the numbers of the issues of the rows in their order.
+func issueNumbers(rows []TaskRow) []int {
+	var numbers []int
+	for _, row := range rows {
+		numbers = append(numbers, row.Number)
+	}
+	return numbers
+}
+
+// TestOverviewOrdersTheTasksByTheirAppearance covers the order of the list: without Sort and
+// with an empty or unknown one the tasks go by the time of their appearance in the database,
+// the newest first — #18, a task without an attempt, among the others —, and with SortNumber
+// by the number of the issue. The filters of the milestone and the stage keep the order, and
+// every row carries the time of its appearance.
+func TestOverviewOrdersTheTasksByTheirAppearance(t *testing.T) {
+	_, path := fixedStore(t)
+	retime(t, path, appeared)
+	reader := readerOf(path)
+	for _, tc := range []struct {
+		name   string
+		filter Filter
+		want   []int
+	}{
+		{name: "no sort", filter: Filter{}, want: []int{16, 18, 17, 15}},
+		{name: "newest", filter: Filter{Sort: SortNewest}, want: []int{16, 18, 17, 15}},
+		{name: "other sort", filter: Filter{Sort: "other"}, want: []int{16, 18, 17, 15}},
+		{name: "number", filter: Filter{Sort: SortNumber}, want: []int{15, 16, 17, 18}},
+		{name: "milestone", filter: Filter{Milestone: "M1"}, want: []int{16, 15}},
+		{name: "milestone by number", filter: Filter{Milestone: "M1", Sort: SortNumber}, want: []int{15, 16}},
+		{name: "queue", filter: Filter{Stage: Queue}, want: []int{18}},
+		{name: "stage in the milestone", filter: Filter{Milestone: "M1", Stage: store.StageWaitingPRCI}, want: []int{15}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			overview, err := reader.Overview(context.Background(), tc.filter)
+			if err != nil {
+				t.Fatalf("Overview(%+v) error = %v", tc.filter, err)
+			}
+			if got := issueNumbers(overview.Tasks); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("Tasks = %v; want %v", got, tc.want)
+			}
+			for _, row := range overview.Tasks {
+				want, err := time.Parse(time.RFC3339Nano, appeared[row.Number])
+				if err != nil || !row.CreatedAt.Equal(want) {
+					t.Errorf("задача %d: CreatedAt = %v; want %s из tasks.created_at", row.Number, row.CreatedAt,
+						appeared[row.Number])
+				}
+			}
+		})
+	}
+}
+
+// TestOverviewBreaksTheTiesByNumberAndTask covers the ties: the tasks that appeared at the same
+// time go by the number of the issue, the greater first, and the tasks with the same number —
+// one issue of two target projects — by the identifier of the task; in the order by number
+// both are ascending. So the order does not depend on the one the rows came from the database
+// in.
+func TestOverviewBreaksTheTiesByNumberAndTask(t *testing.T) {
+	_, path := fixedStore(t)
+	retime(t, path, map[int]string{15: "2026-12-26T10:00:00Z", 16: "2026-12-26T10:00:00Z",
+		17: "2026-12-26T09:00:00Z", 18: "2026-12-26T10:00:00Z"})
+	db := connect(t, path)
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO tasks (repo_id, issue_id, number, title, body, url, created_at, updated_at)
+		VALUES ('R2', 'I_16', 16, 'Задача 16 другого ТП', '', '', '2026-12-26T10:00:00Z', '2026-12-26T10:00:00Z')`); err != nil {
+		t.Fatalf("вставка второй задачи 16: %v", err)
+	}
+	reader := readerOf(path)
+	for _, tc := range []struct {
+		sort    string
+		numbers []int
+		taskIDs []int64
+	}{
+		{sort: SortNewest, numbers: []int{18, 16, 16, 15, 17}, taskIDs: []int64{4, 5, 2, 1, 3}},
+		{sort: SortNumber, numbers: []int{15, 16, 16, 17, 18}, taskIDs: []int64{1, 2, 5, 3, 4}},
+	} {
+		overview, err := reader.Overview(context.Background(), Filter{Sort: tc.sort})
+		if err != nil {
+			t.Fatalf("Overview(Sort %q) error = %v", tc.sort, err)
+		}
+		var numbers []int
+		var taskIDs []int64
+		for _, row := range overview.Tasks {
+			numbers, taskIDs = append(numbers, row.Number), append(taskIDs, row.TaskID)
+		}
+		if !reflect.DeepEqual(numbers, tc.numbers) || !reflect.DeepEqual(taskIDs, tc.taskIDs) {
+			t.Errorf("Sort %q: задачи %v с идентификаторами %v; want %v и %v", tc.sort, numbers, taskIDs,
+				tc.numbers, tc.taskIDs)
+		}
 	}
 }
 
@@ -301,8 +410,8 @@ func TestOverviewCountsTheTasksOfTheNavigation(t *testing.T) {
 			legacy = true
 		}
 	}
-	if !reflect.DeepEqual(numbers, []int{15, 16, 17, 18}) || !legacy {
-		t.Errorf("Tasks = %v, задача 17 на прежней стадии %v; want прежний порядок с задачей 17 в списке", numbers, legacy)
+	if !reflect.DeepEqual(numbers, []int{18, 17, 16, 15}) || !legacy {
+		t.Errorf("Tasks = %v, задача 17 на прежней стадии %v; want свежие сверху с задачей 17 в списке", numbers, legacy)
 	}
 
 	// Выбрана веха: счётчики стадий считают только её задачи, «Задачи» — все.
