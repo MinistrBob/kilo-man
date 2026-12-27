@@ -386,6 +386,10 @@ func (s stuckRoles) Recheck(_ context.Context, call store.Call) (store.Call, err
 // call in the database the journal holds one line of the recheck in a second while the rounds
 // go by, and the next line comes no earlier than ten seconds after the first.
 func TestTheLeadingServiceRechecksTheStopsEveryTenSecondsWhateverTheIntervalOfTheProject(t *testing.T) {
+	// The pause of the rechecks is the value built in: ten seconds, not the interval of the project.
+	if checkInterval != 10*time.Second {
+		t.Fatalf("пауза сверки остановок = %s; want 10s", checkInterval)
+	}
 	refusedGitHub(t)
 	root := t.TempDir()
 	db := reserveProject(t, root, leadingPolicy(""))
