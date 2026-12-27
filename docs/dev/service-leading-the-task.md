@@ -22,7 +22,10 @@
 `cliLease`, `stepTerm`); опрос метки — `cmd/kilo-man/internal/queue` (`Poll`, `PollInput`);
 панель — `cmd/kilo-man/internal/web/reader.go` (`resolution`); стенд — `compose.yml` (сервис
 `leader`, профиль `lead`), `.env.example` (`KILO_MAN_LEAD_*`), `docs/deploy.md` («Каркас тестового
-стенда»). Смежные заметки: [recover-after-restart](recover-after-restart.md),
+стенда»), тест монтирований службы — `cmd/kilo-man/deploy_test.go`
+(`TestComposeGivesTheLeadingServiceTheCloneOfTheProject`); сверка принятого ТЗ перед опросом —
+`cmd/kilo-man/internal/queue/reserve.go` (`prepare`) и `cmd/kilo-man/internal/projectspec/check.go`
+(`Check`). Смежные заметки: [recover-after-restart](recover-after-restart.md),
 [unconfirmed-stop](unconfirmed-stop.md), [stopped-developer-without-pr](stopped-developer-without-pr.md),
 [merge-admission-by-policy](merge-admission-by-policy.md),
 [human-decision-answer-format](human-decision-answer-format.md), [versioned-migrations](versioned-migrations.md).
@@ -36,8 +39,19 @@
 CI навсегда видела «Нет свободного слота». Удержания допуска «база ушла вперёд после PASS» и
 «критерии issue поправлены после выдачи» происходили молча — без метки, обращения и уведомления.
 
+До #131 в сервисе `leader` не было монтирования `/work`, хотя опрос метки перед каждым резервом
+сверяет принятое ТЗ по `spec.repo` политики git-ом в контейнере самой службы (`queue.prepare` →
+`projectspec.Check`). Клон ТП на стенде лежит в `/work` исполнителя, поэтому каждый опрос падал
+с «опрос метки не выполнен: ТЗ "docs/spec.md": не удалось разрешить проверяемую ссылку "origin/develop":
+exit status 128 (fatal: cannot change to '/work/tp': No such file or directory)», и ни одна issue
+с меткой не бралась, пока контейнеры вызовов клон видели. Пункт (ж) говорил только про исполнителя.
+
 ## Как распознать
 
+- Журнал службы `leader` при каждом опросе: «опрос метки не выполнен: ТЗ …: не удалось разрешить
+  проверяемую ссылку …: exit status 128 (fatal: cannot change to '/work/tp': No such file or
+  directory)» — служба не видит клон ТП: его нет по пути `spec.repo` политики, или путь лежит вне
+  смонтированного в сервис `/work`.
 - Команда или раунд отвечает «право на шаг попытки принадлежит другому процессу КМ: процесс …
   взял его до …» (`store.ErrStepTaken`): другой процесс КМ ведёт эту попытку. Ничего не
   повторяется; следующий раунд или команда возьмёт право, когда оно освободится.
@@ -174,7 +188,11 @@ CI навсегда видела «Нет свободного слота». У�
 11. **Стенд.** Сервис `leader` — та же команда `coordinator` с `--lead`, профиль `lead`,
     `restart: unless-stopped`, те же монтирования и параметры исполнителя, что у `coordinator`;
     списки `--executor-binds` в обоих сервисах и `x-executor-volumes` должны совпадать. Каталог
-    worktree задач — внутри контейнера исполнителя (`/work`). Оба сервиса могут работать на одной
+    worktree задач — внутри контейнера исполнителя (`/work`). Сверх того `/work` смонтирован в сам
+    сервис `leader` и только для чтения: перед каждым опросом метки `queue.prepare` сверяет
+    принятое ТЗ по `spec.repo` политики git-ом в контейнере службы — `projectspec.Check` читает
+    (`rev-parse`, `ls-tree`, `cat-file`), рабочие копии готовит и меняет исполнитель. Монтирование
+    закреплено тестом `docker compose config` (`deploy_test.go`). Оба сервиса могут работать на одной
     базе: сверку остановков они выполняют одинаково, шаги задач ведёт только `leader`.
 12. **Вызов передаётся исполнителю, шаг не ждёт конца** (issue #157). `runner.Calls.Call` в
     контейнерном режиме ждёт конца вызова — до таймаута команды, — поэтому служба, ведущая шаги
@@ -219,8 +237,13 @@ CI навсегда видела «Нет свободного слота». У�
 - (д) При аварийной смерти службы её право держится до истечения срока (по умолчанию минута).
 - (е) «Пересмотреть» начинается с ревью на том же HEAD; отдельного шага разработчика перед
   ревью нет — разработчик получает задачу после FAIL этого ревью.
-- (ж) В контейнерном режиме путь клона ТП для вызовов ролей служба берёт из `spec.repo`
-  политики — на стенде этот путь должен быть виден исполнителю.
+- (ж) В контейнерном режиме путь клона ТП служба берёт из `spec.repo` политики — и для вызовов
+  ролей, и для собственной сверки принятого ТЗ: на стенде этот путь должен быть виден и
+  исполнителю, и самой службе, то есть лежать внутри `/work` (на стенде — `/work/tp`). Вне `/work`
+  опрос падает на сверке ТЗ (см. «Как распознать»).
+  Клон в контейнере исполнителя обновляет только подготовка рабочей копии (`Workspace.Prepare`
+  делает `fetch origin`), отдельного обновления ради сверки служба не делает: после принятой
+  владельцем новой редакции ТЗ сверка идёт по тому, что клон уже успел подтянуть.
 - (з) Обновление ветки при уходе базы работает только там, где координатор сам достигает рабочей
   копии (локальный режим, `runner.Calls.UpdateBranch` через git). В контейнерном режиме рабочая
   копия лежит в контейнере вызова, и КМ при любом значении `agent.branch_autoupdate` зовёт человека
@@ -240,4 +263,5 @@ M4-07.
 сбоя, гонка «CLI против службы», свободное хранилище); `dispatch/slots_test.go` (слот вызова,
 неизвестная остановка, FAIL на A → исправление B → squash M, рестарт между мержем и
 подтверждением); `dispatch/branch_test.go`; `dispatch/admission_hold_test.go`; `web/approval_test.go`;
+`cmd/kilo-man/deploy_test.go` (`TestComposeGivesTheLeadingServiceTheCloneOfTheProject`);
 `cmd/kilo-man/main_test.go` (`TestCommandsRefuseTheStepAnotherProcessHolds`, `TestUsageListsEveryCommand`).
