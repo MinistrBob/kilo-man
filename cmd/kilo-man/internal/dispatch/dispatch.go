@@ -686,6 +686,13 @@ func (d *Dispatcher) callReviewer(ctx context.Context, attempt store.Attempt, pu
 	if err != nil {
 		return Result{}, err
 	}
+	// After the owner decided to go on with the stopped attempt the message names the decision
+	// and the cause of the wait it ended. The journal is read here, before the entry of a
+	// repeat makes the decision stop being the last entry.
+	anew, err := d.reviewAnew(ctx, attempt)
+	if err != nil {
+		return Result{}, err
+	}
 	what := "вызов reviewer"
 	if spent > 0 {
 		what = fmt.Sprintf("вызов reviewer, повтор ревью %d из %d", spent+1, d.config.Reworks)
@@ -694,7 +701,7 @@ func (d *Dispatcher) callReviewer(ctx context.Context, attempt store.Attempt, pu
 		}
 	}
 	call, done, err := d.issued(ctx, attempt, store.Call{}, what,
-		d.command(runner.RoleReviewer, reviewMessage(task, pull, attempt.SHA, d.config), workspace))
+		d.command(runner.RoleReviewer, reviewMessage(task, pull, attempt.SHA, d.config)+anew, workspace))
 	if err != nil || call.ID == 0 {
 		if err != nil && spent > 0 && done.Stage == "" {
 			// The repeat was not made and no way to the human was taken with its own cause: the
@@ -725,13 +732,40 @@ func (d *Dispatcher) noted(ctx context.Context, attempt *store.Attempt, cause st
 	return nil
 }
 
+// reviewAnew is what the message of a call of the reviewer gets after the owner decided to go
+// on with the attempt that stopped: the cause of the wait the decision ended and the decision
+// itself, so that the review answers the decision and does not repeat the verdict that stopped
+// the attempt. Nothing when the step does not follow such a decision: the entry about the
+// decision is not the last entry of the journal.
+func (d *Dispatcher) reviewAnew(ctx context.Context, attempt store.Attempt) (string, error) {
+	events, err := d.store.Events(ctx, attempt.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return "", err
+	}
+	if len(events) == 0 || events[len(events)-1].Kind != store.EventDecision {
+		return "", nil
+	}
+	cause := ""
+	for i := len(events) - 2; i >= 0 && events[i].Stage == store.StageNeedsHuman; i-- {
+		cause = events[i].Reason
+		break
+	}
+	return "\n\nРабота над задачей останавливалась. Причина остановки: " + cause +
+		"\nРешение владельца: " + events[len(events)-1].Reason +
+		"\nОтвет владельца читай в его комментарии по ссылке из решения и опубликуй вердикт с его учётом.", nil
+}
+
 // verdictOf checks the verdict of the call of the reviewer against GitHub and moves the attempt
 // by it, as review says. spent is how many calls of the reviewer ended without a confirmed
 // verdict on the HEAD before this one. A call without a confirmed verdict leaves the attempt in
 // the reviewing with an entry that also names the repeats of the review spent on the HEAD.
 // entered says the journal holds that entry already, as the step that ended the call wrote it:
 // the entry is not written again, and the reviewer is called again on the same HEAD unless the
-// spent repeats reached the limit of the reworks, which sends the attempt to the human.
+// spent repeats reached the limit of the reworks, which sends the attempt to the human. After
+// the owner decided to go on with the attempt, entered names the call the wait began with: a
+// confirmed verdict that asks the owner makes the reviewer be called anew — the answer of the
+// owner is what the next review needs —, and any other confirmed verdict is applied as it
+// stands, without a new review of the same HEAD.
 func (d *Dispatcher) verdictOf(ctx context.Context, attempt store.Attempt, pull store.PullRequest,
 	call store.Call, spent int, entered bool) (Result, error) {
 	check, err := d.confirm(ctx, pull, call, attempt.SHA)
@@ -744,6 +778,18 @@ func (d *Dispatcher) verdictOf(ctx context.Context, attempt store.Attempt, pull 
 		return d.newCycle(ctx, attempt, check.pull, call)
 	}
 	if check.reason == "" {
+		if entered && asksTheOwner(check.verdict) {
+			// The verdict asks the owner. Right after the owner decided to go on — the decision
+			// is the last entry of the journal then —, the answer is what the next review needs:
+			// the reviewer is called anew on the same HEAD, with the decision in its message.
+			granted, err := d.granted(ctx, attempt)
+			if err != nil {
+				return Result{}, err
+			}
+			if granted {
+				return d.callReviewer(ctx, attempt, pull, spent)
+			}
+		}
 		return d.applyVerdict(ctx, attempt, pull, call, check, nil)
 	}
 	if entered {
@@ -786,7 +832,10 @@ func (d *Dispatcher) applyVerdict(ctx context.Context, attempt store.Attempt, pu
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return Result{}, err
 	}
-	saved, err := recordVerdict(ctx, d.store, attempt.ID, pull.Number, call, check.verdict, check.comment, stored)
+	// An item follows up on the earlier verdicts of the discussion, not only on the records: the
+	// reviewer may follow up on a verdict the dispatcher did not store.
+	earlier := verdictsBefore(check.pull.Comments, d.config.Reviewer, check.comment.URL)
+	saved, err := recordVerdict(ctx, d.store, attempt.ID, pull.Number, call, check.verdict, check.comment, stored, earlier)
 	if err != nil {
 		return Result{}, err
 	}
@@ -1089,8 +1138,12 @@ func running(attempt store.Attempt) Result {
 // call names no verdict to check: the reviewer is called again. A call whose entry is missing,
 // as after a stop between the end of the call and its entry, is read from the records of the
 // calls, so no second reviewer starts blindly; it is the latest call and comes before a call
-// with its entry. entered says the journal holds the entry that says the verdict of the
-// returned call is not confirmed, as the step that ended the call wrote it. spent is how many
+// with its entry. Next comes the call the attempt waited for the human for when the owner
+// decided to go on and returned the attempt to the reviewing (returnedBy): its verdict is
+// checked again, and the reviewer is called anew only when the verdict cannot be applied.
+// entered says the journal holds an entry that makes the step check the returned call before
+// it calls the reviewer: the one that says the verdict is not confirmed, as the step that
+// ended the call wrote it, or the entry about the decision of the owner. spent is how many
 // calls of the reviewer ended without a confirmed verdict on the commit.
 func (d *Dispatcher) unverifiedReview(ctx context.Context, attempt store.Attempt) (store.Call, bool, int, error) {
 	events, err := d.store.Events(ctx, attempt.ID)
@@ -1104,6 +1157,16 @@ func (d *Dispatcher) unverifiedReview(ctx context.Context, attempt store.Attempt
 	}
 	if !errors.Is(err, store.ErrNotFound) {
 		return store.Call{}, false, 0, err
+	}
+	// The attempt came back from the human by the decision of the owner: the verdict of the call
+	// the wait began with is checked again before any new call, as the entry about a verdict
+	// that is not confirmed makes the step check the call it names.
+	returned, err := d.returnedBy(ctx, attempt, events)
+	if err != nil {
+		return store.Call{}, false, 0, err
+	}
+	if returned.ID > 0 {
+		return returned, true, spent, nil
 	}
 	var issued store.Event
 	for i := len(events) - 1; i >= 0; i-- {
@@ -1121,6 +1184,28 @@ func (d *Dispatcher) unverifiedReview(ctx context.Context, attempt store.Attempt
 		return store.Call{}, false, 0, err
 	}
 	return call, true, spent, nil
+}
+
+// returnedBy returns the call of the reviewer the attempt waited for the human for before the
+// owner decided to go on, when that decision is the last entry of the journal and returned the
+// attempt to the reviewing: the call the entries of the wait that precede the decision name.
+// The verdict of that call stands in the discussion, and the step in the reviewing checks it
+// again instead of calling the reviewer on the same HEAD. Without such a decision, or when the
+// wait names no call of the reviewer, the call is empty.
+func (d *Dispatcher) returnedBy(ctx context.Context, attempt store.Attempt, events []store.Event) (store.Call, error) {
+	if len(events) == 0 {
+		return store.Call{}, nil
+	}
+	last := events[len(events)-1]
+	if last.Kind != store.EventDecision || last.Stage != store.StageReviewing {
+		return store.Call{}, nil
+	}
+	for i := len(events) - 2; i >= 0 && events[i].Stage == store.StageNeedsHuman; i-- {
+		if events[i].CallID > 0 && events[i].Role == runner.RoleReviewer {
+			return d.store.Call(ctx, events[i].CallID)
+		}
+	}
+	return store.Call{}, nil
 }
 
 // spentReviews counts the calls of the reviewer that ended without a confirmed verdict on the

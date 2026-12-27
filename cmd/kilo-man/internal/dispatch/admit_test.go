@@ -590,13 +590,30 @@ func TestAdmitReconcilesTheDiscussionWithTheStoredVerdicts(t *testing.T) {
 		}
 	})
 
-	t.Run("FAIL on another HEAD", func(t *testing.T) {
+	t.Run("FAIL of a former HEAD holds nothing", func(t *testing.T) {
+		// Вердикт FAIL первого раунда на прежнем HEAD — без записи, как после замены его записи
+		// вторым вердиктом на том же коммите, — не удерживает мерж: судят вердикт текущего HEAD.
 		f, last := reviewingOn(t)
 		published(f, "IC_old", manual, verdictBlock(Fail, headA, failItem), last.FinishedAt.Add(time.Hour))
-		want := "вердикт FAIL на " + headA + " в " + manual + " не подтверждён: HEAD вердикта " + headA +
-			" отличается от текущего HEAD " + headB
+		if got := f.admit(); !got.Admitted || got.Expected != headB || len(got.Reasons) != 0 {
+			t.Errorf("Admit() = %+v; want допустим на %s: FAIL на %s не в счёт", got, headB, headA)
+		}
+		if reviews := reviewsOf(t, f); len(reviews) != 2 || reviews[0].Verdict != Fail || reviews[1].Verdict != Pass {
+			t.Errorf("Reviews() = %+v; want прежние FAIL на A и PASS на B без записи о FAIL вне вызова", reviews)
+		}
+	})
+
+	t.Run("FAIL of a former HEAD beside the current one names the current verdict", func(t *testing.T) {
+		// Рядом с подтверждённым FAIL на текущем HEAD прежний FAIL ничего не добавляет: причина
+		// удержания называет вердикт текущего HEAD и его пункты.
+		f := newFixture(t, 0)
+		call := f.reviewingOnB()
+		published(f, "IC_fail", manual, verdictBlock(Fail, headB, failItem), call.StartedAt)
+		published(f, "IC_old", prURL+"#issuecomment-33", verdictBlock(Fail, headA, failItem), call.FinishedAt.Add(time.Hour))
+		want := "независимый вердикт reviewer на " + headB + " — FAIL (" + manual + ")\nоткрытый пункт " + commentA +
+			"#1\nоткрытый пункт " + manual + "#1"
 		if got := f.admit(); got.Admitted || joined(got) != want {
-			t.Errorf("Admit() = %+v; want удержан с причиной:\n%s", got, want)
+			t.Errorf("Admit() = %+v; want удержан вердиктом текущего HEAD с причиной:\n%s", got, want)
 		}
 	})
 
