@@ -211,6 +211,11 @@ type Policy struct {
 	Owner           string          `json:"owner,omitempty"`
 	Admins          []string        `json:"admins,omitempty"`
 
+	// DefaultsAbsent says that the file of the defaults is not there: it counts as the file {},
+	// the built-in values act and the version is the one of that file. The answer of connect
+	// names the path and the version alone, so the field is not printed.
+	DefaultsAbsent bool `json:"-"`
+
 	// from says, by the dotted name of a setting of the application, which file gave it its
 	// effective value.
 	from map[string]Source
@@ -277,6 +282,36 @@ func (p Policy) Source(setting string) Source {
 		return from
 	}
 	return SourceBuiltIn
+}
+
+// WithoutModel is the refusal of an action that would call a role of the project while no file
+// names the model of the roles — neither the policy nor the defaults of the installation: a
+// command does not run, the service does not start, and a step of a running service that needs
+// a role is not performed, with this cause (change 003, sections 10 and 11). It is nil when the
+// project has an effective model.
+func (p Policy) WithoutModel() error {
+	if p.Model != "" {
+		return nil
+	}
+	return fmt.Errorf("не задана модель ролей: назовите model в файле умолчаний %s или в политике ТП %s",
+		p.DefaultsPath, p.Path)
+}
+
+// DefaultsLine is the line of the journal about the file of the defaults of the installation the
+// policy was read with (change 003, section 5.3). Both services write it at their start, with
+// before empty, and the service that leads the tasks writes it again when a later reading finds
+// another version — a file that changed, appeared or disappeared —, naming in before the version
+// the journal wrote about last.
+func (p Policy) DefaultsLine(before string) string {
+	switch {
+	case p.DefaultsAbsent && before == "":
+		return fmt.Sprintf("умолчания: файл %s отсутствует, действуют вшитые значения", p.DefaultsPath)
+	case p.DefaultsAbsent:
+		return fmt.Sprintf("умолчания: файл %s отсутствует, действуют вшитые значения, было %s", p.DefaultsPath, before)
+	case before == "":
+		return fmt.Sprintf("умолчания: файл %s, версия %s", p.DefaultsPath, p.DefaultsVersion)
+	}
+	return fmt.Sprintf("умолчания: файл %s, версия %s, было %s", p.DefaultsPath, p.DefaultsVersion, before)
 }
 
 // CheckNames returns the names of the required checks in the order of the policy.
@@ -351,21 +386,23 @@ type settings struct {
 }
 
 // defaults is the file of the defaults of the installation as it was read: the settings it
-// names — none when the file is not there —, its path and its version.
+// names — none when the file is not there —, its path, its version and whether it is there.
 type defaults struct {
 	Path    string
 	Version string
+	Absent  bool
 	settings
 }
 
 // readDefaults reads the file of the defaults of the installation at path. A file that is not
 // there is no error: it counts as the empty file {}, so the two give the projects the same values
-// and the same version of the defaults. A file that cannot be read is ErrDefaultsUnavailable,
-// and one that cannot be used is ErrDefaultsInvalid; both name the path and the cause, and the
-// built-in values do not step in.
+// and the same version of the defaults, and Absent says which of them was read. A file that
+// cannot be read is ErrDefaultsUnavailable, and one that cannot be used is ErrDefaultsInvalid;
+// both name the path and the cause, and the built-in values do not step in.
 func readDefaults(path string) (defaults, error) {
 	content, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
+	absent := errors.Is(err, fs.ErrNotExist)
+	if absent {
 		content = []byte("{}")
 	} else if err != nil {
 		return defaults{}, fmt.Errorf("умолчания %s: %w: %v", path, ErrDefaultsUnavailable, err)
@@ -374,7 +411,7 @@ func readDefaults(path string) (defaults, error) {
 	if err != nil {
 		return defaults{}, fmt.Errorf("умолчания %s: %w: %v", path, ErrDefaultsInvalid, err)
 	}
-	return defaults{Path: path, Version: versionOf(content), settings: set}, nil
+	return defaults{Path: path, Version: versionOf(content), Absent: absent, settings: set}, nil
 }
 
 // readSettings checks the content of a file of the settings — the policy of a project or the
@@ -506,7 +543,7 @@ func stringOf(key string, raw json.RawMessage) (string, error) {
 // the program — for human and agent flag by flag. It remembers where every value came from and
 // the file of the defaults it was read with.
 func (p *Policy) apply(own settings, def defaults) {
-	p.DefaultsPath, p.DefaultsVersion = def.Path, def.Version
+	p.DefaultsPath, p.DefaultsVersion, p.DefaultsAbsent = def.Path, def.Version, def.Absent
 	p.from = make(map[string]Source, len(HumanFlags)+len(AgentKeys)+6)
 	p.Human = make(map[string]bool, len(HumanFlags))
 	for _, flag := range HumanFlags {
