@@ -151,3 +151,70 @@ func TestIssueEscapesRepository(t *testing.T) {
 		t.Errorf("request path = %q; want %q", path, want)
 	}
 }
+
+func TestIssueState(t *testing.T) {
+	// The state alone costs one request, and the repository is not read: RepoID stays empty. The
+	// reason of the state tells an issue closed as cancelled from one closed as done.
+	tests := []struct {
+		name        string
+		issueBody   string
+		issueStatus int
+		want        Issue
+		wantErr     error
+	}{
+		{name: "open", issueBody: issueJSON,
+			want: Issue{IssueID: "I_kwD", Number: 7, Title: "M1-11", Body: "Подключить issue",
+				URL: "https://github.com/example/tp/issues/7", State: "open", Author: "MinistrBob"}},
+		{name: "closed as not planned",
+			issueBody: `{"id":456,"node_id":"I_kwD","number":7,"title":"M1-11","html_url":"https://github.com/example/tp/issues/7","state":"closed","state_reason":"not_planned","user":{"login":"MinistrBob"}}`,
+			want: Issue{IssueID: "I_kwD", Number: 7, Title: "M1-11", URL: "https://github.com/example/tp/issues/7", State: "closed",
+				StateReason: "not_planned", Author: "MinistrBob"}},
+		{name: "issue missing", issueStatus: http.StatusNotFound, wantErr: ErrNotFound},
+		{name: "number is pull request", issueBody: pullJSON, wantErr: ErrNotFound},
+		{name: "answer for other number", issueBody: `{"node_id":"I","number":8,"html_url":"u"}`, wantErr: ErrUnavailable},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var paths []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				paths = append(paths, r.Method+" "+r.URL.RequestURI())
+				if tc.issueStatus != 0 {
+					w.WriteHeader(tc.issueStatus)
+				}
+				io.WriteString(w, tc.issueBody)
+			}))
+			defer server.Close()
+
+			got, err := NewClient(server.URL, server.Client()).IssueState(context.Background(), "example/tp", 7)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("IssueState() error = %v; want %v", err, tc.wantErr)
+			}
+			if err != nil {
+				return
+			}
+			if got != tc.want || got.RepoID != "" {
+				t.Errorf("IssueState() = %+v; want %+v without RepoID", got, tc.want)
+			}
+			if want := []string{"GET /repos/example/tp/issues/7"}; len(paths) != 1 || paths[0] != want[0] {
+				t.Errorf("requests = %q; want %q", paths, want)
+			}
+		})
+	}
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	for _, tc := range []struct {
+		repo  string
+		issue int
+	}{{"example/tp", 0}, {"tp", 7}} {
+		if _, err := NewClient(server.URL, server.Client()).IssueState(context.Background(), tc.repo, tc.issue); !errors.Is(err, ErrNotFound) {
+			t.Errorf("IssueState(%q, %d) error = %v; want %v", tc.repo, tc.issue, err, ErrNotFound)
+		}
+	}
+	if calls != 0 {
+		t.Errorf("made %d requests for invalid input; want 0", calls)
+	}
+}
