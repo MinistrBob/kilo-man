@@ -207,9 +207,7 @@ func TestAnUnconfirmedStopKeepsTheSlotUntilItIsChecked(t *testing.T) {
 // branch are asked for on their own; until they pass the result is not confirmed and the barrier
 // of the branch stands over a restart of the service.
 func TestTheServiceNeedsNewChecksAndAVerdictOnTheFixAndTheChecksOfTheMerge(t *testing.T) {
-	s := serviceFixtureOf(t, autoPolicy, true)
-	s.cfg.MergeMethod = github.MergeSquash
-	s.svc = s.serveWith(s.gh, s.roles)
+	s := serviceFixtureOf(t, func(content string) string { return autoPolicy(squashPolicy(content)) }, true)
 	f := s.fixture
 	ctx := context.Background()
 	f.openPull(headA)

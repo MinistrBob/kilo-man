@@ -147,10 +147,12 @@ func TestTheServiceStopsLeadingAProjectWhosePolicyTurnsTheLeadingOff(t *testing.
 
 // TestServePassesAProjectByWithoutFailing covers the command coordinator --lead with a project
 // whose policy does not turn the leading over to the service: the service starts, every round
-// passes the project by with the cause, and the service neither fails nor ends on its own.
+// passes the project by with the cause, and the service neither fails nor ends on its own. The
+// policy names a pause of 5 ms, so that the rounds follow each other quickly.
 func TestServePassesAProjectByWithoutFailing(t *testing.T) {
 	s := serviceFixtureOf(t, func(content string) string {
-		return strings.Replace(content, `"automation": true`, `"automation": false`, 1)
+		return strings.Replace(strings.Replace(content, `"automation": true`, `"automation": false`, 1),
+			`"owner"`, `"interval": "5ms", "owner"`, 1)
 	}, false)
 	asks := 0
 	s.gh.asked = func() { asks++ }
@@ -158,7 +160,7 @@ func TestServePassesAProjectByWithoutFailing(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
-		_ = s.svc.Serve(ctx, 5*time.Millisecond, func(round RoundReport, err error) {
+		_ = s.svc.Serve(ctx, func(round RoundReport, err error) {
 			if err != nil {
 				t.Errorf("раунд завершился ошибкой %v; want раунды без ошибки", err)
 			}
