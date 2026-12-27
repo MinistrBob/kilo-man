@@ -164,7 +164,7 @@ EXIT=0
 ### `06-human-pr-false-merge.txt`
 
 ```text
-## 2026-12-27T22:23:02Z критерий 2A: в файле умолчаний human.pr: false; в политике ТП нет ключа human; ручной merge после PASS
+## 2026-12-27T22:23:02Z критерий 2: в файле умолчаний human.pr: false; в политике ТП нет ключа human; ручной merge --task 25 при попытке в стадии needs-human вернул сохранённое состояние без оценки допуска (dispatch/merge.go) — наблюдением мержа без одобрения не является
 human.pr: {'value': False, 'source': 'defaults'} defaults_version: ed4cd5178961f8d50fb74b9c5bf94b2da239ddbdc93dd3a961f88a744e312ec9
 --- merge --task 25:
 {"stage":"needs-human","reason":"допуск к мержу выполнен: PR #188 на b48fee4180df0ca97f6b912dc0dd7d331a52c20b — обязательный CI успешен, независимый PASS reviewer, исход каждого замечания подтверждён, база не менялась; нужно одобрение владельца (human.pr = true, политика 2afea18bac0cd9a0a43a705933f4143ccbee7a5f6d8378f6e5188225b8deafd3)","sha":"b48fee4180df0ca97f6b912dc0dd7d331a52c20b","merge":""}
