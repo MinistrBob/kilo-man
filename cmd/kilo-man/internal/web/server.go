@@ -5,6 +5,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"html/template"
 	"log"
 	"net/http"
@@ -19,8 +20,15 @@ import (
 // 30 seconds after the coordinator saved it.
 const refreshSeconds = 20
 
-//go:embed templates/list.html templates/card.html
+// layoutTemplate is the name of the template of the layout, the file layout.html: every page
+// is parsed together with it and executes it with its data.
+const layoutTemplate = "layout.html"
+
+//go:embed templates/layout.html templates/list.html templates/card.html
 var pages embed.FS
+
+//go:embed static/panel.css
+var styleSheet []byte
 
 // funcs are the functions of the pages beyond the data: the labels and the time in UTC.
 var funcs = template.FuncMap{
@@ -40,15 +48,60 @@ var stages = []string{Queue, store.StageDeveloping, store.StageWaitingPR, store.
 // panel serves the pages and the JSON answers of the models from the reader.
 type panel struct {
 	reader *Reader
-	list   *template.Template
-	card   *template.Template
+	// templates are the templates of the pages by name, each parsed together with the layout.
+	templates map[string]*template.Template
+}
+
+// layoutData is the data of the layout every page is built by: the panel of the navigation on
+// the left and the working area on the right, where the page puts its content.
+type layoutData struct {
+	// Refresh is the seconds after which the browser reloads the page.
+	Refresh int
+	// Title is the title of the page in the browser.
+	Title string
+	// Nav is the panel of the navigation.
+	Nav navigation
+	// Crumbs are the breadcrumbs, the first line of the working area. Every link but the last
+	// leads to its page; the last is the open page itself and is text. A page at the root of
+	// the panel has none.
+	Crumbs []Crumb
+}
+
+// navigation is the panel of the navigation: the item «Задачи», the stages and the milestones.
+type navigation struct {
+	Tasks      Item
+	Stages     []Item
+	Milestones []Item
+}
+
+// Item is one item of the navigation: the label, the address and whether the page it leads to
+// is the open one. Count is the number of the tasks that open by the address, shown when
+// Counted is set: the milestones have no counter.
+type Item struct {
+	Label   string
+	URL     string
+	Active  bool
+	Counted bool
+	Count   int
+}
+
+// Crumb is one link of the breadcrumbs: the text and the address, empty for the last link.
+type Crumb struct {
+	Label string
+	URL   string
+}
+
+// Section is one section of the card in its table of contents: the identifier of the section
+// on the page and its title.
+type Section struct {
+	ID    string
+	Title string
 }
 
 // listView is the data of the list page.
 type listView struct {
+	Layout layoutData
 	Overview
-	// Refresh is the seconds after which the browser reloads the page.
-	Refresh int
 	// Milestones are the links of the filter by milestone.
 	Milestones []Choice
 	// Stages are the links of the filter by stage.
@@ -57,9 +110,10 @@ type listView struct {
 
 // cardView is the data of the card page.
 type cardView struct {
+	Layout layoutData
 	Card
-	// Refresh is the seconds after which the browser reloads the page.
-	Refresh int
+	// Contents is the table of contents: the sections the card has.
+	Contents []Section
 }
 
 // Choice is one link of a filter: the label, the address and whether it is selected.
@@ -76,22 +130,27 @@ type Choice struct {
 //	GET /tasks/{id}              the card of the task with its history
 //	GET /state.json              the model of the overview as JSON
 //	GET /tasks/{id}/state.json   the model of the card as JSON
+//	GET /assets/panel.css        the style sheet of the pages
 //
 // The list is filtered by the query parameters milestone and stage.
 func Handler(reader *Reader, auth *Auth) http.Handler {
-	p := &panel{reader: reader, list: page("list"), card: page("card")}
+	p := &panel{reader: reader, templates: map[string]*template.Template{
+		"list": page("list"), "card": page("card")}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", p.listPage)
 	mux.HandleFunc("GET /state.json", p.stateJSON)
 	mux.HandleFunc("GET /tasks/{id}", p.cardPage)
 	mux.HandleFunc("GET /tasks/{id}/state.json", p.cardJSON)
+	mux.HandleFunc("GET /assets/{file}", p.asset)
 	return auth.wrap(mux)
 }
 
-// page parses the template of the page with the functions of the pages. The template carries
-// the name of its file, so the file is the template that is executed.
+// page parses the template of the page together with the layout. Every template carries the
+// name of its file, so layout.html is the template that is executed: it holds the frame of the
+// page and puts the content the template of the page defines into the working area.
 func page(name string) *template.Template {
-	return template.Must(template.New(name+".html").Funcs(funcs).ParseFS(pages, "templates/"+name+".html"))
+	return template.Must(template.New(layoutTemplate).Funcs(funcs).
+		ParseFS(pages, "templates/"+layoutTemplate, "templates/"+name+".html"))
 }
 
 // listPage shows the overview with the tasks the filters of the query select.
@@ -102,7 +161,8 @@ func (p *panel) listPage(w http.ResponseWriter, r *http.Request) {
 		failed(w, err)
 		return
 	}
-	view := listView{Overview: overview, Refresh: refreshSeconds}
+	view := listView{Overview: overview, Layout: layoutData{Refresh: refreshSeconds, Title: "kilo-man — задачи",
+		Nav: navigationOf(overview, filter)}}
 	view.Milestones = append(view.Milestones, Choice{Label: "Все вехи", URL: filterLink("", filter.Stage),
 		Active: filter.Milestone == ""})
 	for _, milestone := range overview.Milestones {
@@ -115,7 +175,7 @@ func (p *panel) listPage(w http.ResponseWriter, r *http.Request) {
 		view.Stages = append(view.Stages, Choice{Label: StageLabel(stage), URL: filterLink(filter.Milestone, stage),
 			Active: stage == filter.Stage})
 	}
-	p.render(w, p.list, view)
+	p.render(w, "list", view)
 }
 
 // stateJSON answers the model of the overview as JSON.
@@ -128,14 +188,19 @@ func (p *panel) stateJSON(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, overview)
 }
 
-// cardPage shows the card of the task with its history.
+// cardPage shows the card of the task with its history: the breadcrumbs lead to it, the table
+// of contents names the sections of the card, and the panel of the navigation is the one of the
+// list without filters.
 func (p *panel) cardPage(w http.ResponseWriter, r *http.Request) {
-	card, err := p.reader.Card(r.Context(), taskID(r))
+	card, overview, err := p.reader.CardWithOverview(r.Context(), taskID(r))
 	if err != nil {
 		failed(w, err)
 		return
 	}
-	p.render(w, p.card, cardView{Card: card, Refresh: refreshSeconds})
+	view := cardView{Card: card, Contents: contentsOf(card), Layout: layoutData{Refresh: refreshSeconds,
+		Title: fmt.Sprintf("kilo-man — задача #%d", card.Number), Nav: navigationOf(overview, Filter{}),
+		Crumbs: []Crumb{{Label: "Задачи", URL: "/"}, {Label: fmt.Sprintf("#%d %s", card.Number, card.Title)}}}}
+	p.render(w, "card", view)
 }
 
 // cardJSON answers the model of the card as JSON.
@@ -146,6 +211,52 @@ func (p *panel) cardJSON(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, card)
+}
+
+// asset answers the style sheet of the pages, the only file under /assets; another name is
+// 404, as any unknown path.
+func (p *panel) asset(w http.ResponseWriter, r *http.Request) {
+	if name := r.PathValue("file"); name != "panel.css" {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	w.Write(styleSheet)
+}
+
+// navigationOf returns the panel of the navigation of a page over the overview. «Задачи» leads
+// to the list without filters and counts every task of the database. An item of a stage leads
+// to the list with the stage, keeping the milestone of the filter, and counts the tasks that
+// open by its link; an item of a milestone keeps the stage of the filter. The open items are
+// the chosen values of the filter; when it chooses none, «Задачи» is the open one.
+func navigationOf(overview Overview, filter Filter) navigation {
+	nav := navigation{Tasks: Item{Label: "Задачи", URL: "/",
+		Active: filter.Milestone == "" && filter.Stage == "", Counted: true, Count: overview.Nav.Tasks},
+		Stages: []Item{}, Milestones: []Item{}}
+	for _, counter := range overview.Nav.Stages {
+		nav.Stages = append(nav.Stages, Item{Label: StageLabel(counter.Stage), URL: filterLink(filter.Milestone, counter.Stage),
+			Active: counter.Stage == filter.Stage, Counted: true, Count: counter.Count})
+	}
+	for _, milestone := range overview.Milestones {
+		nav.Milestones = append(nav.Milestones, Item{Label: milestone, URL: filterLink(milestone, filter.Stage),
+			Active: milestone == filter.Milestone})
+	}
+	return nav
+}
+
+// contentsOf returns the table of contents of the card: the sections the card has. «Вопрос
+// владельцу» and «Решение по исключению» are there when the card has what to show in them, as
+// on the card itself; CI, «Запуски ролей» and «История» are there always.
+func contentsOf(card Card) []Section {
+	var contents []Section
+	if card.Question != nil {
+		contents = append(contents, Section{ID: "question", Title: "Вопрос владельцу"})
+	}
+	if card.Resolution != nil || card.Attempts != nil {
+		contents = append(contents, Section{ID: "resolution", Title: "Решение по исключению"})
+	}
+	return append(contents, Section{ID: "ci", Title: "CI"}, Section{ID: "calls", Title: "Запуски ролей"},
+		Section{ID: "history", Title: "История"})
 }
 
 // filterOf reads the filters of the query: the milestone and the stage, empty for every one.
@@ -175,11 +286,12 @@ func filterLink(milestone, stage string) string {
 	return "/"
 }
 
-// render answers the page executed with the data as HTML.
-func (p *panel) render(w http.ResponseWriter, tpl *template.Template, data any) {
+// render answers the page as HTML: the layout executed with the data. The template of the page
+// defines the content the layout puts into the working area.
+func (p *panel) render(w http.ResponseWriter, name string, data any) {
 	var body bytes.Buffer
-	if err := tpl.ExecuteTemplate(&body, tpl.Name(), data); err != nil {
-		log.Printf("страница %s не собрана: %v", tpl.Name(), err)
+	if err := p.templates[name].ExecuteTemplate(&body, layoutTemplate, data); err != nil {
+		log.Printf("страница %s не собрана: %v", name, err)
 		http.Error(w, "Страница не собрана", http.StatusInternalServerError)
 		return
 	}

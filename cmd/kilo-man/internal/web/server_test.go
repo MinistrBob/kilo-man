@@ -98,7 +98,7 @@ func assertNoSecrets(t *testing.T, body string) {
 
 func TestEveryRouteAsksForTheCredentials(t *testing.T) {
 	handler, _ := panelFixture(t)
-	for _, target := range []string{"/", "/tasks/1", "/state.json", "/tasks/1/state.json"} {
+	for _, target := range []string{"/", "/tasks/1", "/state.json", "/tasks/1/state.json", "/assets/panel.css"} {
 		anonymous := get(handler, target)
 		if anonymous.Code != http.StatusUnauthorized ||
 			!strings.Contains(anonymous.Header().Get("WWW-Authenticate"), `Basic realm="kilo-man"`) ||
@@ -200,7 +200,8 @@ func TestCardPageShowsTheTaskWithItsHistory(t *testing.T) {
 		t.Fatalf("GET /tasks/1 = %d; want 200 text/html:\n%s", got.Code, body)
 	}
 	for _, want := range []string{
-		`<a href="/">← Все задачи</a>`, "Задача #15: Задача 15 &lt;script&gt;alert(1)&lt;/script&gt;",
+		`<nav aria-label="Хлебные крошки">`, `<a href="/">Задачи</a> › <span class="current">#15 Задача 15`,
+		"Задача #15: Задача 15 &lt;script&gt;alert(1)&lt;/script&gt;",
 		`href="https://github.com/example/tp/issues/15"`,
 		"Идёт сверка с GitHub", "Ожидание CI в PR", "последняя известная", "последний известный",
 		"новый цикл проверок: HEAD " + head + " &lt;script&gt;alert(1)&lt;/script&gt;", head,
@@ -214,6 +215,9 @@ func TestCardPageShowsTheTaskWithItsHistory(t *testing.T) {
 		}
 	}
 	assertNoSecrets(t, body)
+	if strings.Contains(body, "← Все задачи") {
+		t.Errorf("карточка содержит прежнюю ссылку «← Все задачи» вместо крошек")
+	}
 	if seconds := refresh.FindStringSubmatch(body); seconds == nil {
 		t.Errorf("в карточке нет автообновления")
 	} else if interval, _ := strconv.Atoi(seconds[1]); interval <= 0 || interval > 30 {

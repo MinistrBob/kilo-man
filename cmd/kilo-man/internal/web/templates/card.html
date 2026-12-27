@@ -1,25 +1,12 @@
-<!DOCTYPE html>
-<html lang="ru">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="{{.Refresh}}">
-<title>kilo-man — задача #{{.Number}}</title>
-<style>
-body { font-family: system-ui, sans-serif; margin: 2rem; color: #1a1a1a; }
-table { border-collapse: collapse; margin: 1rem 0; }
-th, td { text-align: left; padding: 0.25rem 0.75rem; border-bottom: 1px solid #ddd; vertical-align: top; }
-dt { font-weight: bold; margin-top: 0.75rem; }
-dd { margin-left: 0; }
-.sync span { display: inline-block; margin: 0 1.5rem 0.5rem 0; padding: 0.25rem 0.5rem; border-radius: 4px; }
-.syncing { background: #fff3cd; }
-.failed { background: #f8d7da; }
-.stale { background: #e2e3e5; }
-.sha { font-family: ui-monospace, monospace; }
-</style>
-</head>
-<body>
-<p><a href="/">← Все задачи</a></p>
+{{define "content" -}}
+<nav aria-label="Оглавление">
+<ol>
+{{- range .Contents}}
+<li><a href="#{{.ID}}">{{.Title}}</a></li>
+{{- end}}
+</ol>
+</nav>
+<h1>Задача #{{.Number}}: {{.Title}}</h1>
 <p class="sync">
 {{- if .Sync.Syncing}}
 <span class="syncing">Идёт сверка с GitHub</span>
@@ -35,7 +22,6 @@ dd { margin-left: 0; }
 <span class="stale">Сведения GitHub могут быть устаревшими: стадия и SHA — последние известные.</span>
 {{- end}}
 </p>
-<h1>Задача #{{.Number}}: {{.Title}}</h1>
 <dl>
 <dt>Issue</dt>
 <dd><a href="{{.URL}}" target="_blank" rel="noopener noreferrer">#{{.Number}} в GitHub</a></dd>
@@ -60,6 +46,7 @@ dd { margin-left: 0; }
 </dl>
 
 {{- if .Question}}
+<section id="question">
 <h2>Вопрос владельцу</h2>
 <dl>
 <dt>Обращение</dt>
@@ -84,9 +71,11 @@ dd { margin-left: 0; }
 {{- else}}
 <p>Ответ — комментарий в обсуждении строкой вида <code>kilo-man decision: {{.Question.ID}} approve &lt;версия объекта&gt;</code>.</p>
 {{- end}}
+</section>
 {{- end}}
 
 {{- if or .Resolution .Attempts}}
+<section id="resolution">
 <h2>Решение по исключению</h2>
 <dl>
 {{- if .Resolution}}
@@ -98,8 +87,10 @@ dd { margin-left: 0; }
 <dd>{{.Attempts.Left}} из {{.Attempts.Repeats}} (потрачено {{.Attempts.Spent}}); следующий повтор не раньше {{time .Attempts.DueAt}}{{if .Attempts.Cause}}; последний сбой: {{.Attempts.Cause}}{{end}}</dd>
 {{- end}}
 </dl>
+</section>
 {{- end}}
 
+<section id="ci">
 <h2>CI</h2>
 {{- if .Checks}}
 {{- range .Checks}}
@@ -115,30 +106,38 @@ dd { margin-left: 0; }
 {{- else}}
 <p>Наблюдений CI ещё нет.</p>
 {{- end}}
+</section>
 
+<section id="calls">
 <h2>Запуски ролей</h2>
 {{- if .Calls}}
+<div class="scroll">
 <table>
 <tr><th>Роль</th><th>Состояние</th><th>Начало</th><th>Конец</th></tr>
 {{- range .Calls}}
 <tr><td>{{.Role}}</td><td>{{call .State}}</td><td>{{time .StartedAt}}</td><td>{{time .FinishedAt}}</td></tr>
 {{- end}}
 </table>
+</div>
 {{- else}}
 <p>Вызовов ролей ещё не было.</p>
 {{- end}}
+</section>
 
+<section id="history">
 <h2>История</h2>
 {{- if .Events}}
+<div class="scroll">
 <table>
 <tr><th>Время</th><th>Стадия</th><th>Причина</th><th>SHA</th><th>Роль</th></tr>
 {{- range .Events}}
 <tr><td>{{time .CreatedAt}}</td><td>{{if .Stage}}{{stage .Stage}}{{end}}{{if .Kind}} ({{kind .Kind}}){{end}}</td><td>{{.Reason}}</td><td class="sha">{{if .SHA}}{{short .SHA}}{{else}}—{{end}}</td><td>{{.Role}}</td></tr>
 {{- end}}
 </table>
+</div>
 {{- else}}
 <p>Записей истории ещё нет.</p>
 {{- end}}
+</section>
 <p>Решения владелец фиксирует в GitHub: панель только показывает сохранённое состояние.</p>
-</body>
-</html>
+{{- end}}
