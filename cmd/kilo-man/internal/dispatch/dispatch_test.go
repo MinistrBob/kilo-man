@@ -123,6 +123,29 @@ func (f *fakeGitHub) PullRequestByHead(ctx context.Context, repo, head, base str
 	return f.pull, nil
 }
 
+// PullRequestState and IssueState answer the state of the pull request and of the issue of the
+// task by their numbers, as GitHub does, and ErrNotFound for any other number: the fake knows
+// one task. A reading is not traced: the dispatcher asks for the state before every step.
+func (f *fakeGitHub) PullRequestState(_ context.Context, _ string, number int) (github.PullRequest, error) {
+	if f.pullErr != nil {
+		return github.PullRequest{}, f.pullErr
+	}
+	if f.pull.Number != number {
+		return github.PullRequest{}, fmt.Errorf("%w", github.ErrNotFound)
+	}
+	return f.pull, nil
+}
+
+func (f *fakeGitHub) IssueState(_ context.Context, _ string, number int) (github.Issue, error) {
+	if f.issueErr != nil {
+		return github.Issue{}, f.issueErr
+	}
+	if f.issue.Number != number {
+		return github.Issue{}, fmt.Errorf("%w", github.ErrNotFound)
+	}
+	return f.issue, nil
+}
+
 // PullRequestFiles answers the changed files: files by their paths, then the files the pull
 // request renames (renamed) with their former paths.
 func (f *fakeGitHub) PullRequestFiles(ctx context.Context, repo string, number int) ([]github.File, error) {

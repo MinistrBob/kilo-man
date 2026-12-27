@@ -12,11 +12,13 @@ import (
 
 // Recover checks the active attempt of the task after a restart of the coordinator before
 // anything is issued again. It belongs to a call of the attempt whose stop nobody confirmed.
-// First the executor checks the process of the former call, then GitHub names the pull request
-// with its number, branch and HEAD, and only then the attempt moves; no role is issued. When
-// the stop is not confirmed, the stage and the HEAD the attempt stood in stay in the journal
-// with the cause, the attempt goes to the human, and the slot and the worktree stay held. When
-// the executor or GitHub fails, the attempt stays where it stood and the cause comes back. An
+// A pull request closed without the merge, or an issue of the task closed before the result, end
+// the attempt without success before the check, as in any step (closedOutside). First the
+// executor checks the process of the former call, then GitHub names the pull request with its
+// number, branch and HEAD, and only then the attempt moves; no role is issued. When the stop is
+// not confirmed, the stage and the HEAD the attempt stood in stay in the journal with the
+// cause, the attempt goes to the human, and the slot and the worktree stay held. When the
+// executor or GitHub fails, the attempt stays where it stood and the cause comes back. An
 // attempt without such a call gets its saved state and nothing else. A failure because GitHub
 // is unavailable is repeated with a limit (retried).
 func (d *Dispatcher) Recover(ctx context.Context, taskID int64) (Result, error) {
@@ -28,6 +30,11 @@ func (d *Dispatcher) recover(ctx context.Context, taskID int64) (Result, error) 
 	attempt, err := d.store.ActiveAttempt(ctx, taskID)
 	if err != nil {
 		return Result{}, err
+	}
+	// The closing outside the service is read before the check of the call: a zero result says
+	// that nothing was closed.
+	if ended, err := d.closedOutside(ctx, attempt); err != nil || ended.Stage != "" {
+		return ended, err
 	}
 	saved := Result{Stage: attempt.Stage, Reason: attempt.Reason, SHA: attempt.SHA}
 	if attempt.Stage == store.StageNeedsHuman || attempt.Stage == store.StageUnsuccessful {
