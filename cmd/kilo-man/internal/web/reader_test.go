@@ -251,6 +251,67 @@ func TestOverviewFiltersByMilestoneAndStage(t *testing.T) {
 	}
 }
 
+// navOf returns the counters of the navigation for the number of all the tasks and the counts
+// by the stage; an item not in the counts keeps the zero.
+func navOf(tasks int, counts map[string]int) Nav {
+	nav := Nav{Tasks: tasks}
+	for _, stage := range stages {
+		nav.Stages = append(nav.Stages, StageCount{Stage: stage, Count: counts[stage]})
+	}
+	return nav
+}
+
+// TestOverviewCountsTheTasksOfTheNavigation covers the counters of the navigation: «Задачи»
+// counts every task of the database; an item of a stage counts the tasks that open by its
+// link — of its stage, in the milestone of the filter when it names one and in all the
+// milestones otherwise —, so a task without a milestone is not counted under a chosen
+// milestone and an item without tasks keeps the zero. A task on a stage no item names stays in
+// the list and in the number of «Задачи», and no counter of a stage counts it. The counters
+// come from the rows the list is built of: the order of the tasks does not change.
+func TestOverviewCountsTheTasksOfTheNavigation(t *testing.T) {
+	st, path := fixedStore(t)
+	ctx := context.Background()
+	reader := readerOf(path)
+	plain := navOf(4, map[string]int{Queue: 1, store.StageDeveloping: 1, store.StageWaitingPRCI: 1, store.StageTargetCI: 1})
+	overview, err := reader.Overview(ctx, Filter{})
+	if err != nil || !reflect.DeepEqual(overview.Nav, plain) {
+		t.Fatalf("Overview() без фильтра = %+v, %v; want счётчики %+v", overview.Nav, err, plain)
+	}
+
+	// Задача 17 — на стадии, которой нет среди пунктов: в списке есть, в «Задачи» входит,
+	// ни в один счётчик стадии не входит.
+	if _, err := st.SetStage(ctx, 3, "legacy-stage", "стадия прежней версии КМ", head, 0, ""); err != nil {
+		t.Fatalf("SetStage(legacy-stage) error = %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	overview, err = reader.Overview(ctx, Filter{})
+	if err != nil {
+		t.Fatalf("Overview() после смены стадии error = %v", err)
+	}
+	if want := navOf(4, map[string]int{Queue: 1, store.StageWaitingPRCI: 1, store.StageTargetCI: 1}); !reflect.DeepEqual(overview.Nav, want) {
+		t.Errorf("Nav = %+v; want %+v: стадия вне пунктов ни в один счётчик не входит", overview.Nav, want)
+	}
+	var numbers []int
+	var legacy bool
+	for _, row := range overview.Tasks {
+		numbers = append(numbers, row.Number)
+		if row.Number == 17 && row.Stage == "legacy-stage" {
+			legacy = true
+		}
+	}
+	if !reflect.DeepEqual(numbers, []int{15, 16, 17, 18}) || !legacy {
+		t.Errorf("Tasks = %v, задача 17 на прежней стадии %v; want прежний порядок с задачей 17 в списке", numbers, legacy)
+	}
+
+	// Выбрана веха: счётчики стадий считают только её задачи, «Задачи» — все.
+	overview, err = reader.Overview(ctx, Filter{Milestone: "M1"})
+	if want := navOf(4, map[string]int{store.StageWaitingPRCI: 1, store.StageTargetCI: 1}); err != nil || !reflect.DeepEqual(overview.Nav, want) {
+		t.Errorf("Nav с вехой M1 = %+v, %v; want %+v", overview.Nav, err, want)
+	}
+}
+
 func TestCardShowsTheAttemptWithItsHistoryAndChecks(t *testing.T) {
 	_, path := fixedStore(t)
 	reader := readerOf(path)

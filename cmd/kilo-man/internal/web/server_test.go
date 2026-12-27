@@ -379,3 +379,337 @@ func TestStorageThatAppearsLaterIsReadOnTheNextRequest(t *testing.T) {
 		t.Errorf("GET / после создания базы = %d; want 200 с задачами:\n%s", got.Code, got.Body.String())
 	}
 }
+
+// between returns the part of the body from the first start to the end after it; the test
+// fails when the body has no such part.
+func between(t *testing.T, body, start, end string) string {
+	t.Helper()
+	from := strings.Index(body, start)
+	if from < 0 {
+		t.Fatalf("страница не содержит %q:\n%s", start, body)
+	}
+	rest := body[from+len(start):]
+	if to := strings.Index(rest, end); to >= 0 {
+		return rest[:to]
+	}
+	t.Fatalf("страница после %q не содержит %q:\n%s", start, end, body)
+	return ""
+}
+
+// firstLine returns the first line of the text without the leading space.
+func firstLine(text string) string {
+	text = strings.TrimLeft(text, " \t\r\n")
+	if to := strings.IndexByte(text, '\n'); to >= 0 {
+		return text[:to]
+	}
+	return text
+}
+
+// navItem returns the item of the navigation leading to the address of the page: whether it is
+// marked as the open page, and the counter it shows — hasCount is false when it shows none.
+func navItem(t *testing.T, body, href string) (active, hasCount bool, count string) {
+	t.Helper()
+	nav := between(t, body, `<nav aria-label="Навигация">`, `</nav>`)
+	found := regexp.MustCompile(`<a href="` + regexp.QuoteMeta(href) + `"([^>]*)>(.*?)</a>`).FindStringSubmatch(nav)
+	if found == nil {
+		t.Fatalf("навигация не содержит пункт с адресом %s:\n%s", href, nav)
+	}
+	active = strings.Contains(found[1], `aria-current="page"`)
+	if shown := regexp.MustCompile(`<span class="count">(\d+)</span>`).FindStringSubmatch(found[2]); shown != nil {
+		hasCount, count = true, shown[1]
+	}
+	return active, hasCount, count
+}
+
+// opened counts the items of the navigation marked as the open page.
+func opened(t *testing.T, body string) int {
+	t.Helper()
+	return strings.Count(between(t, body, `<nav aria-label="Навигация">`, `</nav>`), `aria-current="page"`)
+}
+
+// TestPagesAreBuiltByOneLayout covers the layout: every page — the list and the card — is built
+// by one layout with the panel of the navigation and the working area; the page sets only the
+// content of the working area. The name of the panel is the first line of the navigation, over
+// its items, and is not repeated in the working area of the list; the titles of the pages stay.
+// There is no top bar, no form of the exit and no word «Выйти»: the entry stays the dialogue
+// of the browser.
+func TestPagesAreBuiltByOneLayout(t *testing.T) {
+	handler, _ := panelFixture(t)
+	for _, tc := range []struct{ target, title string }{
+		{"/", "<title>kilo-man — задачи</title>"},
+		{"/tasks/1", "<title>kilo-man — задача #15</title>"},
+	} {
+		body := get(handler, tc.target, owner, password).Body.String()
+		if !strings.Contains(body, tc.title) {
+			t.Errorf("GET %s не содержит %q", tc.target, tc.title)
+		}
+		if !strings.Contains(body, `<link rel="stylesheet" href="/assets/panel.css">`) {
+			t.Errorf("GET %s не связывает таблицу стилей", tc.target)
+		}
+		for _, unwanted := range []string{"<form", "Выйти", "<header"} {
+			if strings.Contains(body, unwanted) {
+				t.Errorf("GET %s содержит %q; want без верхней полосы и выхода", tc.target, unwanted)
+			}
+		}
+		nav := between(t, body, `<nav aria-label="Навигация">`, `</nav>`)
+		if line := firstLine(nav); !strings.Contains(line, "kilo-man") || strings.Contains(line, "<li") {
+			t.Errorf("GET %s: первая строка навигации %q; want название панели над пунктами", tc.target, line)
+		}
+		work := between(t, body, "<main>", "</main>")
+		switch tc.target {
+		case "/":
+			if navAt, mainAt := strings.Index(body, `<nav aria-label="Навигация">`), strings.Index(body, "<main>"); navAt < 0 || mainAt < 0 || navAt > mainAt {
+				t.Errorf("GET /: навигация не идёт перед рабочей областью")
+			}
+			if line := firstLine(work); line != "<h1>Задачи</h1>" {
+				t.Errorf("GET /: первая строка рабочей области %q; want <h1>Задачи</h1>", line)
+			}
+			if strings.Contains(work, "kilo-man") {
+				t.Errorf("GET /: рабочая область повторяет название панели")
+			}
+			if strings.Contains(body, `aria-label="Хлебные крошки"`) {
+				t.Errorf("GET / содержит хлебные крошки; want без них на корне панели")
+			}
+		case "/tasks/1":
+			if line := firstLine(work); !strings.HasPrefix(line, "<nav") || !strings.Contains(line, `aria-label="Хлебные крошки"`) {
+				t.Errorf("GET %s: первая строка рабочей области %q; want хлебные крошки", tc.target, line)
+			}
+		}
+	}
+}
+
+// TestCardPageShowsTheBreadcrumbsBeforeTheTask covers the breadcrumbs of the card: the first
+// line of the working area, before the heading of the task, with the link to the list and the
+// task as the last link — text; the former link «← Все задачи» is gone.
+func TestCardPageShowsTheBreadcrumbsBeforeTheTask(t *testing.T) {
+	handler, _ := panelFixture(t)
+	body := get(handler, "/tasks/1", owner, password).Body.String()
+	work := between(t, body, "<main>", "</main>")
+	crumbs := between(t, body, `<nav aria-label="Хлебные крошки">`, `</nav>`)
+	if !strings.Contains(crumbs, `<a href="/">Задачи</a> › <span class="current">#15 Задача 15`) {
+		t.Errorf("крошки = %q; want «Задачи» ссылкой на / и задача последним звеном-текстом", crumbs)
+	}
+	if heading := strings.Index(work, "<h1>"); heading < 0 || strings.Index(work, "Хлебные крошки") > heading {
+		t.Errorf("крошки идут после заголовка задачи; want первой строкой рабочей области")
+	}
+	if strings.Contains(body, "← Все задачи") {
+		t.Errorf("карточка содержит прежнюю ссылку «← Все задачи»")
+	}
+}
+
+// navItemLabelled returns the item of the navigation with the label: whether it is marked as
+// the open page, the counter it shows and its address.
+func navItemLabelled(t *testing.T, body, label string) (active, hasCount bool, href string) {
+	t.Helper()
+	nav := between(t, body, `<nav aria-label="Навигация">`, `</nav>`)
+	found := regexp.MustCompile(`<a href="([^"]*)"([^>]*)>` + regexp.QuoteMeta(label) +
+		`(?:<span class="count">\d+</span>)?</a>`).FindStringSubmatch(nav)
+	if found == nil {
+		t.Fatalf("навигация не содержит пункт %q:\n%s", label, nav)
+	}
+	return strings.Contains(found[2], `aria-current="page"`), strings.Contains(found[0], `<span class="count">`), found[1]
+}
+
+// TestNavigationLeadsToTheFiltersAndCountsTheTasks covers the items of the navigation: «Задачи»
+// leads to the list without filters and counts every task of the database, «Очередь» and the
+// stages lead to the list with the stage, the milestones — with the milestone; the links keep
+// the other filter, as the links of the filters do. The open items are the chosen values of the
+// filter, and «Задачи» on the card. The counter of a stage counts the tasks that open by its
+// link — in the chosen milestone, so a task without a milestone is not counted there —, and an
+// item without tasks keeps the zero.
+func TestNavigationLeadsToTheFiltersAndCountsTheTasks(t *testing.T) {
+	handler, _ := panelFixture(t)
+	body := get(handler, "/", owner, password).Body.String()
+	for _, tc := range []struct {
+		href   string
+		active bool
+		count  string
+	}{
+		{href: "/", active: true, count: "4"},
+		{href: "/?stage=queue", count: "1"},
+		{href: "/?stage=waiting-pr-ci", count: "1"},
+		{href: "/?stage=target-ci", count: "1"},
+		{href: "/?stage=developing", count: "1"},
+		{href: "/?stage=done", count: "0"},
+		{href: "/?milestone=M1", active: false},
+	} {
+		active, hasCount, count := navItem(t, body, tc.href)
+		if active != tc.active {
+			t.Errorf("пункт %s открыт = %v; want %v", tc.href, active, tc.active)
+		}
+		if tc.count == "" && hasCount {
+			t.Errorf("пункт %s показывает счётчик %q; want без счётчика", tc.href, count)
+		}
+		if tc.count != "" && (!hasCount || count != tc.count) {
+			t.Errorf("пункт %s: счётчик %q (есть %v); want %q", tc.href, count, hasCount, tc.count)
+		}
+	}
+	for _, stage := range stages {
+		if active, hasCount, _ := navItem(t, body, "/?stage="+stage); active || !hasCount {
+			t.Errorf("пункт стадии %s: открыт %v, счётчик есть %v; want закрыт со счётчиком", stage, active, hasCount)
+		}
+	}
+	if got := opened(t, body); got != 1 {
+		t.Errorf("открытых пунктов навигации на / = %d; want один", got)
+	}
+
+	filtered := get(handler, "/?milestone=M1&stage=queue", owner, password).Body.String()
+	for _, tc := range []struct {
+		href   string
+		active bool
+		count  string
+	}{
+		{href: "/"},
+		{href: "/?milestone=M1&amp;stage=queue", active: true, count: "0"},
+		{href: "/?milestone=M1&amp;stage=waiting-pr-ci", count: "1"},
+		{href: "/?milestone=M1&amp;stage=developing", count: "0"},
+	} {
+		active, hasCount, count := navItem(t, filtered, tc.href)
+		if active != tc.active || (tc.count != "" && (!hasCount || count != tc.count)) {
+			t.Errorf("пункт %s: открыт %v, счётчик %q (есть %v); want открыт %v, счётчик %q",
+				tc.href, active, count, hasCount, tc.active, tc.count)
+		}
+	}
+	if active, hasCount, count := navItemLabelled(t, filtered, "M1"); !active || hasCount || count != "/?milestone=M1&amp;stage=queue" {
+		t.Errorf("пункт вехи M1: открыт %v, счётчик есть %v, адрес %q; want открыт без счётчика на /?milestone=M1&amp;stage=queue",
+			active, hasCount, count)
+	}
+	if got := opened(t, filtered); got != 2 {
+		t.Errorf("открытых пунктов навигации на /?milestone=M1&stage=queue = %d; want два: «Очередь» и M1", got)
+	}
+	for _, want := range []string{`<a href="/?stage=queue" class="active">Все вехи</a>`, `<a href="/?milestone=M1" class="active">Все стадии</a>`} {
+		if strings.Contains(filtered, want) {
+			t.Errorf("связка %q отмечена активной при выбранном фильтре; want не активна", want)
+		}
+	}
+	for _, want := range []string{`href="/?stage=queue">Все вехи</a>`, `href="/?milestone=M1">Все стадии</a>`} {
+		if !strings.Contains(filtered, want) {
+			t.Errorf("связки фильтров не содержат %q: «Все вехи» и «Все стадии» сохраняют другой фильтр", want)
+		}
+	}
+
+	card := get(handler, "/tasks/1", owner, password).Body.String()
+	if active, hasCount, count := navItem(t, card, "/"); !active || !hasCount || count != "4" {
+		t.Errorf("пункт «Задачи» на карточке: открыт %v, счётчик %q (есть %v); want открыт со счётчиком 4", active, count, hasCount)
+	}
+	if active, _, _ := navItem(t, card, "/?stage=queue"); active {
+		t.Errorf("пункт «Очередь» на карточке открыт; want закрыт")
+	}
+	if got := opened(t, card); got != 1 {
+		t.Errorf("открытых пунктов навигации на карточке = %d; want один: «Задачи»", got)
+	}
+}
+
+// TestCardPageShowsTheTableOfContentsOfItsSections covers the table of contents at the start
+// of the card: it lists only the sections the card has, by the fragments of the same page —
+// every fragment has its section and every section is in the table; the sections have no
+// addresses of their own.
+func TestCardPageShowsTheTableOfContentsOfItsSections(t *testing.T) {
+	handler, _ := panelFixture(t)
+	contents := func(body string) []string {
+		t.Helper()
+		var links []string
+		for _, link := range regexp.MustCompile(`href="([^"]+)"`).FindAllStringSubmatch(
+			between(t, body, `<nav aria-label="Оглавление">`, `</nav>`), -1) {
+			links = append(links, link[1])
+		}
+		return links
+	}
+	plain := get(handler, "/tasks/1", owner, password).Body.String()
+	if got := contents(plain); strings.Join(got, " ") != "#ci #calls #history" {
+		t.Errorf("оглавление карточки без вопроса = %q; want CI, запуски ролей и история", got)
+	}
+	st, path := waitingStore(t)
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	auth, err := NewAuth(owner, writePassword(t, password+"\n"))
+	if err != nil {
+		t.Fatalf("NewAuth() error = %v", err)
+	}
+	waiting := Handler(readerOf(path), auth)
+	body := get(waiting, "/tasks/3", owner, password).Body.String()
+	if got := contents(body); strings.Join(got, " ") != "#question #resolution #ci #calls #history" {
+		t.Errorf("оглавление карточки с вопросом = %q; want пять разделов", got)
+	}
+	for _, target := range []string{plain, body} {
+		for _, fragment := range contents(target) {
+			if !strings.HasPrefix(fragment, "#") || !strings.Contains(target, `id="`+strings.TrimPrefix(fragment, "#")+`"`) {
+				t.Errorf("ссылка оглавления %q ведёт не в раздел той же страницы", fragment)
+			}
+		}
+		if sections, links := strings.Count(target, `<section id="`), len(contents(target)); sections != links {
+			t.Errorf("разделов %d, ссылок оглавления %d; want поровну", sections, links)
+		}
+	}
+}
+
+// TestStyleSheetIsServedByThePanelBehindTheCredentials covers the one style sheet of the pages:
+// it is answered by the panel with the headers of the pages and carries the states of the links
+// and the items of the navigation, the scale of the values and the rule for a narrow window;
+// another name under /assets is 404. The pages carry no style of their own, no external
+// resource and no script.
+func TestStyleSheetIsServedByThePanelBehindTheCredentials(t *testing.T) {
+	handler, _ := panelFixture(t)
+	got := get(handler, "/assets/panel.css", owner, password)
+	css := got.Body.String()
+	if got.Code != http.StatusOK || got.Header().Get("Content-Type") != "text/css; charset=utf-8" ||
+		got.Header().Get("Cache-Control") != "no-store" || css != string(styleSheet) {
+		t.Fatalf("GET /assets/panel.css = %d, %q; want 200 text/css с заголовками страниц и таблицей из образа",
+			got.Code, got.Header().Get("Content-Type"))
+	}
+	for _, want := range []string{":hover", ":focus-visible", "@media", ":root", "--"} {
+		if !strings.Contains(css, want) {
+			t.Errorf("таблица стилей не содержит %q", want)
+		}
+	}
+	for _, unwanted := range []string{"@import", "url(http", "url('http", `url("http`} {
+		if strings.Contains(css, unwanted) {
+			t.Errorf("таблица стилей содержит %q; want без внешних ресурсов", unwanted)
+		}
+	}
+	if other := get(handler, "/assets/other.css", owner, password); other.Code != http.StatusNotFound {
+		t.Errorf("GET /assets/other.css = %d; want 404", other.Code)
+	}
+	for _, target := range []string{"/", "/tasks/1"} {
+		body := get(handler, target, owner, password).Body.String()
+		for _, unwanted := range []string{"<style", "style=", "<script", "src=\"http", `url(`} {
+			if strings.Contains(body, unwanted) {
+				t.Errorf("GET %s содержит %q; want без своего стиля, внешних ресурсов и скриптов", target, unwanted)
+			}
+		}
+		for _, link := range regexp.MustCompile(`<link[^>]*href="([^"]+)"`).FindAllStringSubmatch(body, -1) {
+			if strings.HasPrefix(link[1], "http:") || strings.HasPrefix(link[1], "https:") {
+				t.Errorf("GET %s грузит внешний ресурс %q", target, link[1])
+			}
+		}
+	}
+}
+
+// TestEveryAnswerCarriesTheContentSecurityPolicy covers the header of the policy on every answer
+// — the pages, the data, the style sheet and the errors: the style comes from the panel itself
+// only, and neither script nor frame nor a foreign base or form is allowed.
+func TestEveryAnswerCarriesTheContentSecurityPolicy(t *testing.T) {
+	handler, _ := panelFixture(t)
+	const policy = "default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+	for _, target := range []string{"/", "/tasks/1", "/state.json", "/tasks/1/state.json", "/assets/panel.css",
+		"/assets/other.css", "/tasks/999"} {
+		for _, got := range []*httptest.ResponseRecorder{get(handler, target), get(handler, target, owner, password)} {
+			if got.Header().Get("Content-Security-Policy") != policy {
+				t.Errorf("GET %s: CSP = %q; want %q", target, got.Header().Get("Content-Security-Policy"), policy)
+			}
+		}
+	}
+}
+
+// TestStateJSONCarriesTheCountersOfTheNavigation covers the model of the overview: beside the
+// former fields it carries the counters of the navigation with the names of the fields of Go,
+// as the models have no tags.
+func TestStateJSONCarriesTheCountersOfTheNavigation(t *testing.T) {
+	handler, _ := panelFixture(t)
+	got := get(handler, "/state.json", owner, password)
+	if want := `"Nav":{"Tasks":4,"Stages":[{"Stage":"queue","Count":1},{"Stage":"developing","Count":1}`; got.Code != http.StatusOK ||
+		!strings.Contains(got.Body.String(), want) {
+		t.Errorf("GET /state.json = %d, %s; want счётчики навигации %q", got.Code, got.Body.String(), want)
+	}
+}
