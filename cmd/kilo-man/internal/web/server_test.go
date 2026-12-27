@@ -805,6 +805,118 @@ func TestNavigationIsTheTreeOfTheProjectsAndCountsTheirTasks(t *testing.T) {
 	}
 }
 
+// markedItems returns the addresses of the items of the tree marked as the open page, in the
+// order of the tree.
+func markedItems(nav navigation) []string {
+	var opened []string
+	for _, project := range nav.Projects {
+		for _, item := range []Item{project.Tasks, project.Settings} {
+			if item.Active {
+				opened = append(opened, item.URL)
+			}
+		}
+	}
+	if nav.Loose != nil && nav.Loose.Tasks.Active {
+		opened = append(opened, nav.Loose.Tasks.URL)
+	}
+	if nav.Settings.Active {
+		opened = append(opened, nav.Settings.URL)
+	}
+	return opened
+}
+
+// TestNavigationMarksTheItemOfTheOpenPageByItsAddress covers the open item of the tree by the
+// address of the open page, for every item of the tree — the pages of the tasks and the cards
+// are checked through the handler by TestNavigationIsTheTreeOfTheProjectsAndCountsTheirTasks;
+// the pages of the settings and of the new project are served by their own records, so their
+// marking is checked on the tree itself. Exactly one item is marked on a page of the tree —
+// «Задачи» of its set, «Настройки» of its project or «Настройки» of the program —; a page
+// outside the tree, as /projects/new, marks none.
+func TestNavigationMarksTheItemOfTheOpenPageByItsAddress(t *testing.T) {
+	tree := Tree{Projects: []Project{{Name: kmName, RepoID: "R2", Tasks: 1}, {Name: tpName, RepoID: "R", Tasks: 5}}, Loose: 1}
+	for _, tc := range []struct {
+		open   string
+		marked []string
+	}{
+		{open: "/settings", marked: []string{"/settings"}},
+		{open: "/projects/example/tp/settings", marked: []string{"/projects/example/tp/settings"}},
+		{open: "/projects/MinistrBob/kilo-man/settings", marked: []string{"/projects/MinistrBob/kilo-man/settings"}},
+		{open: tpTasks, marked: []string{tpTasks}},
+		{open: kmTasks, marked: []string{kmTasks}},
+		{open: looseTasks, marked: []string{looseTasks}},
+		{open: "/projects/new", marked: nil},
+		{open: "", marked: nil},
+	} {
+		if got := markedItems(navigationOf(tree, tc.open)); !reflect.DeepEqual(got, tc.marked) {
+			t.Errorf("navigationOf(open %q) отметил %q; want %q", tc.open, got, tc.marked)
+		}
+	}
+	// Без задач без проекта пункта «Без проекта» в дереве нет — и отметить его нельзя.
+	without := navigationOf(Tree{Projects: tree.Projects}, looseTasks)
+	if without.Loose != nil {
+		t.Errorf("без задач без проекта дерево содержит пункт %+v; want пункта нет", without.Loose)
+	}
+	if got := markedItems(without); got != nil {
+		t.Errorf("без задач без проекта на %s отмечены %q; want ни одного", looseTasks, got)
+	}
+}
+
+// TestTheTasksWithoutAProjectReadTheFiltersAndTheOrder covers the parameters of the address of
+// the tasks without a project on the installation of the mode M1: every task is without a
+// project, the filters by the milestone and by the stage and the order by the number work there
+// as on the address of a project, and the links of the page stand on /tasks.
+func TestTheTasksWithoutAProjectReadTheFiltersAndTheOrder(t *testing.T) {
+	handler, _ := looseFixture(t)
+	for _, tc := range []struct {
+		target string
+		want   []int
+	}{
+		{target: looseTasks, want: []int{18, 17, 16, 15}},
+		{target: looseTasks + "?sort=number", want: []int{15, 16, 17, 18}},
+		{target: looseTasks + "?milestone=M1", want: []int{16, 15}},
+		{target: looseTasks + "?stage=queue", want: []int{18}},
+		{target: looseTasks + "?milestone=M1&stage=queue&sort=number", want: nil},
+	} {
+		page := get(handler, tc.target, owner, password)
+		if page.Code != http.StatusOK {
+			t.Errorf("GET %s = %d; want 200", tc.target, page.Code)
+			continue
+		}
+		if rows := listed(t, page.Body.String()); !reflect.DeepEqual(rows, tc.want) {
+			t.Errorf("GET %s: строки задач %v; want %v", tc.target, rows, tc.want)
+		}
+	}
+	page := get(handler, looseTasks+"?milestone=M1&sort=number", owner, password).Body.String()
+	for _, want := range []string{`<a href="` + looseTasks + `?milestone=M1">Сначала новые</a>`,
+		`href="` + looseTasks + `?sort=number">Все вехи</a>`,
+		`href="` + looseTasks + `?milestone=M1&amp;sort=number" class="active">Все стадии</a>`} {
+		if !strings.Contains(page, want) {
+			t.Errorf("GET %s?milestone=M1&sort=number не содержит %q", looseTasks, want)
+		}
+	}
+}
+
+// TestTheTasksWithoutAProjectWhenThereAreNone covers the address of the tasks without a project
+// when there are none: the page answers 200 with an empty list, and the tree has no item «Без
+// проекта» to mark — the record 006 stands the item only while there are such tasks —, so no
+// item is marked there.
+func TestTheTasksWithoutAProjectWhenThereAreNone(t *testing.T) {
+	handler, _ := panelFixture(t)
+	page := get(handler, looseTasks, owner, password)
+	body := page.Body.String()
+	if page.Code != http.StatusOK || !strings.Contains(body, "<h1>Задачи без проекта</h1>") ||
+		!strings.Contains(body, "По фильтру задач нет.") || strings.Contains(body, `<a href="/tasks/`) {
+		t.Errorf("GET %s без задач без проекта = %d; want 200 с пустым списком:\n%s", looseTasks, page.Code, body)
+	}
+	if nav := between(t, body, `<nav aria-label="Навигация">`, `</nav>`); strings.Contains(nav, "Без проекта") ||
+		!strings.Contains(nav, `<a href="`+tpTasks+`">Задачи<span class="count">4</span></a>`) {
+		t.Errorf("дерево без задач без проекта содержит «Без проекта» или не считает задачи проекта:\n%s", nav)
+	}
+	if got := opened(t, body); got != 0 {
+		t.Errorf("открытых пунктов навигации на %s без задач без проекта = %d; want ни одного", looseTasks, got)
+	}
+}
+
 func TestCardPageShowsTheTaskWithItsHistory(t *testing.T) {
 	handler, _ := panelFixture(t)
 	got := get(handler, "/tasks/1", owner, password)
