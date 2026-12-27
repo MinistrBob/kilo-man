@@ -305,7 +305,10 @@ func (s *Service) merge(ctx context.Context, merger *Dispatcher, taskID int64) (
 // round. The model of the roles and the method of the merge are the effective values of that
 // reading, and so is the directory of the worktrees: the worktree and the branch are the task's
 // own once the task has them; before the first assignment they are made from the number of the
-// issue. Without a model no dispatcher is built: the step is not performed with the cause.
+// issue. Without a model no dispatcher is built: the step is not performed with the cause. The
+// rule is one for every stage, the merge steps without a call of a role included: the merge step
+// of a service that restarted needs the dispatcher of the steps for the check of the attempt,
+// and the service of many projects (M4-01) is where a project without a model gets its own way.
 func (s *Service) dispatchers(ctx context.Context, task store.Task) (*Dispatcher, *Dispatcher, error) {
 	if s.model() == "" {
 		return nil, nil, s.settings.WithoutModel()

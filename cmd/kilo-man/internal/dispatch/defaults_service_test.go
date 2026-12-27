@@ -98,7 +98,7 @@ func TestTheServiceTakesTheSettingsOfTheApplicationFromTheirEffectiveValues(t *t
 	}
 }
 
-// TestAShiftedWorktreeIsKept covers change 003, section 5.4: worktrees acts for the tasks that
+// TestATaskKeepsItsOwnWorktree covers change 003, section 5.4: worktrees acts for the tasks that
 // got no directory yet; a task with a worktree of its own keeps its path whatever the policy and
 // the defaults name.
 func TestATaskKeepsItsOwnWorktree(t *testing.T) {

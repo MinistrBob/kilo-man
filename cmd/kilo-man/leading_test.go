@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/dispatch"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/policy"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/runner"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
@@ -328,5 +331,101 @@ func TestTheLeadingServiceDoesNotStartOnAFileOfTheDefaultsItCannotRead(t *testin
 		!strings.Contains(stderr.String(), path) || !strings.Contains(stderr.String(), "умолчания "+path+": недоступны") {
 		t.Errorf("coordinator --lead с недоступным файлом умолчаний = %d, stderr = %q; want 1 с путём и причиной", code,
 			stderr.String())
+	}
+}
+
+// TestTheLeadingServiceTakesTheIntervalOfTheCommandLine covers change 003, section 10.1, through
+// the command: --interval given on the command line follows the rule of the trusted arguments as
+// the flags of serveLead do — the branch that tells a given --interval from the value built in
+// for the service without --lead —, and the command is asked for neither --model nor
+// --worktrees, which the files name.
+func TestTheLeadingServiceTakesTheIntervalOfTheCommandLine(t *testing.T) {
+	refusedGitHub(t)
+	root := t.TempDir()
+	db := reserveProject(t, root, leadingPolicy(""))
+	path := defaultsOf(t, db, `{"model": "provider/defaults", "interval": "20s"}`)
+	var stdout, stderr bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- run([]string{"coordinator", "--db", db, "--lead", "--project", "example/tp", "--interval", "30s"}, &stdout, &stderr)
+	}()
+	select {
+	case <-time.After(10 * time.Second):
+		t.Fatal("coordinator --lead с расходящимся --interval не завершился; want отказ до раундов")
+	case code := <-done:
+		cause := `Служба не запущена: аргумент --interval "30s" расходится с умолчаниями установки для ТП example/tp: в файле умолчаний ` +
+			path + ` задано "20s"`
+		if code != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), cause) {
+			t.Errorf("coordinator --lead --interval 30s = %d, stdout = %q, stderr = %q; want 1 с причиной %q", code,
+				stdout.String(), stderr.String(), cause)
+		}
+	}
+}
+
+// stuckRoles is an executor of the roles whose check never confirms the stop of the call: the
+// call comes back as it was, with the cause.
+type stuckRoles struct{ err error }
+
+func (s stuckRoles) Assign(context.Context, int64, string, string) (store.Workspace, error) {
+	return store.Workspace{}, s.err
+}
+
+func (s stuckRoles) Call(context.Context, int64, runner.Command) (store.Call, error) {
+	return store.Call{}, s.err
+}
+
+func (s stuckRoles) Recheck(_ context.Context, call store.Call) (store.Call, error) {
+	return call, s.err
+}
+
+// TestTheLeadingServiceRechecksTheStopsEveryTenSecondsWhateverTheIntervalOfTheProject covers
+// change 003, section 11.5: the pause between the rechecks of the calls whose stop is not
+// confirmed stays at ten seconds — the pause of the rounds of the leading service is the interval
+// of the project, five milliseconds here, and does not reach the rechecks: with an unconfirmed
+// call in the database the journal holds one line of the recheck in a second while the rounds
+// go by, and the next line comes no earlier than ten seconds after the first.
+func TestTheLeadingServiceRechecksTheStopsEveryTenSecondsWhateverTheIntervalOfTheProject(t *testing.T) {
+	refusedGitHub(t)
+	root := t.TempDir()
+	db := reserveProject(t, root, leadingPolicy(""))
+	// A task with an attempt and a call whose stop is not confirmed, as a developer leaves when
+	// the coordinator was stopped in the middle of its call.
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	reserved, err := st.Reserve(context.Background(), github.Issue{RepoID: "R_kgDOB", IssueID: "I_kwD", Number: 11,
+		Title: "Доработка в том же PR", Body: "Тело", URL: "https://github.com/example/tp/issues/11"}, 2)
+	if err != nil {
+		t.Fatalf("Reserve() error = %v", err)
+	}
+	call := unconfirmed(t, st, reserved.Attempt.ID, "остановка не подтверждена")
+	st.Close()
+	const quick = `{"interval": "5ms"}`
+	defaultsOf(t, db, quick)
+	former := buildCalls
+	buildCalls = func(*store.Store, runner.Containers, runner.ExecutorSpec, runner.Workspace, string, int, string) (dispatch.Roles, error) {
+		return stuckRoles{err: errors.New("остановка не подтверждена")}, nil
+	}
+	t.Cleanup(func() { buildCalls = former })
+	ctx, cancel := context.WithCancel(context.Background())
+	service := startService(func(stderr *syncBuffer) int {
+		return serveLead(ctx, db, leadingFlags("", "provider/model", "", "", nil), &executorFlags{}, stderr)
+	})
+	recheck := fmt.Sprintf("вызов %d: остановка не подтверждена", call.ID)
+	awaitText(t, service.stderr, recheck)
+	// A second of the service: the rounds pass the project by every five milliseconds, and the
+	// recheck of the stop keeps its pause of ten seconds.
+	awaitLines(t, service.stderr, "опрос пропущен", 20)
+	time.Sleep(time.Second)
+	said := service.stderr.String()
+	if got := linesOf(said, recheck); got != 1 {
+		t.Errorf("строк сверки за первую секунду %d; want одна: пауза сверки 10s, а не интервал 5ms ТП", got)
+	}
+	if got := linesOf(said, "опрос пропущен"); got < 20 {
+		t.Errorf("раундов за первую секунду %d; want не меньше двадцати: раунды идут с паузой 5ms из умолчаний", got)
+	}
+	if code := service.stop(t, cancel); code != 0 {
+		t.Errorf("coordinator --lead завершился с кодом %d; want 0 после отмены", code)
 	}
 }
