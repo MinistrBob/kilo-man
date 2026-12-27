@@ -3048,3 +3048,144 @@ func TestReserve(t *testing.T) {
 		}
 	})
 }
+
+// TestTheCommandsTakeTheModelFromTheEffectiveValueOfTheProject covers the examples of change
+// 003 for the model of the roles through the CLI: run and dispatch without --model take the
+// effective model of the registered project — from its policy, else from the file of the
+// defaults of the installation —; without one anywhere the command refuses and names both files
+// to set it in. The flag --model follows the rule of the trusted arguments: with no effective
+// value it is taken for this run alone; naming the effective value counts as the same; naming
+// another value refuses the command before any action — no role starts, GitHub is asked nothing
+// and the attempt stands as it was —, and the cause names the file the effective value is set in.
+func TestTheCommandsTakeTheModelFromTheEffectiveValueOfTheProject(t *testing.T) {
+	root := t.TempDir()
+	repo, kiloDir := projectClone(t, root)
+	asks := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asks++
+		switch r.URL.Path {
+		case "/repos/example/tp":
+			io.WriteString(w, `{"id":123,"node_id":"R_kgDOB","full_name":"example/tp"}`)
+		case "/repos/example/tp/actions/runs":
+			io.WriteString(w, `{"total_count":0,"workflow_runs":[]}`)
+		default:
+			io.WriteString(w, `[]`)
+		}
+	}))
+	defer server.Close()
+	t.Setenv(githubAPIEnv, server.URL)
+	const spec = "https://github.com/example/tp/blob/644fba9/docs/spec.md"
+	// policy is the addition to the policy of the project, defaults the content of the file of
+	// the defaults — empty for no file —, flag the value of --model — empty for no flag —, want
+	// the model the role is called with — empty for a refusal —, refusal the start of the cause
+	// of the refusal, and file the file the cause names: policy or defaults.
+	for i, tc := range []struct {
+		name     string
+		policy   string
+		defaults string
+		flag     string
+		want     string
+		refusal  string
+		file     string
+	}{
+		{name: "from the policy", policy: `,"model": "provider/policy"`, defaults: `{"model": "provider/defaults"}`,
+			want: "provider/policy"},
+		{name: "from the defaults", defaults: `{"model": "provider/defaults"}`, want: "provider/defaults"},
+		{name: "nowhere", refusal: "не задана модель ролей: назовите model в файле умолчаний ", file: "defaults"},
+		{name: "the flag with no effective value", flag: "provider/flag", want: "provider/flag"},
+		{name: "the flag naming the effective value", policy: `,"model": "provider/policy"`, flag: "provider/policy",
+			want: "provider/policy"},
+		{name: "the flag naming another value than the policy", policy: `,"model": "provider/policy"`, flag: "provider/other",
+			refusal: `аргумент --model "provider/other" расходится с политикой ТП example/tp: в `, file: "policy"},
+		{name: "the flag naming another value than the defaults", defaults: `{"model": "provider/defaults"}`,
+			flag: "provider/other", refusal: `аргумент --model "provider/other" расходится с умолчаниями установки для ТП example/tp: в файле умолчаний `,
+			file: "defaults"},
+	} {
+		for _, name := range []string{"dispatch", "run"} {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				dir := filepath.Join(root, "case-"+strconv.Itoa(i)+"-"+name)
+				if err := os.MkdirAll(dir, 0755); err != nil {
+					t.Fatal(err)
+				}
+				db, task, policyPath := registeredProject(t, dir, withPolicy(`"reviewer": "reviewer-bot"`,
+					`"reviewer": "reviewer-bot", "owner": "MinistrBob"`+tc.policy))
+				defaultsPath := policy.DefaultsPath(db)
+				if tc.defaults != "" {
+					if err := os.WriteFile(defaultsPath, []byte(tc.defaults), 0644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				before := attemptOf(t, db, task)
+				calls, asked := len(kiloCalls(t, kiloDir)), asks
+				args := []string{name, "--db", db, "--task", strconv.FormatInt(task, 10)}
+				args = append(args, "--repo", repo)
+				args = append(args, "--worktree", filepath.Join(dir, "issue-11"))
+				args = append(args, "--branch", "feature/11-"+name+"-"+strconv.Itoa(i))
+				args = append(args, "--kilo", filepath.Join(kiloDir, "kilo"))
+				if name == "dispatch" {
+					args = append(args, "--spec", spec)
+				} else {
+					args = append(args, "--role", "developer", "--message", "Выполни issue #11")
+				}
+				if tc.flag != "" {
+					args = append(args, "--model", tc.flag)
+				}
+				var stdout, stderr bytes.Buffer
+				code := run(args, &stdout, &stderr)
+				out, errs := stdout.String(), stderr.String()
+
+				if tc.want != "" {
+					if code != 0 || errs != "" {
+						t.Fatalf("%s() = %d, stdout = %q, stderr = %q; want успех", name, code, out, errs)
+					}
+					var started []string
+					for _, line := range kiloCalls(t, kiloDir)[calls:] {
+						if strings.HasPrefix(line, "run ") {
+							started = append(started, line)
+						}
+					}
+					if len(started) != 1 || !strings.Contains(started[0], "--model "+tc.want+" ") {
+						t.Errorf("вызовы Kilo = %q; want один новый вызов роли с --model %s", started, tc.want)
+					}
+					return
+				}
+				want := tc.refusal + map[string]string{"policy": policyPath, "defaults": defaultsPath}[tc.file]
+				if code != 1 || out != "" || !strings.Contains(errs, "Команда отклонена, состояние не изменено") ||
+					!strings.Contains(errs, want) {
+					t.Fatalf("%s() = %d, stdout = %q, stderr = %q; want отказ с причиной %q", name, code, out, errs, want)
+				}
+				if tc.name == "nowhere" && !strings.Contains(errs, " или в политике ТП "+policyPath) {
+					t.Errorf("%s() stderr = %q; want причина называет и политику %s", name, errs, policyPath)
+				}
+				if len(kiloCalls(t, kiloDir)) != calls || asks != asked {
+					t.Errorf("%s() запустил %d вызовов и обратился к GitHub %d раз; want без ролей и без обращений", name,
+						len(kiloCalls(t, kiloDir))-calls, asks-asked)
+				}
+				if after := attemptOf(t, db, task); after.Stage != before.Stage || after.Reason != before.Reason {
+					t.Errorf("попытка = %+v; want прежняя %+v: состояние не изменено", after, before)
+				}
+			})
+		}
+	}
+}
+
+// kiloCalls returns the commands the stand-in of Kilo was started with, one per line of its log
+// that begins a command — `--version`, `agent list` or `run …`; the other lines of the log are
+// the lines of the message of a call. None before the first call.
+func kiloCalls(t *testing.T, kiloDir string) []string {
+	t.Helper()
+	content, err := os.ReadFile(filepath.Join(kiloDir, "args"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls []string
+	for _, line := range strings.Split(strings.TrimSpace(string(content)), "\n") {
+		if strings.HasPrefix(line, "--version") || strings.HasPrefix(line, "agent list") || strings.HasPrefix(line, "run ") {
+			calls = append(calls, line)
+		}
+	}
+	return calls
+}

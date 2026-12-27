@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
@@ -184,4 +185,148 @@ func TestTheLabelDoesNotRestartTheInputStoppedWithoutSuccess(t *testing.T) {
 		after.AttemptID != first.Attempt {
 		t.Errorf("Input(7) = %+v; want прежний зарезервированный вход %+v", after, input)
 	}
+}
+
+// TestTheLabelPutOnAgainAfterTheAttemptStoppedWithoutSuccessIssuesTheTaskAnew covers the
+// explicit new input of change 001 as the owner read it on #173: the label taken off and put on
+// again after the attempt ended without success issues the task anew — the former attempt is
+// superseded, a new attempt takes the slot, and the record of the input names the new
+// confirmation —, and the polls that follow repeat the new attempt. The label put on again
+// before the attempt ended is no new input; one put on again by a stranger confirms nothing; a
+// label taken off again before the reserve cancels the new input.
+func TestTheLabelPutOnAgainAfterTheAttemptStoppedWithoutSuccessIssuesTheTaskAnew(t *testing.T) {
+	// stopped reserves the issue by the poll and ends its attempt without success, as the
+	// dispatcher does by the refusal of the owner; the slot of the attempt is free again.
+	stopped := func(t *testing.T) (*fixture, *pollStandIn, Outcome) {
+		t.Helper()
+		f, gh, _ := pollFixture(t)
+		issued, err := pollOf(t, f, gh)
+		if err != nil || len(issued.Outcomes) != 1 || issued.Outcomes[0].State != OutcomeReserved {
+			t.Fatalf("Poll() = %+v, %v; want issue 7 выдана", issued, err)
+		}
+		first := issued.Outcomes[0]
+		if _, err := f.st.SetStage(context.Background(), first.Attempt, store.StageUnsuccessful,
+			"исчерпан предел повторов: 3 из 3; прекращено по решению MinistrBob", "", 0, ""); err != nil {
+			t.Fatalf("SetStage(unsuccessful) error = %v", err)
+		}
+		if err := f.st.ReleaseSlot(context.Background(), first.Attempt); err != nil {
+			t.Fatalf("ReleaseSlot() error = %v", err)
+		}
+		return f, gh, first
+	}
+	const cause = "исчерпан предел повторов: 3 из 3; прекращено по решению MinistrBob"
+
+	f, gh, first := stopped(t)
+	ctx := context.Background()
+	ended, err := f.st.AttemptEnded(ctx, first.Attempt)
+	if err != nil {
+		t.Fatalf("AttemptEnded() error = %v", err)
+	}
+	later := ended.Add(time.Minute)
+	// The owner took the label off and put it again after the attempt ended.
+	gh.events[7] = append(gh.events[7], unlabeled(2, "MinistrBob", DefaultLabel, later),
+		labeled(3, "MinistrBob", DefaultLabel, later.Add(time.Minute)))
+
+	report, err := pollOf(t, f, gh)
+	if err != nil || len(report.Outcomes) != 1 {
+		t.Fatalf("Poll() после новой постановки метки = %+v, %v; want один исход", report, err)
+	}
+	outcome := report.Outcomes[0]
+	if outcome.State != OutcomeReserved || outcome.Number != 7 || outcome.Task != first.Task ||
+		outcome.Attempt == first.Attempt || outcome.Slot == nil || *outcome.Slot != 1 {
+		t.Fatalf("Poll() после новой постановки метки = %+v; want задача %d выдана снова новой попыткой в слоте 1",
+			outcome, first.Task)
+	}
+	former, err := f.st.Attempt(ctx, first.Attempt)
+	if err != nil || former.State != store.StateSuperseded || former.Stage != store.StageUnsuccessful ||
+		former.Reason != cause {
+		t.Errorf("Attempt(прежняя) = %+v, %v; want заменённая попытка в стадии unsuccessful с прежней причиной", former, err)
+	}
+	active, err := f.st.ActiveAttempt(ctx, first.Task)
+	if err != nil || active.ID != outcome.Attempt || active.State != store.StateActive ||
+		active.Stage != store.StageDeveloping {
+		t.Errorf("ActiveAttempt() = %+v, %v; want новая попытка %d в стадии %s", active, err, outcome.Attempt,
+			store.StageDeveloping)
+	}
+	if input := inputOf(t, f, 7); input.State != store.InputReserved || input.EventID != "LE_3" ||
+		input.AttemptID != outcome.Attempt {
+		t.Errorf("Input(7) = %+v; want зарезервированный вход с событием LE_3 и новой попыткой %d", input, outcome.Attempt)
+	}
+	if tasks, attempts, active, slots := counts(t, f.db); tasks != 1 || attempts != 2 || active != 1 || slots != 1 {
+		t.Errorf("задачи %d, попытки %d, активные %d, слоты %d; want 1, 2, 1, 1: задача выдана снова", tasks, attempts,
+			active, slots)
+	}
+	// The polls that follow, and the reserve command, repeat the new attempt.
+	for i := 1; i <= 2; i++ {
+		report, err := pollOf(t, f, gh)
+		if err != nil || len(report.Outcomes) != 1 || report.Outcomes[0].State != OutcomeRepeated ||
+			report.Outcomes[0].Task != first.Task || report.Outcomes[0].Attempt != outcome.Attempt {
+			t.Errorf("Poll() №%d = %+v, %v; want повтор задачи %d и попытки %d", i, report, err, first.Task, outcome.Attempt)
+		}
+	}
+	if again, err := Reserve(ctx, f.st, gh, Input{Project: "example/tp", Issue: 7, Slots: 1}); err != nil || !again.Repeated ||
+		again.Task != first.Task || again.Attempt != outcome.Attempt {
+		t.Errorf("Reserve(7) = %+v, %v; want повтор задачи %d и попытки %d", again, err, first.Task, outcome.Attempt)
+	}
+
+	t.Run("the label put on again before the attempt ended is no new input", func(t *testing.T) {
+		f, gh, first := stopped(t)
+		gh.events[7] = append(gh.events[7][:1], unlabeled(2, "MinistrBob", DefaultLabel, putAt.Add(time.Minute)),
+			labeled(3, "MinistrBob", DefaultLabel, putAt.Add(2*time.Minute)))
+		report, err := pollOf(t, f, gh)
+		if err != nil || len(report.Outcomes) != 1 || report.Outcomes[0].State != OutcomeRepeated ||
+			report.Outcomes[0].Attempt != first.Attempt {
+			t.Errorf("Poll() = %+v, %v; want повтор попытки %d: подтверждение раньше конца попытки", report, err, first.Attempt)
+		}
+		if input := inputOf(t, f, 7); input.State != store.InputReserved || input.EventID != "LE_1" ||
+			input.AttemptID != first.Attempt {
+			t.Errorf("Input(7) = %+v; want прежний вход с событием LE_1", input)
+		}
+		if tasks, attempts, active, slots := counts(t, f.db); tasks != 1 || attempts != 1 || active != 1 || slots != 0 {
+			t.Errorf("задачи %d, попытки %d, активные %d, слоты %d; want 1, 1, 1, 0", tasks, attempts, active, slots)
+		}
+	})
+
+	t.Run("the label put on again by a stranger confirms nothing", func(t *testing.T) {
+		f, gh, first := stopped(t)
+		ended, err := f.st.AttemptEnded(context.Background(), first.Attempt)
+		if err != nil {
+			t.Fatalf("AttemptEnded() error = %v", err)
+		}
+		gh.events[7] = append(gh.events[7], unlabeled(2, "MinistrBob", DefaultLabel, ended.Add(time.Minute)),
+			labeled(3, "stranger", DefaultLabel, ended.Add(2*time.Minute)))
+		report, err := pollOf(t, f, gh)
+		if err != nil || len(report.Outcomes) != 1 || report.Outcomes[0].State != OutcomeBlocked ||
+			!strings.Contains(report.Outcomes[0].Reason, `метку "status:ready" поставил посторонний "stranger"`) {
+			t.Errorf("Poll() = %+v, %v; want issue 7 заблокирована причиной о постороннем инициаторе", report, err)
+		}
+		if attempt, err := f.st.ActiveAttempt(context.Background(), first.Task); err != nil || attempt.ID != first.Attempt ||
+			attempt.State != store.StateActive || attempt.Stage != store.StageUnsuccessful {
+			t.Errorf("ActiveAttempt() = %+v, %v; want прежняя попытка %d на месте", attempt, err, first.Attempt)
+		}
+	})
+
+	t.Run("the label taken off again before the reserve cancels the new input", func(t *testing.T) {
+		f, gh, first := stopped(t)
+		ended, err := f.st.AttemptEnded(context.Background(), first.Attempt)
+		if err != nil {
+			t.Fatalf("AttemptEnded() error = %v", err)
+		}
+		gh.events[7] = append(gh.events[7], unlabeled(2, "MinistrBob", DefaultLabel, ended.Add(time.Minute)),
+			labeled(3, "MinistrBob", DefaultLabel, ended.Add(2*time.Minute)))
+		// The label is on in the history, but off when the reserve asks right before it.
+		gh.labels = map[int][]string{7: nil}
+		report, err := pollOf(t, f, gh)
+		if err != nil || len(report.Outcomes) != 1 || report.Outcomes[0].State != OutcomeCancelled ||
+			!strings.Contains(report.Outcomes[0].Reason, "метка снята до резерва") {
+			t.Errorf("Poll() = %+v, %v; want issue 7 отменена причиной о снятой метке", report, err)
+		}
+		if input := inputOf(t, f, 7); input.State != store.InputCancelled {
+			t.Errorf("Input(7) = %+v; want отменённый вход", input)
+		}
+		if tasks, attempts, active, slots := counts(t, f.db); tasks != 1 || attempts != 1 || active != 1 || slots != 0 {
+			t.Errorf("задачи %d, попытки %d, активные %d, слоты %d; want 1, 1, 1, 0: повторной выдачи нет", tasks,
+				attempts, active, slots)
+		}
+	})
 }

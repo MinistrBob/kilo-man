@@ -1,8 +1,10 @@
 package main
 
 import (
+	"os"
 	"testing"
 
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/dispatch"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/policy"
 )
 
@@ -51,5 +53,60 @@ func TestExceptionOfThePolicy(t *testing.T) {
 	}
 	if retryPause <= 0 {
 		t.Errorf("пауза повтора = %s; want положительная: до срока шаг не спрашивает GitHub", retryPause)
+	}
+}
+
+// TestTheRuleNamesTheFileTheFlagComesFromAsThePolicyReadIt covers change 003, section 7.6, over
+// real files: the rule the commands take from the policy knows where the effective value of each
+// flag of the human comes from, as policy.Load read it. A flag the file of the defaults of the
+// installation turns off is named with that file and its version — the SHA-256 of its bytes —;
+// a flag the policy of the project turns off keeps the policy by its version; a flag nobody
+// turns off is on and built into the program. The text of the decision of the coordinator names
+// the file so.
+func TestTheRuleNamesTheFileTheFlagComesFromAsThePolicyReadIt(t *testing.T) {
+	const defaults = `{"human": {"exception": false}}`
+	root := t.TempDir()
+	db, _, policyPath := registeredProject(t, root, withPolicy(`"reviewer": "reviewer-bot"`,
+		`"reviewer": "reviewer-bot", "owner": "MinistrBob", "human": {"pr": false}`))
+	if err := os.WriteFile(policy.DefaultsPath(db), []byte(defaults), 0644); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := policy.Load(db, policyPath)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if loaded.DefaultsVersion != sha256Of(defaults) {
+		t.Fatalf("версия файла умолчаний = %q; want %q", loaded.DefaultsVersion, sha256Of(defaults))
+	}
+	rule := exceptionOf(&loaded)
+	if rule.From[dispatch.ExceptionKind] != policy.SourceDefaults || rule.From[dispatch.PRKind] != policy.SourcePolicy ||
+		rule.From[dispatch.ProtectedKind] != policy.SourceBuiltIn || rule.From[dispatch.CloseKind] != policy.SourceBuiltIn ||
+		rule.DefaultsVersion != sha256Of(defaults) || rule.Human || !rule.AutoMerge {
+		t.Fatalf("правило = %+v; want exception из умолчаний, pr из политики, protected и close_issue вшиты, "+
+			"с версией умолчаний %q", rule, sha256Of(defaults))
+	}
+	if got, want := rule.DecidedBy(dispatch.ExceptionKind),
+		"; решение КМ: human.exception = false (умолчания "+sha256Of(defaults)+")"; got != want {
+		t.Errorf("решение КМ по исключению = %q; want %q", got, want)
+	}
+	if got, want := rule.DecidedBy(dispatch.PRKind),
+		"; решение КМ: human.pr = false (политика "+loaded.Version+")"; got != want {
+		t.Errorf("решение КМ по мержу = %q; want %q", got, want)
+	}
+
+	// Без файла умолчаний вшитый human.exception включён: правило ждёт человека, и его решение
+	// по любому флагу называет политику.
+	db, _, policyPath = registeredProject(t, t.TempDir(), withPolicy(`"reviewer": "reviewer-bot"`,
+		`"reviewer": "reviewer-bot", "owner": "MinistrBob"`))
+	if loaded, err = policy.Load(db, policyPath); err != nil {
+		t.Fatalf("Load() без файла умолчаний error = %v", err)
+	}
+	if rule = exceptionOf(&loaded); !rule.Human || rule.From[dispatch.ExceptionKind] != policy.SourceBuiltIn ||
+		rule.DefaultsVersion != sha256Of("{}") {
+		t.Fatalf("правило без файла умолчаний = %+v; want ожидание человека по вшитому флагу", rule)
+	}
+	if got, want := rule.DecidedBy(dispatch.ExceptionKind),
+		"; решение КМ: human.exception = false (политика "+loaded.Version+")"; got != want {
+		t.Errorf("решение КМ без файла умолчаний = %q; want %q", got, want)
 	}
 }

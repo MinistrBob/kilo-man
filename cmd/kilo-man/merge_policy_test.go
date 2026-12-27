@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/dispatch"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/policy"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
 
@@ -36,6 +38,15 @@ func reviewedProject(t *testing.T, root string) (string, int64) {
 	t.Helper()
 	db, task, _ := registeredProject(t, root, withPolicy(`"reviewer": "reviewer-bot"`,
 		`"reviewer": "reviewer-bot", "owner": "MinistrBob"`))
+	return reviewedTask(t, db, task)
+}
+
+// reviewedTask prepares the reserved task of the registered project as TestMergeCommand does:
+// the pull request 7 is saved on the commit, the PASS of the reviewer is bound to the stopped
+// call of the reviewer, and the attempt stands in the reviewed stage. It returns the database
+// and the identifier of the task.
+func reviewedTask(t *testing.T, db string, task int64) (string, int64) {
+	t.Helper()
 	attempt := attemptOf(t, db, task).ID
 	st, err := store.Open(db)
 	if err != nil {
@@ -329,4 +340,231 @@ func TestRegisteredProjectMergesAfterTheApprovalAndTouchesNoProductionPath(t *te
 		}
 		remote.files = plainFiles
 	})
+}
+
+// mergeServer is GitHub for the tests of the merge of a registered project after the PASS: the
+// answers the merge step needs, and the record of the requests and of the bodies of the merge.
+func mergeServer(t *testing.T) *struct {
+	paths  []string
+	merges []string
+} {
+	t.Helper()
+	remote := new(struct {
+		paths  []string
+		merges []string
+	})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remote.paths = append(remote.paths, r.Method+" "+r.URL.RequestURI())
+		switch {
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/merge"):
+			sent, _ := io.ReadAll(r.Body)
+			remote.merges = append(remote.merges, string(sent))
+			io.WriteString(w, `{"sha":"`+policyMerge+`","merged":true,"message":"Pull Request successfully merged"}`)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/labels"):
+			io.WriteString(w, `[{"name":"status:needs-human"}]`)
+		case r.URL.Path == "/repos/example/tp":
+			io.WriteString(w, `{"id":123,"node_id":"R_kgDOB","full_name":"example/tp"}`)
+		case r.URL.Path == "/repos/example/tp/pulls/7":
+			io.WriteString(w, `{"id":1,"node_id":"PR_kwD","number":7,"state":"open","merged":false,`+
+				`"merge_commit_sha":"`+policyMerge+`","html_url":"https://github.com/example/tp/pull/7","head":{"ref":`+
+				`"feature/11-with-policy","sha":"`+policyHead+`"},"base":{"ref":"develop","sha":"`+policyBase+`"}}`)
+		case r.URL.Path == "/repos/example/tp/pulls/7/reviews", r.URL.Path == "/repos/example/tp/pulls/7/commits",
+			r.URL.Path == "/repos/example/tp/issues/7/comments":
+			io.WriteString(w, `[]`)
+		case r.URL.Path == "/repos/example/tp/pulls/7/files":
+			io.WriteString(w, plainFiles)
+		case r.URL.Path == "/repos/example/tp/branches/develop":
+			io.WriteString(w, `{"name":"develop","commit":{"sha":"`+policyBase+`"}}`)
+		case r.URL.Path == "/repos/example/tp/issues/11":
+			io.WriteString(w, `{"id":456,"node_id":"I_11","number":11,"title":"Политика","body":"## Критерии приёмки",`+
+				`"state":"open","html_url":"https://github.com/example/tp/issues/11"}`)
+		case r.URL.Path == "/repos/example/tp/actions/runs":
+			io.WriteString(w, `{"total_count":1,"workflow_runs":[{"id":1,"event":"pull_request","head_branch":`+
+				`"feature/11-with-policy","head_sha":"`+policyHead+`"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/jobs"):
+			io.WriteString(w, `{"total_count":1,"jobs":[{"id":1,"name":"check","status":"completed","conclusion":"success",`+
+				`"html_url":""}]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"message":"Not Found"}`)
+		}
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv(githubAPIEnv, server.URL)
+	return remote
+}
+
+// TestMergeTakesTheMethodFromTheEffectiveValueOfTheProject covers the examples of change 003
+// for the method of the merge through the CLI: the merge of a task of a registered project after
+// the PASS goes by the effective merge_method — here squash from the file of the defaults of the
+// installation, with human.pr off from the same file, so that no approval is asked. The flag
+// --merge-method follows the rule of the trusted arguments: left out it takes the effective
+// value; naming it counts as the same; naming another value refuses the command before any
+// action — nothing reaches GitHub and the attempt stands where it stood — and the cause names
+// the file the effective value is set in.
+func TestMergeTakesTheMethodFromTheEffectiveValueOfTheProject(t *testing.T) {
+	remote := mergeServer(t)
+	const defaults = `{"human": {"pr": false}, "merge_method": "squash"}`
+	merge := func(db string, task int64, flags ...string) (int, dispatch.MergeResult, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		args := append([]string{"merge", "--db", db, "--task", strconv.FormatInt(task, 10)}, flags...)
+		code := run(args, &stdout, &stderr)
+		var result dispatch.MergeResult
+		if stdout.Len() > 0 {
+			if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+				t.Fatalf("merge(%q): неверный результат %q: %v", flags, stdout.String(), err)
+			}
+		}
+		return code, result, stderr.String()
+	}
+	// cause is the cause of the refusal, with {policy} and {defaults} standing for the paths of
+	// the two files: the one the effective value comes in is named; for the value built into the
+	// program the cause names both files the project can set it in. value is the effective value
+	// named in the cause or sent to GitHub; squash when the table leaves it out. by names the file
+	// human.pr is off in for a merge: the reason of the attempt names the decision of the
+	// coordinator with that file and its version.
+	for _, tc := range []struct {
+		name     string
+		policy   string
+		defaults string
+		flags    []string
+		stage    string
+		cause    string
+		value    string
+		by       string
+	}{
+		{name: "the flag left out takes the effective value", defaults: defaults, stage: store.StageTargetCI, by: "defaults"},
+		{name: "the flag naming the effective value is taken", defaults: defaults,
+			flags: []string{"--merge-method", "squash"}, stage: store.StageTargetCI, by: "defaults"},
+		{name: "the flag naming another value than the defaults refuses the command", defaults: defaults,
+			flags: []string{"--merge-method", "merge"}, value: "squash",
+			cause: `аргумент --merge-method "merge" расходится с умолчаниями установки для ТП example/tp: в файле умолчаний {defaults} задано "squash"`},
+		{name: "the flag naming another value than the policy refuses the command",
+			policy: `,"merge_method": "merge"`, flags: []string{"--merge-method", "squash"}, value: "merge",
+			cause: `аргумент --merge-method "squash" расходится с политикой ТП example/tp: в {policy} задано "merge"`},
+		{name: "the flag naming another value than the built-in one refuses the command", flags: []string{"--merge-method", "squash"},
+			value: "merge",
+			cause: `аргумент --merge-method "squash" расходится с действующим для ТП example/tp значением "merge", вшитым в программу: назовите merge_method в политике {policy} или в файле умолчаний {defaults}`},
+		{name: "the built-in value merges without the flag", defaults: `{"human": {"pr": false}}`, value: "merge",
+			stage: store.StageTargetCI, by: "defaults"},
+		{name: "the policy alone turns the flag off and names the method",
+			policy: `,"merge_method": "squash", "human": {"pr": false}`, stage: store.StageTargetCI, by: "policy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			content := withPolicy(`"reviewer": "reviewer-bot"`,
+				`"reviewer": "reviewer-bot", "owner": "MinistrBob"`+tc.policy)
+			db, task, policyPath := registeredProject(t, root, content)
+			db, task = reviewedTask(t, db, task)
+			defaultsPath := policy.DefaultsPath(db)
+			if tc.defaults != "" {
+				if err := os.WriteFile(defaultsPath, []byte(tc.defaults), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			remote.paths, remote.merges = nil, nil
+			before := attemptOf(t, db, task)
+
+			code, result, errs := merge(db, task, tc.flags...)
+			if tc.cause != "" {
+				want := strings.NewReplacer("{policy}", policyPath, "{defaults}", defaultsPath).Replace(tc.cause)
+				if code != 1 || result != (dispatch.MergeResult{}) || !strings.Contains(errs, "Команда отклонена, состояние не изменено: "+want) {
+					t.Fatalf("merge(%q) = %d, stdout = %+v, stderr = %q; want отказ до действия с причиной %q", tc.flags, code,
+						result, errs, want)
+				}
+				if len(remote.paths) != 0 || len(remote.merges) != 0 {
+					t.Errorf("merge(%q) обратился к GitHub %q, запросы мержа %q; want отказ до любого действия", tc.flags,
+						remote.paths, remote.merges)
+				}
+				if got := attemptOf(t, db, task); got.Stage != before.Stage || got.Reason != before.Reason || got.SHA != before.SHA ||
+					got.MergeSHA != "" {
+					t.Errorf("попытка после отказа = %+v; want прежняя %+v: состояние не изменено", got, before)
+				}
+				return
+			}
+			method := tc.value
+			if method == "" {
+				method = "squash"
+			}
+			want := `{"sha":"` + policyHead + `","merge_method":"` + method + `"}`
+			if code != 0 || errs != "" || result.Stage != tc.stage || result.Merge != policyMerge || len(remote.merges) != 1 ||
+				remote.merges[0] != want {
+				t.Fatalf("merge(%q) = %d, %+v, stderr = %q, запросы мержа %q; want %s с коммитом мержа %s и одним запросом %s",
+					tc.flags, code, result, errs, remote.merges, tc.stage, policyMerge, want)
+			}
+			if result.Admission == nil || !result.Admission.Admitted {
+				t.Errorf("merge(%q): допуск = %+v; want выполнен без одобрения владельца: human.pr = false", tc.flags, result.Admission)
+			}
+			// The first row of the table of the contract: the reason of the attempt names the
+			// decision of the coordinator with the file the flag comes from and its version.
+			version := sha256Of(tc.defaults)
+			if tc.by == "policy" {
+				version = sha256Of(content)
+			}
+			if decision := "; решение КМ: human.pr = false (" + map[string]string{"defaults": "умолчания", "policy": "политика"}[tc.by] +
+				" " + version + ")"; !strings.Contains(result.Reason, decision) ||
+				!strings.Contains(attemptOf(t, db, task).Reason, decision) {
+				t.Errorf("merge(%q): причина = %q; want с решением КМ %q", tc.flags, result.Reason, decision)
+			}
+			if after := attemptOf(t, db, task); after.Stage != store.StageTargetCI || after.MergeSHA != policyMerge {
+				t.Errorf("попытка после мержа = %+v; want %s с коммитом мержа %s", after, store.StageTargetCI, policyMerge)
+			}
+			for _, path := range remote.paths {
+				if strings.HasPrefix(path, "POST ") && strings.Contains(path, "/labels") {
+					t.Errorf("merge(%q) поставил метку ожидания %q; want без одобрения владельца и без метки", tc.flags, path)
+				}
+			}
+		})
+	}
+}
+
+// TestAProjectWithoutTheKeyHumanMergesAfterThePassAndWaitsOnceThePolicyTurnsTheFlagOn covers the
+// second criterion of change 003 through the CLI: with human.pr off — in the file of the
+// defaults of the installation — a project whose policy has no key human merges after the PASS
+// by the manual merge without the approval of the owner; once human.pr: true is added to its
+// policy, the same step waits for the approval. The file of the defaults names no method here:
+// the merge goes by the method built into the program.
+func TestAProjectWithoutTheKeyHumanMergesAfterThePassAndWaitsOnceThePolicyTurnsTheFlagOn(t *testing.T) {
+	remote := mergeServer(t)
+	const defaults = `{"human": {"pr": false}}`
+	merge := func(db string, task int64) dispatch.MergeResult {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"merge", "--db", db, "--task", strconv.FormatInt(task, 10)}, &stdout, &stderr)
+		var result dispatch.MergeResult
+		if code != 0 || json.Unmarshal(stdout.Bytes(), &result) != nil {
+			t.Fatalf("merge() = %d, stdout = %q, stderr = %q; want JSON результата", code, stdout.String(), stderr.String())
+		}
+		return result
+	}
+	root := t.TempDir()
+	db, task, _ := registeredProject(t, root, withPolicy(`"reviewer": "reviewer-bot"`,
+		`"reviewer": "reviewer-bot", "owner": "MinistrBob"`))
+	db, task = reviewedTask(t, db, task)
+	if err := os.WriteFile(policy.DefaultsPath(db), []byte(defaults), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Без ключа human в политике и с human.pr: false в умолчаниях мерж проходит после PASS.
+	remote.paths, remote.merges = nil, nil
+	if merged := merge(db, task); merged.Stage != store.StageTargetCI || merged.Merge != policyMerge ||
+		!reflect.DeepEqual(remote.merges, []string{`{"sha":"` + policyHead + `","merge_method":"merge"}`}) {
+		t.Fatalf("merge() = %+v, запросы %+v; want мерж после PASS методом merge без одобрения", merged, remote.merges)
+	}
+
+	// В политике того же проекта появляется human.pr: true — новая задача того же проекта после
+	// PASS ждёт одобрения владельца, без запроса мержа.
+	db, task, _ = registeredProject(t, t.TempDir(), withPolicy(`"reviewer": "reviewer-bot"`,
+		`"reviewer": "reviewer-bot", "owner": "MinistrBob", "human": {"pr": true}`))
+	db, task = reviewedTask(t, db, task)
+	if err := os.WriteFile(policy.DefaultsPath(db), []byte(defaults), 0644); err != nil {
+		t.Fatal(err)
+	}
+	remote.paths, remote.merges = nil, nil
+	asked := merge(db, task)
+	if asked.Stage != store.StageNeedsHuman || asked.Merge != "" || asked.Admission == nil || !asked.Admission.Admitted ||
+		!strings.Contains(asked.Reason, "нужно одобрение владельца (human.pr = true, политика ") || len(remote.merges) != 0 {
+		t.Fatalf("merge() = %+v, запросы %+v; want needs-human: одобрение владельца по human.pr из политики", asked, remote.merges)
+	}
 }

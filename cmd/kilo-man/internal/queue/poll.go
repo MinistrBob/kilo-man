@@ -12,8 +12,11 @@ import (
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
 
-// DefaultLabel is the label the poll takes the issues by when the input names none.
-const DefaultLabel = "status:ready"
+// DefaultLabel is the label of the ready issues built into the program (policy.DefaultLabel). The
+// poll takes the issues by the effective label of the project when the input names none: the one
+// its policy names, else the one the file of the defaults of the installation names, else this
+// one.
+const DefaultLabel = policy.DefaultLabel
 
 // Source is what the poll reads from GitHub: the issue and its labels, the open issues with
 // the label, the events of the issue and its predecessors. The adapter of GitHub is a Source.
@@ -26,8 +29,8 @@ type Source interface {
 }
 
 // PollInput selects one poll of the label: the registered project by its name owner/name,
-// the label — DefaultLabel when empty — and the common limit of the simultaneously running
-// agents, as for a reserve.
+// the label — the effective label of the project when empty — and the common limit of the
+// simultaneously running agents, as for a reserve.
 type PollInput struct {
 	Project string
 	Slots   int
@@ -68,7 +71,8 @@ type Report struct {
 
 // Poll reads the whole list of the open issues with the label of the registered project and
 // issues each of them through Reserve, the operation of the command of the command line: the
-// policy decides, the label does not. Before the reserve the poll checks what change 001 asks
+// policy decides, the label does not. The label is the effective one of the project when the
+// input names none. Before the reserve the poll checks what change 001 asks
 // of the background path: the label was put by a trusted initiator of the policy, the issue
 // was not changed after that — a change of the task needs a new confirmation —, and no
 // predecessor stands in the way. The reserve then reads the issue, its labels and its
@@ -76,20 +80,18 @@ type Report struct {
 // not pass is not issued and its input keeps the cause in SQLite, as an issue that finds the
 // slots busy; a label taken off before the reserve cancels the start with its cause kept. A
 // task with an active attempt is left as it is: after a reserve the label no longer concerns
-// the work. When GitHub cannot be asked the poll returns the error and decides nothing: the
-// issue is read at the next successful poll.
+// the work. One exception returns a task to work: the label put on the issue again after its
+// attempt ended without success issues the task anew. When GitHub cannot be asked the poll
+// returns the error and decides nothing: the issue is read at the next successful poll.
 func Poll(ctx context.Context, st *store.Store, gh Source, in PollInput) (Report, error) {
 	if in.Slots < 1 {
 		return Report{}, fmt.Errorf("%w: предел слотов должен быть положительным, получен %d", store.ErrInvalid, in.Slots)
-	}
-	label := in.Label
-	if label == "" {
-		label = DefaultLabel
 	}
 	project, settings, err := prepare(ctx, st, in.Project)
 	if err != nil {
 		return Report{}, err
 	}
+	label := labelOf(in.Label, settings)
 	issues, err := gh.LabeledIssues(ctx, project.Name, label)
 	if err != nil {
 		return Report{}, err
@@ -106,23 +108,25 @@ func Poll(ctx context.Context, st *store.Store, gh Source, in PollInput) (Report
 }
 
 // pollIssue takes one issue of the list through the checks of the background path and the
-// reserve, and keeps the decision of the input in SQLite.
+// reserve, and keeps the decision of the input in SQLite. A task whose active attempt runs or
+// waits is left as it is. A task whose attempt ended without success is left as it is too,
+// unless the label was put on the issue again after the attempt ended: that confirmation is
+// the explicit new input that issues the task anew — the former attempt gives way to a new
+// one (putAgain, Checked.Reissue).
 func pollIssue(ctx context.Context, st *store.Store, gh Source, project store.Project, settings policy.Policy,
 	slots int, label string, listed github.Issue) (Outcome, error) {
 	// A task with an active attempt is issued already: the label no longer concerns the work.
+	// An attempt that ended without success may be issued anew by a new confirmation.
+	var former store.Attempt
 	task, err := st.Task(ctx, project.RepoID, listed.IssueID)
 	if err == nil {
 		attempt, err := st.ActiveAttempt(ctx, task.ID)
-		if err == nil {
-			outcome := Outcome{Number: task.Number, State: OutcomeRepeated, Task: task.ID, Attempt: attempt.ID}
-			if slot, err := st.Slot(ctx, attempt.ID); err == nil {
-				outcome.Slot = &slot.Number
-			} else if !errors.Is(err, store.ErrNotFound) {
-				return Outcome{}, err
-			}
-			return outcome, nil
-		}
-		if !errors.Is(err, store.ErrNotFound) {
+		switch {
+		case err == nil && attempt.Stage != store.StageUnsuccessful:
+			return repeated(ctx, st, task, attempt)
+		case err == nil:
+			former = attempt
+		case !errors.Is(err, store.ErrNotFound):
 			return Outcome{}, err
 		}
 	} else if !errors.Is(err, store.ErrNotFound) {
@@ -160,6 +164,17 @@ func pollIssue(ctx context.Context, st *store.Store, gh Source, project store.Pr
 	if trust.ID != "" {
 		in.EventID, in.EventAt, in.Actor = trust.ID, trust.At, trust.Actor
 	}
+	if former.ID != 0 {
+		again, err := putAgain(ctx, st, former, trust)
+		if err != nil {
+			return Outcome{}, err
+		}
+		if !again {
+			// The label that stayed on, or one put again before the attempt ended, is no new
+			// input: the attempt that ended is left as it is.
+			return repeated(ctx, st, task, former)
+		}
+	}
 	if decision == gone {
 		// The list was read before the label was taken off: there is nothing to start.
 		return keep(store.InputCancelled, reason)
@@ -185,7 +200,7 @@ func pollIssue(ctx context.Context, st *store.Store, gh Source, project store.Pr
 	}
 
 	// The reserve reads the issue and the predecessors again and compares them with this reading.
-	checked := Checked{Body: issue.Body, EventID: trust.ID, EventAt: trust.At, Blockers: blockers}
+	checked := Checked{Body: issue.Body, EventID: trust.ID, EventAt: trust.At, Blockers: blockers, Reissue: former.ID}
 	reserved, err := Reserve(ctx, st, gh, Input{Project: project.Name, Issue: issue.Number, Slots: slots, Label: label,
 		Checked: &checked})
 	switch {
@@ -212,6 +227,31 @@ func pollIssue(ctx context.Context, st *store.Store, gh Source, project store.Pr
 	default:
 		return keep(store.InputBlocked, err.Error())
 	}
+}
+
+// repeated is the outcome of an issue whose task keeps its active attempt: nothing is issued,
+// and the slot is reported when the attempt holds one.
+func repeated(ctx context.Context, st *store.Store, task store.Task, attempt store.Attempt) (Outcome, error) {
+	outcome := Outcome{Number: task.Number, State: OutcomeRepeated, Task: task.ID, Attempt: attempt.ID}
+	if slot, err := st.Slot(ctx, attempt.ID); err == nil {
+		outcome.Slot = &slot.Number
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return Outcome{}, err
+	}
+	return outcome, nil
+}
+
+// putAgain reports whether the confirmation of the label came after the attempt ended: the
+// event that put the label stands later than the last entry of the journal of the attempt.
+// That is the explicit new input that issues a task whose attempt stopped without success
+// anew — the owner takes the label off and puts it again —; the label that stayed on from
+// the first issue is no new input, and neither is one put again before the attempt ended.
+func putAgain(ctx context.Context, st *store.Store, attempt store.Attempt, trust github.Event) (bool, error) {
+	ended, err := st.AttemptEnded(ctx, attempt.ID)
+	if err != nil {
+		return false, err
+	}
+	return trust.At.After(ended), nil
 }
 
 // Decisions on the confirmation of an issue by the label.

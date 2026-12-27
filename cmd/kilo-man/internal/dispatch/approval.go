@@ -38,7 +38,8 @@ var readKinds = []string{ExceptionKind, PRKind, ProtectedKind, CloseKind, BaseMo
 // approval reports whether the approval of the owner stands for the commit: the latest notice of
 // the kind about the pull request of the attempt was resolved by approve on this commit, under
 // this version of the policy, and nobody took the decision back. A decision of another commit or
-// of another version of the policy is taken back as it is read, and allows nothing.
+// of another version of the policy is taken back as it is read, and allows nothing: the merge
+// step then asks anew under the version that stands now.
 func approval(ctx context.Context, st *store.Store, attemptID int64, kind, version, head string) (bool, error) {
 	notices, err := st.AttemptNotices(ctx, attemptID, "")
 	if err != nil {
@@ -160,13 +161,13 @@ func (d *Dispatcher) askApproval(ctx context.Context, attempt store.Attempt, pul
 // waitedApproval is the step of an attempt that waits for an approval of the merge. The question
 // is about the HEAD of the pull request: a HEAD that moved ends the wait — the checks of the new
 // commit start, and nothing of the former one covers it —, and a pull request merged by hand
-// ends it as well, since the merge step confirms what stands. A pull request closed by hand ends
-// the attempt without success: the question is withdrawn, and nobody is asked any more. While
-// the flag of the kind was turned off the coordinator decides: the notice is withdrawn and the
-// attempt returns to the reviewed stage, where the merge step judges by the rule of the policy.
-// Otherwise the discussion of the pull request is read for the answer as the exception of the
-// task reads the issue (notice.Answer): without a valid answer the wait stands and Cause says why
-// none was taken, with one the decision is applied (decidedApproval).
+// ends it as well, since the merge step confirms what stands. While the flag of the kind was
+// turned off the coordinator decides: the notice is withdrawn and the attempt returns to the
+// reviewed stage, where the merge step judges by the rule of the policy. Otherwise the discussion
+// of the pull request is read for the answer as the exception of the task reads the issue
+// (notice.Answer): without a valid answer the wait stands and Cause says why none was taken —
+// a notice of another version of the policy is issued anew under the one that stands now —,
+// with one the decision is applied (decidedApproval).
 func (d *Dispatcher) waitedApproval(ctx context.Context, attempt store.Attempt, latest store.Notice,
 	saved Result) (Result, error) {
 	pull, err := d.store.PullRequest(ctx, attempt.ID)
@@ -190,14 +191,9 @@ func (d *Dispatcher) waitedApproval(ctx context.Context, attempt store.Attempt, 
 		return d.backToReview(ctx, attempt, latest,
 			fmt.Sprintf("PR #%d слит вне КМ: вопрос об одобрении снят, мерж подтверждается шагом мержа", pull.Number))
 	}
-	if current.State != "open" {
-		// Closed by hand while the approval was waited for: nothing is left to approve or to
-		// merge. The open question is withdrawn and the attempt ends without success.
-		return d.unsuccessful(ctx, attempt, store.Call{}, pullClosedOutside(pull, current, d.config.Base))
-	}
 	if d.coordinatorDecides(latest.Kind) {
-		return d.backToReview(ctx, attempt, latest, latest.Reason+decidedBy(latest.Kind,
-			d.config.Exception.Version)+"; одобрение не требуется, шаг мержа оценит допуск по правилу политики")
+		return d.backToReview(ctx, attempt, latest, latest.Reason+d.config.Exception.DecidedBy(latest.Kind)+
+			"; одобрение не требуется, шаг мержа оценит допуск по правилу политики")
 	}
 	// A hold that asks the owner may be gone before any answer: the working branch is back at
 	// the saved commit, or the body of the issue is the one the attempt was given again.
@@ -234,19 +230,10 @@ func (d *Dispatcher) waitedApproval(ctx context.Context, attempt store.Attempt, 
 	if err != nil {
 		return Result{}, err
 	}
-	if got.Decision.ID == 0 {
-		refusal := ""
-		if got.Refused {
-			refusal = got.Cause
-		}
-		if latest.Refusal != refusal {
-			if err := d.store.RefuseAnswer(ctx, latest.ID, refusal); err != nil {
-				return Result{}, err
-			}
-		}
-		return Result{Stage: saved.Stage, Reason: saved.Reason, SHA: saved.SHA, Cause: got.Cause}, nil
+	if got.Decision.ID != 0 {
+		return d.decidedApproval(ctx, attempt, pull, latest, got.Decision)
 	}
-	return d.decidedApproval(ctx, attempt, pull, latest, got.Decision)
+	return d.unanswered(ctx, saved, latest, got)
 }
 
 // coordinatorDecides reports whether the coordinator decides the approval of the kind by the rule
@@ -293,10 +280,10 @@ func (d *Dispatcher) backToReview(ctx context.Context, attempt store.Attempt, la
 // decidedApproval applies the decision of the owner to the attempt whose approval of the merge
 // it answers. Before anything follows, the decision is checked again against the policy and the
 // commit (notice.Recheck): a decision taken back decides nothing, and the next step ends the wait
-// so that the merge step asks anew. The refusal ends the attempt without success; the approval
-// takes the label off the issue and returns the attempt to the reviewed stage, where the merge
-// step repeats the admission before it asks GitHub for the merge. The record of the decision
-// (store.Decided) is the entry of the journal.
+// so that the merge step asks anew under the version of the policy that stands now. The refusal
+// ends the attempt without success; the approval takes the label off the issue and returns the
+// attempt to the reviewed stage, where the merge step repeats the admission before it asks GitHub
+// for the merge. The record of the decision (store.Decided) is the entry of the journal.
 func (d *Dispatcher) decidedApproval(ctx context.Context, attempt store.Attempt, pull store.PullRequest,
 	latest store.Notice, decision store.Decision) (Result, error) {
 	stands, err := notice.Recheck(ctx, d.store, decision, d.config.Exception.Version, attempt.SHA)

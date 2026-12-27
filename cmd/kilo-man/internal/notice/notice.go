@@ -284,9 +284,13 @@ func offers(options []store.Option, action string) bool {
 
 // Recheck reports whether the decision still stands before the action it allows, with the
 // record of the decision, the policy and the object read again: a decision on another version
-// of the object — the content or the candidate changed — or under another version of the policy
-// is taken back with the cause and allows nothing any more. A decision that was taken back
-// already stands as it is, whatever copy of its record the caller holds.
+// of the object — the content or the candidate changed — or under another version of the
+// policy is taken back with the cause and allows nothing any more. The rule of change 003
+// stays: изменившиеся объект или версия политики снимают решение. A wait that goes on under
+// another version of the policy is not left unsolvable by that — the dispatcher issues its
+// notice anew under the version that stands now and the answer to the new notice decides. A
+// decision that was taken back already stands as it is, whatever copy of its record the caller
+// holds.
 func Recheck(ctx context.Context, st *store.Store, decision store.Decision, policyVersion, version string) (bool, error) {
 	current, err := st.Decision(ctx, decision.NoticeID)
 	if err != nil {
