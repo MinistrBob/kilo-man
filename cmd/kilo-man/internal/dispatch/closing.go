@@ -300,9 +300,10 @@ func (d *Dispatcher) closingNotice(task store.Task, attempt store.Attempt) store
 // (human.close_issue on). The closing itself answers the notice, so the discussion is not read:
 // GitHub is asked for the issue and its history (readClosing). A closing that stands completes
 // the task, one that goes to the human is an exception of the task, and otherwise the wait
-// stands with the cause saying what is waited for. While the flag was turned off the coordinator
-// decides: the notice is withdrawn, the label leaves the issue and the attempt returns to the
-// stage closing, where the step closes the issue by the rule of the policy.
+// stands with the cause saying what is waited for — a notice of another version of the policy
+// is issued anew under the one that stands now (reissue). While the flag was turned off the
+// coordinator decides: the notice is withdrawn, the label leaves the issue and the attempt
+// returns to the stage closing, where the step closes the issue by the rule of the policy.
 func (d *Dispatcher) waitedClosing(ctx context.Context, attempt store.Attempt, latest store.Notice,
 	saved Result) (Result, error) {
 	task, err := d.store.TaskByID(ctx, attempt.TaskID)
@@ -339,6 +340,13 @@ func (d *Dispatcher) waitedClosing(ctx context.Context, attempt store.Attempt, l
 	}
 	saved.Cause = fmt.Sprintf("issue #%d ещё не закрыта: задача завершится событием закрытия после результата на %s",
 		task.Number, closure.MergeSHA)
+	reissued, created, err := d.reissue(ctx, latest)
+	if err != nil {
+		return Result{}, err
+	}
+	if created {
+		saved.Cause += reissuedCause(latest, reissued)
+	}
 	return saved, nil
 }
 
