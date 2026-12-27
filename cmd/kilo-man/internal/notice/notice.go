@@ -167,7 +167,8 @@ type Result struct {
 // a line of an answer to the identifier of the notice, written by the owner of the project or
 // one of its administrators, that names an action the notice offers and the version the notice
 // was opened on — which the object still stands on. The decision is stored with its author, the
-// link to the comment and the version of the policy, and the notice is closed. An answer that
+// link to the comment and the values of the notice — the version of the policy, the version of
+// the defaults and the fold of the flags —, and the notice is closed. An answer that
 // is not valid is named in the cause and takes nothing: the notice stays open and nothing is
 // issued. A comment written during a call of a role of the coordinator (Standing.Calls) is no
 // answer whatever it says. The label of the wait taken off the issue keeps no answer from being
@@ -283,15 +284,23 @@ func offers(options []store.Option, action string) bool {
 }
 
 // Recheck reports whether the decision still stands before the action it allows, with the
-// record of the decision, the policy and the object read again: a decision on another version
-// of the object — the content or the candidate changed — or under another version of the
-// policy is taken back with the cause and allows nothing any more. The rule of change 003
-// stays: изменившиеся объект или версия политики снимают решение. A wait that goes on under
+// record of the decision, the policy and the object read again and with the fold of the
+// effective flags that act now: a decision on another version of the object — the content or the
+// candidate changed —, under another version of the policy, or under other effective flags of
+// the project — human.* and agent.*, as their fold names them — is taken back with the cause and
+// allows nothing any more. The rule of change 003 stays: изменившиеся объект, версия политики
+// или свёртка флагов снимают решение.
+// The version of the defaults of the installation alone takes nothing back: a decision stands
+// while the flags it was taken under still act, whatever else the file of the defaults says
+// (Recheck takes no version of the defaults). A decision of a former version of the program
+// carries no fold (Decision.FlagsVersion is empty) and is not checked by the flags: the waiting
+// decisions are not taken back at the first check after the update. A wait that goes on under
 // another version of the policy is not left unsolvable by that — the dispatcher issues its
 // notice anew under the version that stands now and the answer to the new notice decides. A
 // decision that was taken back already stands as it is, whatever copy of its record the caller
 // holds.
-func Recheck(ctx context.Context, st *store.Store, decision store.Decision, policyVersion, version string) (bool, error) {
+func Recheck(ctx context.Context, st *store.Store, decision store.Decision, policyVersion, version,
+	flagsVersion string) (bool, error) {
 	current, err := st.Decision(ctx, decision.NoticeID)
 	if err != nil {
 		return false, err
@@ -309,6 +318,9 @@ func Recheck(ctx context.Context, st *store.Store, decision store.Decision, poli
 	case policyVersion != current.PolicyVersion:
 		cause = fmt.Sprintf("политика изменилась: решение принято по версии %s, сейчас %s", current.PolicyVersion,
 			policyVersion)
+	case !store.SameFlags(current.FlagsVersion, flagsVersion):
+		cause = fmt.Sprintf("действующие флаги изменились: решение принято при свёртке %s, сейчас %s",
+			current.FlagsVersion, flagsVersion)
 	default:
 		return true, nil
 	}
