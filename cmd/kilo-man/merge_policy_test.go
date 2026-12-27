@@ -418,40 +418,54 @@ func TestMergeTakesTheMethodFromTheEffectiveValueOfTheProject(t *testing.T) {
 		}
 		return code, result, stderr.String()
 	}
+	// cause is the cause of the refusal, with {policy} and {defaults} standing for the paths of
+	// the two files: the one the effective value comes in is named; for the value built into the
+	// program the cause names both files the project can set it in. value is the effective value
+	// named in the cause or sent to GitHub; squash when the table leaves it out.
 	for _, tc := range []struct {
-		name  string
-		flags []string
-		code  int
-		stage string
-		asked string // the cause of the refusal; empty for a merge
+		name     string
+		policy   string
+		defaults string
+		flags    []string
+		stage    string
+		cause    string
+		value    string
 	}{
-		{name: "the flag left out takes the effective value", code: 0, stage: store.StageTargetCI},
-		{name: "the flag naming the effective value is taken", flags: []string{"--merge-method", "squash"}, code: 0,
+		{name: "the flag left out takes the effective value", defaults: defaults, stage: store.StageTargetCI},
+		{name: "the flag naming the effective value is taken", defaults: defaults,
+			flags: []string{"--merge-method", "squash"}, stage: store.StageTargetCI},
+		{name: "the flag naming another value than the defaults refuses the command", defaults: defaults,
+			flags: []string{"--merge-method", "merge"}, value: "squash",
+			cause: `аргумент --merge-method "merge" расходится с умолчаниями установки для ТП example/tp: в файле умолчаний {defaults} задано "squash"`},
+		{name: "the flag naming another value than the policy refuses the command",
+			policy: `,"merge_method": "merge"`, flags: []string{"--merge-method", "squash"}, value: "merge",
+			cause: `аргумент --merge-method "squash" расходится с политикой ТП example/tp: в {policy} задано "merge"`},
+		{name: "the flag naming another value than the built-in one refuses the command", flags: []string{"--merge-method", "squash"},
+			value: "merge",
+			cause: `аргумент --merge-method "squash" расходится с действующим для ТП example/tp значением "merge", вшитым в программу: назовите merge_method в политике {policy} или в файле умолчаний {defaults}`},
+		{name: "the built-in value merges without the flag", defaults: `{"human": {"pr": false}}`, value: "merge",
 			stage: store.StageTargetCI},
-		{name: "the flag naming another value refuses the command", flags: []string{"--merge-method", "merge"}, code: 1,
-			asked: `аргумент --merge-method "merge" расходится с умолчаниями установки для ТП example/tp: в файле умолчаний `},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
-			db, task, _ := registeredProject(t, root, withPolicy(`"reviewer": "reviewer-bot"`,
-				`"reviewer": "reviewer-bot", "owner": "MinistrBob"`))
+			db, task, policyPath := registeredProject(t, root, withPolicy(`"reviewer": "reviewer-bot"`,
+				`"reviewer": "reviewer-bot", "owner": "MinistrBob"`+tc.policy))
 			db, task = reviewedTask(t, db, task)
 			defaultsPath := policy.DefaultsPath(db)
-			if err := os.WriteFile(defaultsPath, []byte(defaults), 0644); err != nil {
-				t.Fatal(err)
+			if tc.defaults != "" {
+				if err := os.WriteFile(defaultsPath, []byte(tc.defaults), 0644); err != nil {
+					t.Fatal(err)
+				}
 			}
 			remote.paths, remote.merges = nil, nil
 			before := attemptOf(t, db, task)
 
 			code, result, errs := merge(db, task, tc.flags...)
-			if code != tc.code {
-				t.Fatalf("merge(%q) = %d, stdout = %+v, stderr = %q; want код %d", tc.flags, code, result, errs, tc.code)
-			}
-			if tc.asked != "" {
-				if !strings.Contains(errs, tc.asked) || !strings.Contains(errs, defaultsPath) ||
-					!strings.Contains(errs, `задано "squash"`) || !strings.Contains(errs, "состояние не изменено") {
-					t.Errorf("merge(%q) stderr = %q; want отказ, называющий файл умолчаний %s и значение squash", tc.flags, errs,
-						defaultsPath)
+			if tc.cause != "" {
+				want := strings.NewReplacer("{policy}", policyPath, "{defaults}", defaultsPath).Replace(tc.cause)
+				if code != 1 || result != (dispatch.MergeResult{}) || !strings.Contains(errs, "Команда отклонена, состояние не изменено: "+want) {
+					t.Fatalf("merge(%q) = %d, stdout = %+v, stderr = %q; want отказ до действия с причиной %q", tc.flags, code,
+						result, errs, want)
 				}
 				if len(remote.paths) != 0 || len(remote.merges) != 0 {
 					t.Errorf("merge(%q) обратился к GitHub %q, запросы мержа %q; want отказ до любого действия", tc.flags,
@@ -463,13 +477,18 @@ func TestMergeTakesTheMethodFromTheEffectiveValueOfTheProject(t *testing.T) {
 				}
 				return
 			}
-			want := `{"sha":"` + policyHead + `","merge_method":"squash"}`
-			if result.Stage != tc.stage || result.Merge != policyMerge || len(remote.merges) != 1 || remote.merges[0] != want {
-				t.Fatalf("merge(%q) = %+v, запросы мержа %q; want %s с коммитом мержа %s и одним запросом %s", tc.flags, result,
-					remote.merges, tc.stage, policyMerge, want)
+			method := tc.value
+			if method == "" {
+				method = "squash"
+			}
+			want := `{"sha":"` + policyHead + `","merge_method":"` + method + `"}`
+			if code != 0 || errs != "" || result.Stage != tc.stage || result.Merge != policyMerge || len(remote.merges) != 1 ||
+				remote.merges[0] != want {
+				t.Fatalf("merge(%q) = %d, %+v, stderr = %q, запросы мержа %q; want %s с коммитом мержа %s и одним запросом %s",
+					tc.flags, code, result, errs, remote.merges, tc.stage, policyMerge, want)
 			}
 			if result.Admission == nil || !result.Admission.Admitted {
-				t.Errorf("merge(%q): допуск = %+v; want выполнен без одобрения владельца: human.pr = false в умолчаниях", tc.flags, result.Admission)
+				t.Errorf("merge(%q): допуск = %+v; want выполнен без одобрения владельца: human.pr = false", tc.flags, result.Admission)
 			}
 			if after := attemptOf(t, db, task); after.Stage != store.StageTargetCI || after.MergeSHA != policyMerge {
 				t.Errorf("попытка после мержа = %+v; want %s с коммитом мержа %s", after, store.StageTargetCI, policyMerge)
