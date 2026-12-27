@@ -84,6 +84,11 @@ func (d *Dispatcher) resultConfirmed(ctx context.Context, attempt store.Attempt,
 		return MergeResult{}, err
 	}
 	reason := fmt.Sprintf("%sCI целевой ветки в %s на %s успешен", ResultConfirmed, d.config.Base, attempt.MergeSHA)
+	if d.config.Exception != nil && d.config.Exception.AutoClose {
+		// human.close_issue is off: the coordinator closes the issue by the rule of the policy,
+		// and the reason names the decision with the file the flag comes from.
+		reason += d.config.Exception.DecidedBy(CloseKind)
+	}
 	if _, err := d.setStage(ctx, attempt, store.StageClosing, reason, store.Call{}); err != nil {
 		return MergeResult{}, err
 	}
@@ -321,7 +326,7 @@ func (d *Dispatcher) waitedClosing(ctx context.Context, attempt store.Attempt, l
 		if err := d.unlabel(ctx, attempt); err != nil {
 			return Result{}, err
 		}
-		reason := attempt.Reason + decidedBy(CloseKind, d.config.Exception.Version) +
+		reason := attempt.Reason + d.config.Exception.DecidedBy(CloseKind) +
 			"; одобрение закрытия не требуется, шаг закрытия оценит его по правилу политики"
 		if _, err := d.setStage(ctx, attempt, store.StageClosing, reason, store.Call{}); err != nil {
 			return Result{}, err
