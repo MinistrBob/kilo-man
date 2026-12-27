@@ -10,21 +10,28 @@
 <body>
 <div class="layout">
 <nav aria-label="Навигация">
-<p class="brand">kilo-man</p>
+{{if or .Layout.Nav.Projects .Layout.Nav.Loose -}}
+<p class="nav-caption">Проекты</p>
 <ul>
-{{- template "item" .Layout.Nav.Tasks}}
+{{- range .Layout.Nav.Projects}}
+<li><span class="name">{{.Name}}</span>
+<ul>
+{{- template "item" .Tasks}}
+{{- template "item" .Settings}}
 </ul>
-<p class="nav-caption">Стадии</p>
+</li>
+{{- end}}
+{{- with .Layout.Nav.Loose}}
+<li><span class="name">{{.Name}}</span>
 <ul>
-{{- range .Layout.Nav.Stages}}
-{{- template "item" .}}
+{{- template "item" .Tasks}}
+</ul>
+</li>
 {{- end}}
 </ul>
-<p class="nav-caption">Вехи</p>
-<ul>
-{{- range .Layout.Nav.Milestones}}
-{{- template "item" .}}
 {{- end}}
+<ul>
+{{- template "item" .Layout.Nav.Settings}}
 </ul>
 </nav>
 <main>

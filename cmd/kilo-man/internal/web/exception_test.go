@@ -219,8 +219,8 @@ func TestCardPageShowsTheStageWithoutSuccessWithTheResolutionAndTheAttempts(t *t
 				t.Errorf("state.json карточки = %s; want стадия без успеха с источником решения и оставшимися попытками",
 					state.Body.String())
 			}
-			list := get(handler, "/?stage=unsuccessful", owner, password).Body.String()
-			for _, want := range []string{"#17 Задача 17", `href="/?stage=unsuccessful"`} {
+			list := get(handler, tpTasks+"?stage=unsuccessful", owner, password).Body.String()
+			for _, want := range []string{"#17 Задача 17", `href="` + tpTasks + `?stage=unsuccessful"`} {
 				if !strings.Contains(list, want) {
 					t.Errorf("список по стадии unsuccessful не содержит %q", want)
 				}

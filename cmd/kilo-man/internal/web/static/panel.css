@@ -90,23 +90,33 @@ a:focus-visible {
   padding: var(--space-6);
 }
 
-/* Панель навигации: название панели над пунктами, у пункта — счётчик задач. */
+/* Панель навигации: дерево — подпись «Проекты» с проектами и их подпунктами, последним
+   пунктом «Настройки» программы; имя проекта — текст, у пункта «Задачи» — счётчик задач. */
 .layout > nav ul {
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
-.brand {
-  margin: 0 0 var(--space-4);
-  font-size: 1.25rem;
-  font-weight: 600;
+.layout > nav > ul + ul {
+  margin-top: var(--space-4);
+}
+
+.layout > nav ul ul {
+  padding-left: var(--space-4);
 }
 
 .nav-caption {
-  margin: var(--space-4) 0 var(--space-1);
+  margin: 0 0 var(--space-1);
   font-size: 0.875rem;
   color: var(--text-muted);
+}
+
+.layout > nav .name {
+  display: block;
+  margin: var(--space-2) 0 var(--space-1);
+  padding: 0 var(--space-2);
+  font-weight: 600;
 }
 
 .layout > nav a {
