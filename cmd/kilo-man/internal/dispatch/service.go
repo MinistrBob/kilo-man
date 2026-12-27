@@ -391,11 +391,12 @@ func (s *Service) Serve(ctx context.Context, report func(RoundReport, error)) er
 // the closing of the issue: the flags human.exception, human.pr, human.protected and
 // human.close_issue — off means the coordinator decides by its rule instead of waiting for the
 // human —, the changes of the gates the policy lists for the coordinator, the version of the
-// policy and who decides for the project. The rule also learns where the effective value of each
-// of those flags comes from — the policy, the file of the defaults of the installation or the
-// program —, so that a reason names the file the decision was taken by. An installation without a
-// policy gets nil: there the attempt goes to the human as in M1, the merge waits for no approval,
-// every change of the gates holds the merge and the operator closes the issue.
+// policy, the version of the defaults of the installation, the fold of the effective flags of
+// the project and who decides for the project. The rule also learns where the effective value of
+// each of those flags comes from — the policy, the file of the defaults of the installation or
+// the program —, so that a reason names the file the decision was taken by. An installation
+// without a policy gets nil: there the attempt goes to the human as in M1, the merge waits for
+// no approval, every change of the gates holds the merge and the operator closes the issue.
 func ExceptionOf(settings *policy.Policy) *Exception {
 	if settings == nil {
 		return nil
@@ -404,7 +405,8 @@ func ExceptionOf(settings *policy.Policy) *Exception {
 		AutoMerge: !settings.WaitsForTheHuman(policy.FlagPR), AutoGates: !settings.WaitsForTheHuman(policy.FlagProtected),
 		AutoClose: !settings.WaitsForTheHuman(policy.FlagCloseIssue), AutoUpdate: settings.UpdatesTheBranch(),
 		Gates: settings.Gates, Version: settings.Version, Deciders: *settings,
-		DefaultsVersion: settings.DefaultsVersion, From: map[string]policy.Source{}}
+		DefaultsVersion: settings.DefaultsVersion, FlagsVersion: settings.FlagsVersion(),
+		From: map[string]policy.Source{}}
 	for _, flag := range []string{ExceptionKind, PRKind, ProtectedKind, CloseKind} {
 		rule.From[flag] = settings.Source("human." + flag)
 	}

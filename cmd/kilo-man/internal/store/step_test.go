@@ -156,7 +156,7 @@ func TestUpdateOfTheM1DatabaseGetsTheStepHolds(t *testing.T) {
 		t.Errorf("StepHold() после повторного открытия = %+v, %v; want %+v", got, err, hold)
 	}
 	applied, err := reopened.Migrations(ctx)
-	if err != nil || len(applied) != len(migrations) || applied[len(applied)-1].Version != 7 {
-		t.Errorf("Migrations() = %+v, %v; want %d записей с версией 7 в конце", applied, err, len(migrations))
+	if err != nil || len(applied) != len(migrations) || applied[len(applied)-1].Version != 8 {
+		t.Errorf("Migrations() = %+v, %v; want %d записей с версией 8 в конце", applied, err, len(migrations))
 	}
 }

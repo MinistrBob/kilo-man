@@ -282,22 +282,25 @@ func (d *Dispatcher) askClosing(ctx context.Context, attempt store.Attempt, task
 // and the one decision — the closing of the issue by the owner is the answer, a line of
 // decision is not needed. The texts depend on the stored state alone, so every step that comes
 // to the same wait finds the same open notice instead of replacing it. The version of the object
-// is the commit of the merge the result was confirmed on.
+// is the commit of the merge the result was confirmed on; the notice carries the version of the
+// policy, the version of the defaults and the fold of the flags the question is asked under.
 func (d *Dispatcher) closingNotice(task store.Task, attempt store.Attempt) store.Notice {
 	reason := fmt.Sprintf("%sCI целевой ветки в %s на %s успешен; нужно закрытие issue владельцем "+
 		"(human.close_issue = true, политика %s)", ResultConfirmed, d.config.Base, attempt.MergeSHA, d.config.Exception.Version)
 	return store.Notice{
-		RepoID:        task.RepoID,
-		AttemptID:     attempt.ID,
-		Kind:          CloseKind,
-		Object:        fmt.Sprintf("issue #%d", task.Number),
-		Version:       attempt.MergeSHA,
-		Reason:        reason,
-		Question:      fmt.Sprintf("Закрыть issue #%d как выполненную после результата на %s?", task.Number, attempt.MergeSHA),
-		Options:       []store.Option{{Action: notice.ActionApprove, Title: "Закрыть issue как выполненную: само закрытие issue — и есть ответ, строка решения не нужна"}},
-		Number:        task.Number,
-		Discussion:    task.URL,
-		PolicyVersion: d.config.Exception.Version,
+		RepoID:          task.RepoID,
+		AttemptID:       attempt.ID,
+		Kind:            CloseKind,
+		Object:          fmt.Sprintf("issue #%d", task.Number),
+		Version:         attempt.MergeSHA,
+		Reason:          reason,
+		Question:        fmt.Sprintf("Закрыть issue #%d как выполненную после результата на %s?", task.Number, attempt.MergeSHA),
+		Options:         []store.Option{{Action: notice.ActionApprove, Title: "Закрыть issue как выполненную: само закрытие issue — и есть ответ, строка решения не нужна"}},
+		Number:          task.Number,
+		Discussion:      task.URL,
+		PolicyVersion:   d.config.Exception.Version,
+		DefaultsVersion: d.config.Exception.DefaultsVersion,
+		FlagsVersion:    d.config.Exception.FlagsVersion,
 	}
 }
 

@@ -16,7 +16,8 @@ var (
 )
 
 // noticeOf returns the wait for the decision of the attempt of a reserved task of the project
-// R_kgDOB, with the store it was reserved in.
+// R_kgDOB, with the store it was reserved in: under the policy-1, the defaults-1 and the fold
+// flags-1, as the dispatcher takes them from the policy of the project.
 func noticeOf(t *testing.T, version string) (Notice, *Store) {
 	t.Helper()
 	st, _ := open(t)
@@ -25,17 +26,19 @@ func noticeOf(t *testing.T, version string) (Notice, *Store) {
 		t.Fatalf("Reserve() error = %v", err)
 	}
 	return Notice{
-		RepoID:        "R_kgDOB",
-		AttemptID:     reserved.Attempt.ID,
-		Kind:          "pr",
-		Object:        "PR #8",
-		Version:       version,
-		Reason:        "допуск к мержу ждёт решения владельца",
-		Question:      "Выполнить мерж PR #8 на " + version + "?",
-		Options:       []Option{{Action: "approve", Title: "Выполнить мерж"}, {Action: "reject", Title: "Вернуть на доработку"}},
-		Number:        8,
-		Discussion:    "https://github.com/example/tp/pull/8",
-		PolicyVersion: "policy-1",
+		RepoID:          "R_kgDOB",
+		AttemptID:       reserved.Attempt.ID,
+		Kind:            "pr",
+		Object:          "PR #8",
+		Version:         version,
+		Reason:          "допуск к мержу ждёт решения владельца",
+		Question:        "Выполнить мерж PR #8 на " + version + "?",
+		Options:         []Option{{Action: "approve", Title: "Выполнить мерж"}, {Action: "reject", Title: "Вернуть на доработку"}},
+		Number:          8,
+		Discussion:      "https://github.com/example/tp/pull/8",
+		PolicyVersion:   "policy-1",
+		DefaultsVersion: "defaults-1",
+		FlagsVersion:    "flags-1",
 	}, st
 }
 
@@ -69,9 +72,9 @@ func TestWaitForDecisionKeepsTheNoticeAndItsDeliveryInOneTransaction(t *testing.
 	if got.ID < 1 || got.State != NoticeOpen || got.RepoID != "R_kgDOB" || got.AttemptID != wait.AttemptID ||
 		got.Kind != "pr" || got.Object != "PR #8" || got.Version != commitB || got.Reason != wait.Reason ||
 		got.Question != wait.Question || !reflect.DeepEqual(got.Options, wait.Options) || got.Number != 8 ||
-		got.Discussion != wait.Discussion || got.PolicyVersion != "policy-1" || got.CreatedAt.IsZero() ||
-		time.Since(got.CreatedAt) > time.Minute {
-		t.Errorf("WaitForDecision() = %+v; want обращение с причиной, вопросом, решениями и ссылкой", got)
+		got.Discussion != wait.Discussion || got.PolicyVersion != "policy-1" || got.DefaultsVersion != "defaults-1" ||
+		got.FlagsVersion != "flags-1" || got.CreatedAt.IsZero() || time.Since(got.CreatedAt) > time.Minute {
+		t.Errorf("WaitForDecision() = %+v; want обращение с причиной, вопросом, решениями, ссылкой и тремя версиями", got)
 	}
 	if open, superseded, resolved, deliveries, decisions := notices(t, st); open != 1 || superseded != 0 ||
 		resolved != 0 || deliveries != 1 || decisions != 0 {
@@ -237,6 +240,81 @@ func TestWaitForDecisionForAnotherVersionReplacesTheOpenNotice(t *testing.T) {
 	}
 }
 
+// TestWaitForDecisionReplacesTheOpenNoticeOnlyWhenTheFlagsChange covers change 003, section 7.4,
+// for a repeated call under the version of the policy the notice was opened under: a call that
+// names another version of the defaults alone finds the same notice — its identifier and its
+// event of delivery stand, and the notice keeps the version the question was asked under —; a
+// call that names another fold of the effective flags closes the notice as superseded and stores
+// a new one with the values that act now, and an answer by the former identifier decides nothing.
+// A notice without a fold — written by the former version of the program — stands under any fold,
+// so the update of the program alone replaces no notice.
+func TestWaitForDecisionReplacesTheOpenNoticeOnlyWhenTheFlagsChange(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		stored   string
+		call     string
+		replaced bool
+	}{
+		{name: "the same fold", stored: "flags-1", call: "flags-1", replaced: false},
+		{name: "another fold", stored: "flags-1", call: "flags-2", replaced: true},
+		{name: "the notice of the former program without a fold", stored: "", call: "flags-2", replaced: false},
+		{name: "both without a fold", stored: "", call: "", replaced: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wait, st := noticeOf(t, commitB)
+			ctx := context.Background()
+			wait.FlagsVersion = tc.stored
+			first, _, err := st.WaitForDecision(ctx, wait)
+			if err != nil {
+				t.Fatalf("WaitForDecision() error = %v", err)
+			}
+			// Правка файла умолчаний: иная его версия, тот же вопрос, иная свёртка — как говорит случай.
+			wait.DefaultsVersion, wait.FlagsVersion = "defaults-2", tc.call
+			second, created, err := st.WaitForDecision(ctx, wait)
+			if err != nil || created != tc.replaced || (second.ID == first.ID) == tc.replaced {
+				t.Fatalf("повторный WaitForDecision() = %+v, %t, %v; want заменено %t", second, created, err, tc.replaced)
+			}
+			if !tc.replaced {
+				if second.DefaultsVersion != "defaults-1" || second.FlagsVersion != tc.stored ||
+					!second.CreatedAt.Equal(first.CreatedAt) {
+					t.Errorf("повторный WaitForDecision() = %+v; want обращение %+v с величинами, при которых задан вопрос",
+						second, first)
+				}
+				if open, superseded, _, deliveries, _ := notices(t, st); open != 1 || superseded != 0 || deliveries != 1 {
+					t.Errorf("в базе открыто %d, заменено %d, событий доставки %d; want 1, 0, 1: обращение не тронуто",
+						open, superseded, deliveries)
+				}
+				return
+			}
+			if second.State != NoticeOpen || second.PolicyVersion != "policy-1" || second.DefaultsVersion != "defaults-2" ||
+				second.FlagsVersion != "flags-2" || second.Version != commitB || !second.CreatedAt.After(first.CreatedAt) {
+				t.Errorf("WaitForDecision() с иной свёрткой = %+v; want новое открытое обращение с текущими величинами",
+					second)
+			}
+			if former, err := st.Notice(ctx, first.ID); err != nil || former.State != NoticeSuperseded ||
+				former.FlagsVersion != "flags-1" || former.DefaultsVersion != "defaults-1" {
+				t.Errorf("Notice(%d) = %+v, %v; want заменённое обращение с прежними величинами", first.ID, former, err)
+			}
+			if open, superseded, _, deliveries, _ := notices(t, st); open != 1 || superseded != 1 || deliveries != 2 {
+				t.Errorf("в базе открыто %d, заменено %d, событий доставки %d; want 1, 1, 2", open, superseded, deliveries)
+			}
+			if delivery, err := st.Delivery(ctx, second.ID); err != nil || delivery.State != DeliveryPending {
+				t.Errorf("Delivery(%d) = %+v, %v; want своё ожидаемое событие нового обращения", second.ID, delivery, err)
+			}
+			if _, err := st.ResolveNotice(ctx, first.ID, Answer{Action: "approve", Author: "MinistrBob",
+				CommentID: "IC_1", CommentURL: "u", At: answerAt}); !errors.Is(err, ErrNoticeClosed) {
+				t.Errorf("ResolveNotice(заменённого) error = %v; want %v: ответ на прежний ID ничего не решает", err,
+					ErrNoticeClosed)
+			}
+			if decision, err := st.ResolveNotice(ctx, second.ID, Answer{Action: "approve", Author: "MinistrBob",
+				CommentID: "IC_2", CommentURL: "u2", At: answerAt}); err != nil || decision.FlagsVersion != "flags-2" ||
+				decision.DefaultsVersion != "defaults-2" {
+				t.Errorf("ResolveNotice(нового) = %+v, %v; want решение с величинами нового обращения", decision, err)
+			}
+		})
+	}
+}
+
 // TestWaitForDecisionRefusesWhatIsNotFilled covers the notices that cannot be stored: without
 // the project, the kind, the object, the version, the cause, the question, the link, the number
 // of the discussion or the version of the policy, with a negative attempt, with an attempt that
@@ -283,9 +361,11 @@ func TestWaitForDecisionRefusesWhatIsNotFilled(t *testing.T) {
 
 // TestResolveNoticeClosesTheNoticeAndKeepsItsDelivery covers the valid decision: the record
 // names the target project, the kind of the decision, the object and its version, the author,
-// the link to the comment and the version of the policy; the notice is closed, and the event
-// of the delivery stands as it was — pending. A second answer to the notice is ErrNoticeClosed
-// and stores no second decision.
+// the link to the comment and the version of the policy — and, as the notice does, the version
+// of the defaults and the fold of the flags, copied from the notice: the values the question was
+// asked under are the values the answer was given under; the notice is closed, and the event of
+// the delivery stands as it was — pending. A second answer to the notice is ErrNoticeClosed and
+// stores no second decision.
 func TestResolveNoticeClosesTheNoticeAndKeepsItsDelivery(t *testing.T) {
 	wait, st := noticeOf(t, commitB)
 	ctx := context.Background()
@@ -301,7 +381,8 @@ func TestResolveNoticeClosesTheNoticeAndKeepsItsDelivery(t *testing.T) {
 	}
 	want := Decision{ID: decision.ID, NoticeID: notice.ID, RepoID: "R_kgDOB", Kind: "pr", Object: "PR #8",
 		Version: commitB, Action: "approve", Author: "MinistrBob", CommentID: "IC_kwD1",
-		CommentURL: answer.CommentURL, PolicyVersion: "policy-1", CreatedAt: answerAt}
+		CommentURL: answer.CommentURL, PolicyVersion: "policy-1", DefaultsVersion: "defaults-1",
+		FlagsVersion: "flags-1", CreatedAt: answerAt}
 	if decision.ID < 1 || decision != want {
 		t.Errorf("ResolveNotice() = %+v; want %+v", decision, want)
 	}

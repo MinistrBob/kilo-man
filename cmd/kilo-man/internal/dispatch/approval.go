@@ -37,10 +37,11 @@ var readKinds = []string{ExceptionKind, PRKind, ProtectedKind, CloseKind, BaseMo
 
 // approval reports whether the approval of the owner stands for the commit: the latest notice of
 // the kind about the pull request of the attempt was resolved by approve on this commit, under
-// this version of the policy, and nobody took the decision back. A decision of another commit or
-// of another version of the policy is taken back as it is read, and allows nothing: the merge
-// step then asks anew under the version that stands now.
-func approval(ctx context.Context, st *store.Store, attemptID int64, kind, version, head string) (bool, error) {
+// this version of the policy and this fold of the effective flags, and nobody took the decision
+// back. A decision of another commit, of another version of the policy or of other effective
+// flags is taken back as it is read, and allows nothing: the merge step then asks anew under the
+// policy that stands now.
+func approval(ctx context.Context, st *store.Store, attemptID int64, kind, version, head, flags string) (bool, error) {
 	notices, err := st.AttemptNotices(ctx, attemptID, "")
 	if err != nil {
 		return false, err
@@ -64,7 +65,7 @@ func approval(ctx context.Context, st *store.Store, attemptID int64, kind, versi
 	if decision.Action != notice.ActionApprove {
 		return false, nil
 	}
-	return notice.Recheck(ctx, st, decision, version, head)
+	return notice.Recheck(ctx, st, decision, version, head, flags)
 }
 
 // gateRule is what the admission takes for the gates from what the config says of the policy of
@@ -73,7 +74,7 @@ func gateRule(rule *Exception) *GateRule {
 	if rule == nil {
 		return nil
 	}
-	return &GateRule{Auto: rule.AutoGates, Allowed: rule.Gates, Version: rule.Version}
+	return &GateRule{Auto: rule.AutoGates, Allowed: rule.Gates, Version: rule.Version, FlagsVersion: rule.FlagsVersion}
 }
 
 // approvalWaiting names the kind of the approval of the merge the attempt waits for by the
@@ -91,7 +92,7 @@ func (d *Dispatcher) approvalWaiting(ctx context.Context, attemptID int64, decis
 	if rule.AutoMerge {
 		return "", nil
 	}
-	approved, err := approval(ctx, d.store, attemptID, PRKind, rule.Version, decision.Expected)
+	approved, err := approval(ctx, d.store, attemptID, PRKind, rule.Version, decision.Expected, rule.FlagsVersion)
 	if err != nil || approved {
 		return "", err
 	}
@@ -102,12 +103,14 @@ func (d *Dispatcher) approvalWaiting(ctx context.Context, attemptID int64, decis
 // and the two decisions about the HEAD of the pull request. The texts depend on the stored state
 // and the changed files alone, so every step that comes to the same wait finds the same open
 // notice instead of replacing it; the answer is read in the discussion of the pull request and
-// names the commit of the attempt.
+// names the commit of the attempt. The notice carries the version of the policy, the version of
+// the defaults and the fold of the flags the question is asked under.
 func (d *Dispatcher) approvalNotice(task store.Task, attempt store.Attempt, pull store.PullRequest, kind string,
 	decision Decision) store.Notice {
 	n := store.Notice{RepoID: task.RepoID, AttemptID: attempt.ID, Kind: kind,
 		Object: fmt.Sprintf("PR #%d", pull.Number), Version: attempt.SHA, Number: pull.Number,
-		Discussion: pull.URL, PolicyVersion: d.config.Exception.Version}
+		Discussion: pull.URL, PolicyVersion: d.config.Exception.Version,
+		DefaultsVersion: d.config.Exception.DefaultsVersion, FlagsVersion: d.config.Exception.FlagsVersion}
 	if kind == ProtectedKind {
 		gates := strings.Join(slices.Sorted(slices.Values(decision.Gates)), ", ")
 		n.Reason = fmt.Sprintf("PR #%d на %s изменяет гейты, нужно отдельное одобрение владельца (human.protected = true, "+
@@ -286,7 +289,8 @@ func (d *Dispatcher) backToReview(ctx context.Context, attempt store.Attempt, la
 // for the merge. The record of the decision (store.Decided) is the entry of the journal.
 func (d *Dispatcher) decidedApproval(ctx context.Context, attempt store.Attempt, pull store.PullRequest,
 	latest store.Notice, decision store.Decision) (Result, error) {
-	stands, err := notice.Recheck(ctx, d.store, decision, d.config.Exception.Version, attempt.SHA)
+	stands, err := notice.Recheck(ctx, d.store, decision, d.config.Exception.Version, attempt.SHA,
+		d.config.Exception.FlagsVersion)
 	if err != nil {
 		return Result{}, err
 	}
@@ -344,6 +348,7 @@ func (d *Dispatcher) holdNotice(task store.Task, attempt store.Attempt, pull sto
 	n := store.Notice{RepoID: task.RepoID, AttemptID: attempt.ID, Kind: kind,
 		Object: fmt.Sprintf("PR #%d", pull.Number), Version: attempt.SHA, Number: pull.Number,
 		Discussion: pull.URL, PolicyVersion: d.config.Exception.Version,
+		DefaultsVersion: d.config.Exception.DefaultsVersion, FlagsVersion: d.config.Exception.FlagsVersion,
 		Reason: strings.Join(decision.Reasons, "; ")}
 	if kind == BaseMovedKind {
 		n.Question = fmt.Sprintf("Обновить ветку PR #%d, слив %s в %s?", pull.Number, d.config.Base, pull.HeadBranch)

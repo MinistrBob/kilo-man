@@ -50,6 +50,11 @@ type GateRule struct {
 	// Version is the version of the policy: an approval of the owner stands under the version it
 	// was given for.
 	Version string
+	// FlagsVersion is the fold of the effective flags of the project — human.* and agent.* —
+	// (policy.Policy.FlagsVersion): an approval of the owner stands under the fold it was given
+	// for, as under the version of the policy. Empty in a rule built without it, as the tests of
+	// the admission build it: then the approval is checked by the policy alone.
+	FlagsVersion string
 }
 
 // AdmissionConfig is what the admission of the merge reads from the target project.
@@ -339,7 +344,7 @@ func (a *Admission) gates(ctx context.Context, attemptID int64, head string, fil
 	case rule.Auto:
 		return gateHold{reason: gatesRefused + names, refused: changed}, nil
 	}
-	approved, err := approval(ctx, a.store, attemptID, ProtectedKind, rule.Version, head)
+	approved, err := approval(ctx, a.store, attemptID, ProtectedKind, rule.Version, head, rule.FlagsVersion)
 	if err != nil {
 		return gateHold{}, err
 	}

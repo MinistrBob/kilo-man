@@ -625,6 +625,48 @@ func TestFormerSchemaIsRefusedUntilTheCoordinatorMigrates(t *testing.T) {
 	}
 }
 
+// A database of the schema before migration 8 — without the columns of the version of the
+// defaults and of the fold of the flags in notices and in decisions — is refused with the cause
+// until the coordinator of this version opens it, as at every migration: the panel of the new
+// version answers 503 and names the column. The coordinator adds the columns, and the notice of
+// the former program reads with empty values and shows its question as before.
+func TestTheDatabaseBeforeTheVersionsOfTheNoticeIsRefusedUntilTheCoordinatorMigrates(t *testing.T) {
+	_, path := waitingStore(t)
+	db := connect(t, path)
+	for _, statement := range []string{
+		`ALTER TABLE notices DROP COLUMN defaults_version`, `ALTER TABLE notices DROP COLUMN flags_version`,
+		`ALTER TABLE decisions DROP COLUMN defaults_version`, `ALTER TABLE decisions DROP COLUMN flags_version`,
+		`DELETE FROM schema_migrations WHERE version = 8`,
+	} {
+		if _, err := db.Exec(statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	db.Close()
+	reader := readerOf(path)
+	_, err := reader.Overview(context.Background(), Filter{})
+	if !errors.Is(err, store.ErrSchema) || !strings.Contains(err.Error(), "decisions.defaults_version") ||
+		!strings.Contains(err.Error(), "координатор") {
+		t.Errorf("Overview() прежней схемы error = %v; want %v с именем столбца и указанием на координатора", err,
+			store.ErrSchema)
+	}
+	if _, err := reader.Card(context.Background(), 3); !errors.Is(err, store.ErrSchema) {
+		t.Errorf("Card(17) прежней схемы error = %v; want %v", err, store.ErrSchema)
+	}
+
+	// Координатор открывает базу: столбцы добавлены, карточка читается с вопросом.
+	coordinator, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("store.Open() прежней базы error = %v", err)
+	}
+	coordinator.Close()
+	card, err := readerOf(path).Card(context.Background(), 3)
+	if err != nil || card.Question == nil || card.Question.ID != 1 || card.Question.Question != question17 {
+		t.Errorf("Card(17) после миграции = %+v (вопрос %+v), %v; want карточка с вопросом прежней программы", card,
+			card.Question, err)
+	}
+}
+
 // A database that is not there yet is refused with the cause and read once the coordinator
 // has created it: the source opens it anew on every request.
 func TestSourceReadsOnceTheCoordinatorOpensTheDatabase(t *testing.T) {

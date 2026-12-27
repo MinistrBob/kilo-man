@@ -11,7 +11,9 @@ import (
 
 // noticeSchema is created by migration 3: the notices — one wait for a human decision with its
 // cause, its question, the possible decisions and the link to the discussion —, the one
-// delivery event of every notice and the decisions taken on them.
+// delivery event of every notice and the decisions taken on them. Migration 8 adds to notices
+// and to decisions the columns defaults_version and flags_version (schema.go): the schema of
+// migration 3 stays as it was recorded.
 const noticeSchema = `
 CREATE TABLE IF NOT EXISTS notices (
 	id             INTEGER PRIMARY KEY,
@@ -97,27 +99,35 @@ type Option struct {
 // answer has to name. Reason is why the wait began, Question what the owner is asked, Options
 // the decisions the answer may choose and Discussion the link to the discussion of GitHub
 // where the owner answers; Number is the issue or the pull request of that discussion.
-// PolicyVersion is the version of the policy the wait began under. State is NoticeOpen,
-// NoticeResolved, NoticeSuperseded or NoticeWithdrawn. Refusal is why the last reading of the
-// discussion took no answer to the open notice — a comment with a line of an answer that decides
-// nothing —, empty while the discussion holds none or the notice is closed (RefuseAnswer).
+// PolicyVersion, DefaultsVersion and FlagsVersion are the values the wait began under: the
+// version of the policy, the version of the file of the defaults of the installation and the
+// fold of the effective flags human.* and agent.* of the project (policy.Policy.FlagsVersion).
+// A repeated call finds the same notice while the version of the policy and the fold stand —
+// the version of the defaults alone replaces nothing —; the two columns are empty in a record
+// of a former version of the program, and such a notice stands under any fold. State is
+// NoticeOpen, NoticeResolved, NoticeSuperseded or NoticeWithdrawn. Refusal is why the last
+// reading of the discussion took no answer to the open notice — a comment with a line of an
+// answer that decides nothing —, empty while the discussion holds none or the notice is closed
+// (RefuseAnswer).
 type Notice struct {
-	ID            int64
-	RepoID        string
-	AttemptID     int64
-	Kind          string
-	Object        string
-	Version       string
-	Reason        string
-	Question      string
-	Options       []Option
-	Number        int
-	Discussion    string
-	PolicyVersion string
-	State         string
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
-	Refusal       string
+	ID              int64
+	RepoID          string
+	AttemptID       int64
+	Kind            string
+	Object          string
+	Version         string
+	Reason          string
+	Question        string
+	Options         []Option
+	Number          int
+	Discussion      string
+	PolicyVersion   string
+	DefaultsVersion string
+	FlagsVersion    string
+	State           string
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+	Refusal         string
 }
 
 // Delivery is the one event of the delivery of a notice: the message the sender is to send.
@@ -145,39 +155,46 @@ type Answer struct {
 
 // Decision is the decision taken on a notice: everything the notice was over — the target
 // project, the kind, the object and its version —, with the action, the author, the link to
-// the comment and the version of the policy. RevokedAt is the time the decision was taken
-// back because the object or the policy changed before the action, zero while it stands;
-// RevokedBecause says why.
+// the comment and the three values the answer was given under — the version of the policy, the
+// version of the defaults and the fold of the flags —, copied from the notice: the question and
+// the answer stand under the same values. RevokedAt is the time the decision was taken back
+// because the object, the policy or the effective flags changed before the action, zero while it
+// stands; RevokedBecause says why. A decision of a former version of the program carries no
+// version of the defaults and no fold, and is checked by the object and the policy alone.
 type Decision struct {
-	ID             int64
-	NoticeID       int64
-	RepoID         string
-	Kind           string
-	Object         string
-	Version        string
-	Action         string
-	Author         string
-	CommentID      string
-	CommentURL     string
-	PolicyVersion  string
-	CreatedAt      time.Time
-	RevokedAt      time.Time
-	RevokedBecause string
+	ID              int64
+	NoticeID        int64
+	RepoID          string
+	Kind            string
+	Object          string
+	Version         string
+	Action          string
+	Author          string
+	CommentID       string
+	CommentURL      string
+	PolicyVersion   string
+	DefaultsVersion string
+	FlagsVersion    string
+	CreatedAt       time.Time
+	RevokedAt       time.Time
+	RevokedBecause  string
 }
 
 // noticeColumns are the columns of a notice in the order scanNotice reads them.
 const noticeColumns = `id, repo_id, attempt_id, kind, object, version, reason, question, options, number,
-	discussion, policy_version, state, created_at, updated_at, refusal`
+	discussion, policy_version, defaults_version, flags_version, state, created_at, updated_at, refusal`
 
 // WaitForDecision stores the wait for a human decision in one transaction: the notice with its
 // cause, question, possible decisions and link to the discussion, and its one delivery event,
 // pending. The notice is identified by the project, the kind of the decision and the object:
 // for a project and a kind one object has one open notice. A repeated call that says the same
-// — the version, the cause, the question, the decisions and the link — returns that notice:
-// its identifier and its event stand, and nothing is stored. A call that says anything else
-// closes the open notice as superseded and stores a new one with its own identifier and its
-// own event: the owner who read the former question is asked anew, and an answer by the
-// former identifier decides nothing. The second value reports whether a notice was stored.
+// — the version, the cause, the question, the decisions, the link, the version of the policy
+// and the fold of the flags — returns that notice: its identifier and its event stand, and
+// nothing is stored; the version of the defaults is not compared, for a change of it alone
+// changes no question. A call that says anything else closes the open notice as superseded and
+// stores a new one with its own identifier and its own event, under the values that act now:
+// the owner who read the former question is asked anew, and an answer by the former identifier
+// decides nothing. The second value reports whether a notice was stored.
 func (s *Store) WaitForDecision(ctx context.Context, n Notice) (Notice, bool, error) {
 	options, err := optionsOf(n.Options)
 	if err != nil {
@@ -225,9 +242,10 @@ func (s *Store) WaitForDecision(ctx context.Context, n Notice) (Notice, bool, er
 		attempt = n.AttemptID
 	}
 	inserted, err := tx.ExecContext(ctx, `INSERT INTO notices (repo_id, attempt_id, kind, object, version, reason, question,
-		options, number, discussion, policy_version, state, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, n.RepoID, attempt, n.Kind, n.Object, n.Version, n.Reason,
-		n.Question, options, n.Number, n.Discussion, n.PolicyVersion, NoticeOpen, stamp, stamp)
+		options, number, discussion, policy_version, defaults_version, flags_version, state, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, n.RepoID, attempt, n.Kind, n.Object, n.Version, n.Reason,
+		n.Question, options, n.Number, n.Discussion, n.PolicyVersion, n.DefaultsVersion, n.FlagsVersion, NoticeOpen,
+		stamp, stamp)
 	if err != nil {
 		return Notice{}, false, fmt.Errorf("ожидание решения: %w", err)
 	}
@@ -251,12 +269,21 @@ func (s *Store) WaitForDecision(ctx context.Context, n Notice) (Notice, bool, er
 
 // same reports whether the open notice says what the call says, so that nothing is written for
 // it. The project, the kind and the object are equal by the way the notice was found; the
-// version is compared by the caller.
+// version is compared by the caller. The version of the defaults is not compared: a file that
+// changed in nothing but that version asks the same question.
 func same(open, n Notice, options string) bool {
 	stored, _ := json.Marshal(open.Options)
 	return open.AttemptID == n.AttemptID && open.Reason == n.Reason && open.Question == n.Question &&
 		open.Number == n.Number && open.Discussion == n.Discussion && open.PolicyVersion == n.PolicyVersion &&
-		string(stored) == options
+		SameFlags(open.FlagsVersion, n.FlagsVersion) && string(stored) == options
+}
+
+// SameFlags reports whether a notice or a decision stored under the fold of the effective flags
+// stands under the fold the caller names: it does when both folds are equal, and when the record
+// carries none — it was written by a former version of the program, which knew no fold —, so
+// that the update of the program alone replaces no notice and takes back no decision.
+func SameFlags(stored, flags string) bool {
+	return stored == "" || stored == flags
 }
 
 // optionsOf checks the possible decisions of a notice and returns them as they are stored.
@@ -352,9 +379,11 @@ func (s *Store) AttemptNotices(ctx context.Context, attemptID int64, state strin
 // ResolveNotice stores the valid decision on the notice and closes it in one transaction. The
 // record keeps everything the notice was over with the answer, so the decision names the
 // target project, the kind, the object and its version, the author, the link to the comment and
-// the version of the policy. The event of the delivery is not touched: confirming it is no
-// decision. An answer to a notice that is not open — its decision was taken, or another notice
-// took its place — is ErrNoticeClosed and changes nothing.
+// the three values of the notice — the version of the policy, the version of the defaults and
+// the fold of the flags —, copied from it: the answer was given under the values the question
+// was asked under. The event of the delivery is not touched: confirming it is no decision. An
+// answer to a notice that is not open — its decision was taken, or another notice took its
+// place — is ErrNoticeClosed and changes nothing.
 func (s *Store) ResolveNotice(ctx context.Context, noticeID int64, answer Answer) (Decision, error) {
 	if answer.Action == "" || answer.Author == "" || answer.CommentID == "" || answer.CommentURL == "" ||
 		answer.At.IsZero() {
@@ -367,9 +396,9 @@ func (s *Store) ResolveNotice(ctx context.Context, noticeID int64, answer Answer
 	}
 	defer tx.Rollback()
 	inserted, err := tx.ExecContext(ctx, `INSERT INTO decisions (notice_id, repo_id, kind, object, version, action, author,
-		comment_id, comment_url, policy_version, created_at)
-		SELECT id, repo_id, kind, object, version, ?, ?, ?, ?, policy_version, ? FROM notices
-		WHERE id = ? AND state = ?`, answer.Action, answer.Author, answer.CommentID, answer.CommentURL,
+		comment_id, comment_url, policy_version, defaults_version, flags_version, created_at)
+		SELECT id, repo_id, kind, object, version, ?, ?, ?, ?, policy_version, defaults_version, flags_version, ?
+		FROM notices WHERE id = ? AND state = ?`, answer.Action, answer.Author, answer.CommentID, answer.CommentURL,
 		formatTime(answer.At), noticeID, NoticeOpen)
 	if err != nil {
 		return Decision{}, fmt.Errorf("решение по обращению: %w", err)
@@ -529,15 +558,15 @@ func (s *Store) RevokeDecision(ctx context.Context, decisionID int64, cause stri
 
 // decisionColumns are the columns of a decision in the order scanDecision reads them.
 const decisionColumns = `id, notice_id, repo_id, kind, object, version, action, author, comment_id, comment_url,
-	policy_version, created_at, revoked_at, revoked_because`
+	policy_version, defaults_version, flags_version, created_at, revoked_at, revoked_because`
 
 func scanNotice(row scanner) (Notice, error) {
 	var notice Notice
 	var attempt sql.NullInt64
 	var options, created, updated string
 	err := row.Scan(&notice.ID, &notice.RepoID, &attempt, &notice.Kind, &notice.Object, &notice.Version, &notice.Reason,
-		&notice.Question, &options, &notice.Number, &notice.Discussion, &notice.PolicyVersion, &notice.State, &created,
-		&updated, &notice.Refusal)
+		&notice.Question, &options, &notice.Number, &notice.Discussion, &notice.PolicyVersion,
+		&notice.DefaultsVersion, &notice.FlagsVersion, &notice.State, &created, &updated, &notice.Refusal)
 	if err != nil {
 		return Notice{}, err
 	}
@@ -556,8 +585,8 @@ func scanDecision(row scanner) (Decision, error) {
 	var decision Decision
 	var created, revoked string
 	err := row.Scan(&decision.ID, &decision.NoticeID, &decision.RepoID, &decision.Kind, &decision.Object, &decision.Version,
-		&decision.Action, &decision.Author, &decision.CommentID, &decision.CommentURL, &decision.PolicyVersion, &created,
-		&revoked, &decision.RevokedBecause)
+		&decision.Action, &decision.Author, &decision.CommentID, &decision.CommentURL, &decision.PolicyVersion,
+		&decision.DefaultsVersion, &decision.FlagsVersion, &created, &revoked, &decision.RevokedBecause)
 	if err != nil {
 		return Decision{}, err
 	}

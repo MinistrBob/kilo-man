@@ -14,12 +14,15 @@ import (
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
 
-// The commit the notice of the fixture is opened on, the commit after it and the version of the
-// policy.
+// The commit the notice of the fixture is opened on, the commit after it, the version of the
+// policy, the version of the defaults of the installation and the fold of the effective flags.
 const (
-	headB       = "bbbb000000000000000000000000000000000000"
-	headC       = "cccc000000000000000000000000000000000000"
-	policyFirst = "policy-1"
+	headB         = "bbbb000000000000000000000000000000000000"
+	headC         = "cccc000000000000000000000000000000000000"
+	policyFirst   = "policy-1"
+	defaultsFirst = "defaults-1"
+	flagsFirst    = "flags-1"
+	flagsNext     = "flags-2"
 )
 
 // owner, admin and stranger are the accounts of the discussion: the owner of the project, its
@@ -79,7 +82,8 @@ func waiting(t *testing.T) (store.Notice, *store.Store) {
 		Kind: "pr", Object: "PR #8", Version: headB, Reason: "допуск к мержу ждёт решения владельца",
 		Question: "Выполнить мерж PR #8?", Options: []store.Option{{Action: ActionApprove, Title: "Выполнить мерж"},
 			{Action: ActionReject, Title: "Вернуть на доработку"}}, Number: 8,
-		Discussion: "https://github.com/example/tp/pull/8", PolicyVersion: policyFirst})
+		Discussion: "https://github.com/example/tp/pull/8", PolicyVersion: policyFirst, DefaultsVersion: defaultsFirst,
+		FlagsVersion: flagsFirst})
 	if err != nil || !created || notice.ID != 1 {
 		t.Fatalf("WaitForDecision() = %+v, %t, %v; want первое сохранённое открытое обращение", notice, created, err)
 	}
@@ -174,9 +178,10 @@ func TestAnswerTakesTheValidDecisionOfTheOwner(t *testing.T) {
 				got.Decision.RepoID != "R_kgDOB" || got.Decision.Kind != "pr" || got.Decision.Object != "PR #8" ||
 				got.Decision.Version != headB || got.Decision.Action != ActionApprove || got.Decision.Author != login ||
 				got.Decision.CommentID != comment.ID || got.Decision.CommentURL != comment.URL ||
-				got.Decision.PolicyVersion != policyFirst || !got.Decision.CreatedAt.Equal(comment.CreatedAt) ||
+				got.Decision.PolicyVersion != policyFirst || got.Decision.DefaultsVersion != defaultsFirst ||
+				got.Decision.FlagsVersion != flagsFirst || !got.Decision.CreatedAt.Equal(comment.CreatedAt) ||
 				!got.Decision.RevokedAt.IsZero() {
-				t.Fatalf("Answer() = %+v, %v; want решение с автором, ссылкой и версией политики", got, err)
+				t.Fatalf("Answer() = %+v, %v; want решение с автором, ссылкой и тремя версиями", got, err)
 			}
 			if closed, err := st.Notice(context.Background(), notice.ID); err != nil ||
 				closed.State != store.NoticeResolved {
@@ -511,20 +516,20 @@ func TestResultNamesTheRefusedAnswer(t *testing.T) {
 }
 
 // TestRecheckTakesBackTheDecisionOfAnotherVersion covers the check before the action: the
-// decision stands while the object and the policy are as they were; the object that got another
-// version — the candidate changed — or the policy that got another one takes the decision back
-// with the cause, and a decision taken back allows nothing any more.
+// decision stands while the object, the policy and the flags are as they were; the object that
+// got another version — the candidate changed — or the policy that got another one takes the
+// decision back with the cause, and a decision taken back allows nothing any more.
 func TestRecheckTakesBackTheDecisionOfAnotherVersion(t *testing.T) {
 	ctx := context.Background()
 	notice, st := waiting(t)
 	decision := decidedBy(t, st, notice, owner)
-	if stands, err := Recheck(ctx, st, decision, policyFirst, headB); err != nil || !stands {
+	if stands, err := Recheck(ctx, st, decision, policyFirst, headB, flagsFirst); err != nil || !stands {
 		t.Errorf("Recheck() без изменений = %t, %v; want решение стоит", stands, err)
 	}
 	if after, _ := st.Decision(ctx, notice.ID); !after.RevokedAt.IsZero() {
 		t.Errorf("Decision() после сверки без изменений = %+v; want решение не отменено", after)
 	}
-	if stands, err := Recheck(ctx, st, decision, policyFirst, headC); err != nil || stands {
+	if stands, err := Recheck(ctx, st, decision, policyFirst, headC, flagsFirst); err != nil || stands {
 		t.Errorf("Recheck() с иным объектом = %t, %v; want решение отменено: изменение кандидата отменяет одобрение",
 			stands, err)
 	}
@@ -533,22 +538,73 @@ func TestRecheckTakesBackTheDecisionOfAnotherVersion(t *testing.T) {
 		", сейчас "+headC {
 		t.Errorf("Decision() после сверки с иным объектом = %+v, %v; want отменённое решение с причиной", revoked, err)
 	}
-	if stands, err := Recheck(ctx, st, decision, policyFirst, headB); err != nil || stands {
+	if stands, err := Recheck(ctx, st, decision, policyFirst, headB, flagsFirst); err != nil || stands {
 		t.Errorf("Recheck() отменённого решения = %t, %v; want false: отменённое решение ничего не разрешает", stands, err)
 	}
 
 	second, other := waiting(t)
 	decision = decidedBy(t, other, second, admin)
-	if stands, err := Recheck(ctx, other, decision, "policy-2", headB); err != nil || stands {
+	if stands, err := Recheck(ctx, other, decision, "policy-2", headB, flagsFirst); err != nil || stands {
 		t.Errorf("Recheck() с иной политикой = %t, %v; want решение отменено", stands, err)
 	}
 	if revoked, _ := other.Decision(ctx, second.ID); revoked.RevokedBecause != "политика изменилась: решение принято по версии "+
 		policyFirst+", сейчас policy-2" {
 		t.Errorf("Decision() после сверки с иной политикой = %+v; want причина об изменении политики", revoked)
 	}
-	if stands, err := Recheck(ctx, other, decision, "policy-2", headB); err != nil || stands {
+	if stands, err := Recheck(ctx, other, decision, "policy-2", headB, flagsFirst); err != nil || stands {
 		t.Errorf("повторный Recheck() по прежней копии записи = %t, %v; want false: отменённое решение не разрешает действия",
 			stands, err)
+	}
+}
+
+// TestRecheckTakesBackTheDecisionOfOtherFlags covers change 003, section 7.5, for the effective
+// flags of the project: the decision that was taken under another fold of human.* and agent.* is
+// taken back before it acts with the cause naming both folds, while the object and the policy
+// stand; a decision taken back allows nothing any more. The version of the defaults decides
+// nothing by itself — the check takes no version of the defaults, only the fold of the values
+// that act. A decision of the former version of the program carries no fold and is not checked
+// by the flags: it stands under any fold, so the waiting decisions are not taken back at the
+// first check after the update.
+func TestRecheckTakesBackTheDecisionOfOtherFlags(t *testing.T) {
+	ctx := context.Background()
+	notice, st := waiting(t)
+	decision := decidedBy(t, st, notice, owner)
+	if decision.FlagsVersion != flagsFirst || decision.DefaultsVersion != defaultsFirst {
+		t.Fatalf("Decision() = %+v; want свёртка %s и версия умолчаний %s, скопированные из обращения", decision,
+			flagsFirst, defaultsFirst)
+	}
+	if stands, err := Recheck(ctx, st, decision, policyFirst, headB, flagsNext); err != nil || stands {
+		t.Errorf("Recheck() с иной свёрткой = %t, %v; want решение отменено: действующие флаги изменились", stands, err)
+	}
+	revoked, err := st.Decision(ctx, notice.ID)
+	if want := "действующие флаги изменились: решение принято при свёртке " + flagsFirst + ", сейчас " + flagsNext; err != nil ||
+		revoked.RevokedAt.IsZero() || revoked.RevokedBecause != want {
+		t.Errorf("Decision() после сверки с иной свёрткой = %+v, %v; want отменённое решение с причиной %q", revoked, err, want)
+	}
+	if stands, err := Recheck(ctx, st, decision, policyFirst, headB, flagsNext); err != nil || stands {
+		t.Errorf("повторный Recheck() отменённого решения = %t, %v; want false", stands, err)
+	}
+
+	// Решение прежней версии программы — без свёртки: по флагам не сверяется и не снимается.
+	// Запись, какую оставляет прежняя программа: без версии умолчаний и без свёртки.
+	legacy, former := waiting(t)
+	legacy.ID, legacy.State, legacy.DefaultsVersion, legacy.FlagsVersion = 0, "", "", ""
+	if legacy, _, err = former.WaitForDecision(ctx, legacy); err != nil {
+		t.Fatalf("WaitForDecision() записи прежней программы error = %v", err)
+	}
+	decision = decidedBy(t, former, legacy, owner)
+	if decision.FlagsVersion != "" || decision.DefaultsVersion != "" {
+		t.Fatalf("Decision() прежней программы = %+v; want без свёртки и без версии умолчаний", decision)
+	}
+	if stands, err := Recheck(ctx, former, decision, policyFirst, headB, flagsNext); err != nil || !stands {
+		t.Errorf("Recheck() решения без свёртки = %t, %v; want решение стоит: по флагам не сверяется", stands, err)
+	}
+	if after, _ := former.Decision(ctx, legacy.ID); !after.RevokedAt.IsZero() {
+		t.Errorf("Decision() после сверки без свёртки = %+v; want решение не отменено", after)
+	}
+	// По объекту и политике решение прежней программы сверяется, как прежде.
+	if stands, err := Recheck(ctx, former, decision, policyFirst, headC, flagsNext); err != nil || stands {
+		t.Errorf("Recheck() решения без свёртки с иным объектом = %t, %v; want решение отменено", stands, err)
 	}
 }
 
@@ -556,7 +612,7 @@ func TestRecheckTakesBackTheDecisionOfAnotherVersion(t *testing.T) {
 func TestRecheckOfTheDecisionThatIsNotThere(t *testing.T) {
 	_, st := waiting(t)
 	_, err := Recheck(context.Background(), st, store.Decision{ID: 999, Version: headB, PolicyVersion: policyFirst},
-		policyFirst, headC)
+		policyFirst, headC, flagsFirst)
 	if !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("Recheck() без решения error = %v; want %v", err, store.ErrNotFound)
 	}

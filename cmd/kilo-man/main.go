@@ -1717,7 +1717,8 @@ func exceptionOf(settings *policy.Policy) *dispatch.Exception {
 // for a change of the gates; nil without a policy, where the change is the owner's decision.
 func gateRuleOf(settings *policy.Policy) *dispatch.GateRule {
 	if exception := exceptionOf(settings); exception != nil {
-		return &dispatch.GateRule{Auto: exception.AutoGates, Allowed: exception.Gates, Version: exception.Version}
+		return &dispatch.GateRule{Auto: exception.AutoGates, Allowed: exception.Gates, Version: exception.Version,
+			FlagsVersion: exception.FlagsVersion}
 	}
 	return nil
 }
