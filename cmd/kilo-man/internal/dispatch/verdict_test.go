@@ -551,30 +551,30 @@ func TestRemarkKeysFollowTheOriginalItem(t *testing.T) {
 	// записях комментария неоднозначна.
 	remarks := []Remark{{Number: 1, Source: "новое"}, {Number: 2, Source: c21 + "#1"},
 		{Number: 3, Source: c9 + " п. 1"}, {Number: 4, Source: c21}}
-	keys, ambiguous := remarkKeys(remarks, c30, append(append([]store.Remark{}, one...), two...))
+	keys, ambiguous := remarkKeys(remarks, c30, append(append([]store.Remark{}, one...), two...), nil)
 	if len(ambiguous) != 1 || ambiguous[0].Number != 4 ||
 		strings.Join(keys, "|") != strings.Join([]string{c30 + "#1", c21 + "#1", c9 + "#1", ""}, "|") {
 		t.Errorf("remarkKeys() = %q, неоднозначные %+v; want ключи по исходным пунктам и один неоднозначный", keys, ambiguous)
 	}
 	// Ссылка без номера при двух записях комментария неоднозначна.
-	if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: c21}}, c9, two); len(ambiguous) != 1 || keys[0] != "" {
+	if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: c21}}, c9, two, nil); len(ambiguous) != 1 || keys[0] != "" {
 		t.Errorf("remarkKeys(ссылка без номера, две записи) = %q, %+v; want неоднозначный пункт", keys, ambiguous)
 	}
 	// Ссылка без номера при единственной записи комментария ведёт к ней.
-	if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: c9}}, c9, one); len(ambiguous) != 0 || keys[0] != c9+"#1" {
+	if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: c9}}, c9, one, nil); len(ambiguous) != 0 || keys[0] != c9+"#1" {
 		t.Errorf("remarkKeys(ссылка без номера, одна запись) = %q, %+v; want %s#1", keys, ambiguous, c9)
 	}
 	// Ссылка без номера ведёт к единственной записи комментария и со знаком препинания после
 	// ссылки, как его пишет роль.
 	for _, source := range []string{c9, c9 + ",", c9 + "."} {
-		if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: source}}, c9, one); len(ambiguous) != 0 ||
+		if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: source}}, c9, one, nil); len(ambiguous) != 0 ||
 			keys[0] != c9+"#1" {
 			t.Errorf("remarkKeys(%q) = %q, %+v; want %s#1", source, keys, ambiguous, c9)
 		}
 	}
 	// Знаки между ссылкой и номером ведут к той же записи, что и «URL пункт 2».
 	for _, source := range []string{c21 + " пункт 2", c21 + ", пункт 2", c21 + " (пункт 2)", c21 + " — п. 2"} {
-		if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: source}}, c30, two); len(ambiguous) != 0 ||
+		if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: source}}, c30, two, nil); len(ambiguous) != 0 ||
 			keys[0] != c21+"#2" {
 			t.Errorf("remarkKeys(%q) = %q, %+v; want %s#2", source, keys, ambiguous, c21)
 		}
@@ -582,7 +582,7 @@ func TestRemarkKeysFollowTheOriginalItem(t *testing.T) {
 	// Номер вне записей комментария остаётся неоднозначным и в таком оформлении: третью запись
 	// он не создаёт, а ссылкой без номера не становится.
 	for _, source := range []string{c21 + "#7", c21 + ", пункт 7", c21 + " (пункт 7)", c21 + " — п. 7"} {
-		if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: source}}, c30, two); len(ambiguous) != 1 ||
+		if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: source}}, c30, two, nil); len(ambiguous) != 1 ||
 			keys[0] != "" {
 			t.Errorf("remarkKeys(%q) = %q, %+v; want неоднозначный пункт", source, keys, ambiguous)
 		}
@@ -590,12 +590,12 @@ func TestRemarkKeysFollowTheOriginalItem(t *testing.T) {
 	// У комментария с одной записью ссылка без номера ведёт к ней, а номер вне записей — нет:
 	// неизвестный номер не становится ссылкой без номера, ключ остаётся пустым.
 	single := []store.Remark{{Key: c21 + "#1", Status: Open}}
-	if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: c21 + ","}}, c30, single); len(ambiguous) != 0 ||
+	if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: c21 + ","}}, c30, single, nil); len(ambiguous) != 0 ||
 		keys[0] != c21+"#1" {
 		t.Errorf("remarkKeys(ссылка без номера, одна запись) = %q, %+v; want %s#1", keys, ambiguous, c21)
 	}
 	for _, source := range []string{c21 + "#7", c21 + ", пункт 7", c21 + " (пункт 7)", c21 + " — п. 7"} {
-		if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: source}}, c30, single); len(ambiguous) != 1 ||
+		if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: source}}, c30, single, nil); len(ambiguous) != 1 ||
 			ambiguous[0].Number != 1 || keys[0] != "" {
 			t.Errorf("remarkKeys(%q) = %q, %+v; want неоднозначный пункт и пустой ключ", source, keys, ambiguous)
 		}
@@ -607,16 +607,69 @@ func TestRemarkKeysFollowTheOriginalItem(t *testing.T) {
 		{{Number: 1, Source: c9 + "#1"}},
 		{{Number: 1, Source: c21 + "#1"}, {Number: 2, Source: c21 + "#1"}},
 	} {
-		if _, ambiguous := remarkKeys(remarks, c30, nil); len(ambiguous) == 0 {
+		if _, ambiguous := remarkKeys(remarks, c30, nil, nil); len(ambiguous) == 0 {
 			t.Errorf("remarkKeys(%+v) без неоднозначных; want неоднозначный пункт", remarks)
 		}
 	}
 	// Явный номер вне записей комментария не создаёт третью запись: пункт неоднозначен.
-	if _, ambiguous := remarkKeys([]Remark{{Number: 1, Source: c21 + "#7"}}, c30, two); len(ambiguous) != 1 {
+	if _, ambiguous := remarkKeys([]Remark{{Number: 1, Source: c21 + "#7"}}, c30, two, nil); len(ambiguous) != 1 {
 		t.Errorf("remarkKeys(номер вне записей): неоднозначные %+v; want один неоднозначный пункт", ambiguous)
 	}
-	if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: c21 + "#2"}}, c30, two); len(ambiguous) != 0 || keys[0] != c21+"#2" {
+	if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: c21 + "#2"}}, c30, two, nil); len(ambiguous) != 0 || keys[0] != c21+"#2" {
 		t.Errorf("remarkKeys(номер в записях) = %q, %+v; want %s#2", keys, ambiguous, c21)
+	}
+}
+
+// TestRemarkKeysReadTheEarlierVerdictFromTheDiscussion covers the verdict that follows up on
+// a verdict the dispatcher did not store: the records hold nothing of the earlier comment, the
+// discussion carries it with its items. A number the comment has makes the key from the link
+// and the number — the record is made by this verdict —; a number outside its items, a link
+// without a number to a comment with two items, and a link to a comment the discussion does
+// not carry as a verdict stay ambiguous.
+func TestRemarkKeysReadTheEarlierVerdictFromTheDiscussion(t *testing.T) {
+	const c21 = "https://github.com/example/tp/pull/7#issuecomment-21"
+	const c9 = "https://github.com/example/tp/pull/7#issuecomment-9"
+	const c30 = "https://github.com/example/tp/pull/7#issuecomment-30"
+	earlier := earlierVerdicts{
+		c21: {Kind: Fail, Head: headA, Remarks: []Remark{
+			{Number: 1, Status: Open, Source: "новое", Scenario: "первый"},
+			{Number: 2, Status: Open, Source: "новое", Scenario: "второй"},
+		}},
+		c9: {Kind: Fail, Head: headA, Remarks: []Remark{{Number: 1, Status: Open, Source: "новое", Scenario: "один"}}},
+	}
+	// Номер внутри пунктов прежнего комментария даёт ключ из ссылки и номера.
+	keys, ambiguous := remarkKeys([]Remark{
+		{Number: 1, Source: c21 + ", пункт 2"},
+		{Number: 2, Source: c21 + "#1"},
+		{Number: 3, Source: c9},
+		{Number: 4, Source: "новое"},
+	}, c30, nil, earlier)
+	if len(ambiguous) != 0 || strings.Join(keys, "|") != strings.Join([]string{c21 + "#2", c21 + "#1", c9 + "#1", c30 + "#4"}, "|") {
+		t.Errorf("remarkKeys() = %q, неоднозначные %+v; want ключи пунктов прежних комментариев и нового пункта", keys, ambiguous)
+	}
+	// Записи прежнего комментария и обсуждение ведут к одному ключу.
+	if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: c21 + ", пункт 1"}}, c30,
+		[]store.Remark{{Key: c21 + "#1", Status: Open}}, earlier); len(ambiguous) != 0 || keys[0] != c21+"#1" {
+		t.Errorf("remarkKeys(запись и обсуждение) = %q, %+v; want %s#1", keys, ambiguous, c21)
+	}
+	// Номер вне пунктов комментария, ссылка без номера при двух пунктах, ссылка на комментарий
+	// без вердикта в обсуждении и два пункта вердикта на один прежний пункт остаются неоднозначными.
+	for _, remarks := range [][]Remark{
+		{{Number: 1, Source: c21 + "#7"}},
+		{{Number: 1, Source: c21 + ", пункт 7"}},
+		{{Number: 1, Source: c21}},
+		{{Number: 1, Source: c21 + ","}},
+		{{Number: 1, Source: c30 + "#1"}},
+		{{Number: 1, Source: c21 + "#1"}, {Number: 2, Source: c21 + ", пункт 1"}},
+	} {
+		if _, ambiguous := remarkKeys(remarks, c30, nil, earlier); len(ambiguous) != 1 {
+			t.Errorf("remarkKeys(%+v): неоднозначные %+v; want один неоднозначный пункт", remarks, ambiguous)
+		}
+	}
+	// Ссылка без номера к комментарию с одним пунктом называет этот пункт.
+	if keys, ambiguous := remarkKeys([]Remark{{Number: 1, Source: c9 + ","}}, c30, nil, earlier); len(ambiguous) != 0 ||
+		keys[0] != c9+"#1" {
+		t.Errorf("remarkKeys(ссылка без номера, один пункт) = %q, %+v; want %s#1", keys, ambiguous, c9)
 	}
 }
 
