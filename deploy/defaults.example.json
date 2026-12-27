@@ -1,0 +1,24 @@
+{
+  "human": {
+    "spec": true,
+    "change": true,
+    "plan": true,
+    "pr": true,
+    "close_issue": true,
+    "exception": true,
+    "milestone": true,
+    "release": true,
+    "protected": true,
+    "production": true,
+    "cleanup": true
+  },
+  "agent": {
+    "automation": false,
+    "branch_autoupdate": false
+  },
+  "app_checks": false,
+  "label": "status:ready",
+  "merge_method": "merge",
+  "interval": "30s",
+  "worktrees": "/work"
+}

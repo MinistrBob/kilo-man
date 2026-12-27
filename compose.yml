@@ -91,14 +91,18 @@ services:
   # (docs/dev/service-leading-the-task.md). Запускается только с профилем lead:
   # `docker compose --profile lead up -d leader`. Для автономной работы нужны и запущенный сервис,
   # и agent.automation = true в политике ТП: ТП с выключенным или не указанным ключом служба
-  # пропускает с причиной в журнале, ручные команды работают. Параметры — KILO_MAN_LEAD_* в .env;
-  # ТП должен быть зарегистрирован в базе командой connect. Параметры --executor-* и список
-  # --executor-binds те же, что у сервиса coordinator: оба списка --executor-binds и
-  # x-executor-volumes должны совпадать. Каталог worktree задач — внутри контейнера исполнителя,
-  # поэтому по умолчанию это /work, смонтированный из KILO_MAN_EXECUTOR_DATA/work. Сам сервис
-  # читает клон ТП по ключу spec.repo политики: перед каждым опросом метки он сверяет принятое ТЗ
-  # git-ом в своём контейнере, поэтому /work смонтирован и в сервис — только для чтения: рабочие
-  # копии готовит и меняет исполнитель.
+  # пропускает с причиной в журнале, ручные команды работают. ТП называет KILO_MAN_LEAD_PROJECT
+  # в .env; ТП должен быть зарегистрирован в базе командой connect. Модель ролей, пауза между
+  # раундами, метка готовых issue, метод мержа и каталог worktree — действующие значения: политика
+  # ТП, иначе файл умолчаний /data/km/defaults.json (образец — deploy/defaults.example.json),
+  # иначе вшитые; флагов --model, --interval, --label, --merge-method и --worktrees служба не
+  # получает, а правка файла действует со следующего раунда без пересоздания контейнера.
+  # Параметры --executor-* и список --executor-binds те же, что у сервиса coordinator: оба списка
+  # --executor-binds и x-executor-volumes должны совпадать. Каталог worktree задач — внутри
+  # контейнера исполнителя, поэтому вшитое значение /work смонтировано из
+  # KILO_MAN_EXECUTOR_DATA/work. Сам сервис читает клон ТП по ключу spec.repo политики: перед
+  # каждым опросом метки он сверяет принятое ТЗ git-ом в своём контейнере, поэтому /work
+  # смонтирован и в сервис — только для чтения: рабочие копии готовит и меняет исполнитель.
   leader:
     image: ${KILO_MAN_COORDINATOR_IMAGE:?}
     user: ${KILO_MAN_UID:-1000}:${KILO_MAN_GID:-1000}
@@ -113,18 +117,8 @@ services:
       - --lead
       - --project
       - ${KILO_MAN_LEAD_PROJECT:-}
-      - --worktrees
-      - ${KILO_MAN_LEAD_WORKTREES:-/work}
-      - --model
-      - ${KILO_MAN_LEAD_MODEL:-}
-      - --interval
-      - ${KILO_MAN_LEAD_INTERVAL:-30s}
-      - --label
-      - ${KILO_MAN_LEAD_LABEL:-status:ready}
       - --slots
       - ${KILO_MAN_SLOTS:-1}
-      - --merge-method
-      - ${KILO_MAN_LEAD_MERGE_METHOD:-merge}
       - --docker
       - /var/run/docker.sock
       - --executor-image
