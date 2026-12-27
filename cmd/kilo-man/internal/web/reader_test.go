@@ -77,15 +77,21 @@ func fixedStore(t *testing.T) (*store.Store, string) {
 	return st, path
 }
 
-// fillStore is the fixed state. Task 15 waits for the checks of its pull request after an
-// interrupted and continued rework and has a running call of the reviewer; the stopped call of
-// the developer carries the data that must not reach the owner. Task 16 is merged and waits for
-// the checks of the push to develop on the commit of the merge. Task 17 has no milestone and
-// holds no slot: two of the three slots are busy. Task 18 is only connected: no attempt was
-// ever reserved for it, so it stands in the queue.
+// fillStore is the fixed state. The project example/tp is registered for the repository R of the
+// tasks — the file of its policy is never read by the panel, so the path names no file. Task 15
+// waits for the checks of its pull request after an interrupted and continued rework and has a
+// running call of the reviewer; the stopped call of the developer carries the data that must not
+// reach the owner. Task 16 is merged and waits for the checks of the push to develop on the
+// commit of the merge. Task 17 has no milestone and holds no slot: two of the three slots are
+// busy. Task 18 is only connected: no attempt was ever reserved for it, so it stands in the
+// queue.
 func fillStore(t *testing.T, st *store.Store) {
 	t.Helper()
 	ctx := context.Background()
+	if _, err := st.RegisterProject(ctx, store.Project{RepoID: "R", Name: tpName,
+		PolicyPath: "/data/km/policy/tp.json"}); err != nil {
+		t.Fatalf("RegisterProject(%s) error = %v", tpName, err)
+	}
 	reserve := func(number int, body string) store.Reservation {
 		t.Helper()
 		title := "Задача " + strconv.Itoa(number)
@@ -158,6 +164,52 @@ func fillStore(t *testing.T, st *store.Store) {
 	}
 }
 
+// The tasks 7 of the fixture of two projects: the same number in each project and without a
+// project, with titles that differ.
+const (
+	tp7Title    = "Задача 7 ТП"
+	km7Title    = "Задача 7 КМ"
+	loose7Title = "Задача 7 без проекта"
+)
+
+// projectsStore fills the database as fixedStore does and brings it to the fixture of two
+// projects with a task without a project: the second project MinistrBob/kilo-man — the
+// repository R2, the first by name — gets task 7 reserved with a current run of the developer
+// and the milestone M2 of its body; example/tp gets task 7 too, only connected; and task 7
+// without a project belongs to a repository no project names. The file of the policy of the
+// second project is never read either: the panel shows a project whatever its policy is. It
+// returns the store with the path of its database.
+func projectsStore(t *testing.T) (*store.Store, string) {
+	t.Helper()
+	st, path := fixedStore(t)
+	ctx := context.Background()
+	if _, err := st.RegisterProject(ctx, store.Project{RepoID: "R2", Name: kmName,
+		PolicyPath: "/data/km/policy/km.json"}); err != nil {
+		t.Fatalf("RegisterProject(%s) error = %v", kmName, err)
+	}
+	issue := func(repo, name, title, body string) github.Issue {
+		return github.Issue{RepoID: repo, IssueID: "I_7_" + repo, Number: 7, Title: title, Body: body,
+			URL: "https://github.com/" + name + "/issues/7"}
+	}
+	if _, err := st.SaveTask(ctx, issue("R", tpName, tp7Title, "Тело")); err != nil {
+		t.Fatalf("SaveTask(7 ТП) error = %v", err)
+	}
+	other, err := st.Reserve(ctx, issue("R2", kmName, km7Title, "<!-- kilo-man-plan:M2 -->\n\n## Цель\n\nПоказать проект в панели.\n"), 3)
+	if err != nil {
+		t.Fatalf("Reserve(7 КМ) error = %v", err)
+	}
+	if _, err := st.StartCall(ctx, other.Attempt.ID, "developer", "mark-3"); err != nil {
+		t.Fatalf("StartCall(developer) error = %v", err)
+	}
+	if _, err := st.SaveTask(ctx, issue("R_loose", "example/loose", loose7Title, "Тело")); err != nil {
+		t.Fatalf("SaveTask(7 без проекта) error = %v", err)
+	}
+	return st, path
+}
+
+// tpScope is the scope of the project of the fixed database.
+var tpScope = Scope{Project: tpName}
+
 // readerOf returns the reader of the database at path with the limit of three slots.
 func readerOf(path string) *Reader {
 	return New(NewSource(path), 3, nil)
@@ -166,7 +218,7 @@ func readerOf(path string) *Reader {
 // syncOf returns the freshness the reader computes from the database now.
 func syncOf(t *testing.T, reader *Reader) Sync {
 	t.Helper()
-	overview, err := reader.Overview(context.Background(), Filter{})
+	overview, _, err := reader.Overview(context.Background(), tpScope, Filter{})
 	if err != nil {
 		t.Fatalf("Overview() error = %v", err)
 	}
@@ -175,13 +227,17 @@ func syncOf(t *testing.T, reader *Reader) Sync {
 
 func TestOverviewReadsTheStoredState(t *testing.T) {
 	_, path := fixedStore(t)
-	overview, err := readerOf(path).Overview(context.Background(), Filter{})
+	overview, tree, err := readerOf(path).Overview(context.Background(), tpScope, Filter{})
 	if err != nil {
 		t.Fatalf("Overview() error = %v", err)
 	}
 	if overview.Sync.Syncing || !overview.Sync.LastOK.IsZero() || overview.Sync.Failure != nil ||
 		!overview.Sync.LastKnown {
 		t.Errorf("Sync = %+v; want без сверки в ходу, без успешной сверки и с последними известными", overview.Sync)
+	}
+	// Дерево навигации прочитано тем же соединением: проект фикстуры со своими четырьмя задачами, без задач без проекта.
+	if want := (Tree{Projects: []Project{{Name: tpName, RepoID: "R", Tasks: 4}}, Project: tpName}); !reflect.DeepEqual(tree, want) {
+		t.Errorf("дерево = %+v; want %+v", tree, want)
 	}
 	if overview.Milestone != "M1" || !reflect.DeepEqual(overview.Milestones, []string{"M1"}) {
 		t.Errorf("веха = %q, вехи = %q; want активная M1 и список [M1]", overview.Milestone, overview.Milestones)
@@ -240,7 +296,7 @@ func TestOverviewFiltersByMilestoneAndStage(t *testing.T) {
 		{name: "unknown milestone", filter: Filter{Milestone: "M2"}, want: []int{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			overview, err := reader.Overview(context.Background(), tc.filter)
+			overview, _, err := reader.Overview(context.Background(), tpScope, tc.filter)
 			if err != nil {
 				t.Fatalf("Overview(%+v) error = %v", tc.filter, err)
 			}
@@ -302,7 +358,7 @@ func TestOverviewOrdersTheTasksByTheirAppearance(t *testing.T) {
 		{name: "stage in the milestone", filter: Filter{Milestone: "M1", Stage: store.StageWaitingPRCI}, want: []int{15}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			overview, err := reader.Overview(context.Background(), tc.filter)
+			overview, _, err := reader.Overview(context.Background(), tpScope, tc.filter)
 			if err != nil {
 				t.Fatalf("Overview(%+v) error = %v", tc.filter, err)
 			}
@@ -322,9 +378,9 @@ func TestOverviewOrdersTheTasksByTheirAppearance(t *testing.T) {
 
 // TestOverviewBreaksTheTiesByNumberAndTask covers the ties: the tasks that appeared at the same
 // time go by the number of the issue, the greater first, and the tasks with the same number —
-// one issue of two target projects — by the identifier of the task; in the order by number
-// both are ascending. So the order does not depend on the one the rows came from the database
-// in.
+// two issues of one number in one project — by the identifier of the task; in the order by
+// number both are ascending. So the order does not depend on the one the rows came from the
+// database in.
 func TestOverviewBreaksTheTiesByNumberAndTask(t *testing.T) {
 	_, path := fixedStore(t)
 	retime(t, path, map[int]string{15: "2026-12-26T10:00:00Z", 16: "2026-12-26T10:00:00Z",
@@ -332,7 +388,7 @@ func TestOverviewBreaksTheTiesByNumberAndTask(t *testing.T) {
 	db := connect(t, path)
 	defer db.Close()
 	if _, err := db.Exec(`INSERT INTO tasks (repo_id, issue_id, number, title, body, url, created_at, updated_at)
-		VALUES ('R2', 'I_16', 16, 'Задача 16 другого ТП', '', '', '2026-12-26T10:00:00Z', '2026-12-26T10:00:00Z')`); err != nil {
+		VALUES ('R', 'I_16_again', 16, 'Задача 16 повторно', '', '', '2026-12-26T10:00:00Z', '2026-12-26T10:00:00Z')`); err != nil {
 		t.Fatalf("вставка второй задачи 16: %v", err)
 	}
 	reader := readerOf(path)
@@ -344,7 +400,7 @@ func TestOverviewBreaksTheTiesByNumberAndTask(t *testing.T) {
 		{sort: SortNewest, numbers: []int{18, 16, 16, 15, 17}, taskIDs: []int64{4, 5, 2, 1, 3}},
 		{sort: SortNumber, numbers: []int{15, 16, 16, 17, 18}, taskIDs: []int64{1, 2, 5, 3, 4}},
 	} {
-		overview, err := reader.Overview(context.Background(), Filter{Sort: tc.sort})
+		overview, _, err := reader.Overview(context.Background(), tpScope, Filter{Sort: tc.sort})
 		if err != nil {
 			t.Fatalf("Overview(Sort %q) error = %v", tc.sort, err)
 		}
@@ -371,7 +427,7 @@ func navOf(tasks int, counts map[string]int) Nav {
 }
 
 // TestOverviewCountsTheTasksOfTheNavigation covers the counters of the navigation: «Задачи»
-// counts every task of the database; an item of a stage counts the tasks that open by its
+// counts every task of the project; an item of a stage counts the tasks that open by its
 // link — of its stage, in the milestone of the filter when it names one and in all the
 // milestones otherwise —, so a task without a milestone is not counted under a chosen
 // milestone and an item without tasks keeps the zero. A task on a stage no item names stays in
@@ -382,7 +438,7 @@ func TestOverviewCountsTheTasksOfTheNavigation(t *testing.T) {
 	ctx := context.Background()
 	reader := readerOf(path)
 	plain := navOf(4, map[string]int{Queue: 1, store.StageDeveloping: 1, store.StageWaitingPRCI: 1, store.StageTargetCI: 1})
-	overview, err := reader.Overview(ctx, Filter{})
+	overview, _, err := reader.Overview(ctx, tpScope, Filter{})
 	if err != nil || !reflect.DeepEqual(overview.Nav, plain) {
 		t.Fatalf("Overview() без фильтра = %+v, %v; want счётчики %+v", overview.Nav, err, plain)
 	}
@@ -395,7 +451,7 @@ func TestOverviewCountsTheTasksOfTheNavigation(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
 	}
-	overview, err = reader.Overview(ctx, Filter{})
+	overview, _, err = reader.Overview(ctx, tpScope, Filter{})
 	if err != nil {
 		t.Fatalf("Overview() после смены стадии error = %v", err)
 	}
@@ -415,7 +471,7 @@ func TestOverviewCountsTheTasksOfTheNavigation(t *testing.T) {
 	}
 
 	// Выбрана веха: счётчики стадий считают только её задачи, «Задачи» — все.
-	overview, err = reader.Overview(ctx, Filter{Milestone: "M1"})
+	overview, _, err = reader.Overview(ctx, tpScope, Filter{Milestone: "M1"})
 	if want := navOf(4, map[string]int{store.StageWaitingPRCI: 1, store.StageTargetCI: 1}); err != nil || !reflect.DeepEqual(overview.Nav, want) {
 		t.Errorf("Nav с вехой M1 = %+v, %v; want %+v", overview.Nav, err, want)
 	}
@@ -604,7 +660,7 @@ func TestFormerSchemaIsRefusedUntilTheCoordinatorMigrates(t *testing.T) {
 	_, path := fixedStore(t)
 	stripColumns(t, path)
 	reader := readerOf(path)
-	_, err := reader.Overview(context.Background(), Filter{})
+	_, _, err := reader.Overview(context.Background(), tpScope, Filter{})
 	if !errors.Is(err, store.ErrSchema) || !strings.Contains(err.Error(), "attempts.merge_sha") ||
 		!strings.Contains(err.Error(), "координатор") {
 		t.Errorf("Overview() прежней схемы error = %v; want %v с именем столбца и указанием на координатора", err, store.ErrSchema)
@@ -619,7 +675,7 @@ func TestFormerSchemaIsRefusedUntilTheCoordinatorMigrates(t *testing.T) {
 		t.Fatalf("store.Open() прежней базы error = %v", err)
 	}
 	coordinator.Close()
-	overview, err := reader.Overview(context.Background(), Filter{})
+	overview, _, err := reader.Overview(context.Background(), tpScope, Filter{})
 	if err != nil || len(overview.Tasks) != 4 {
 		t.Errorf("Overview() после миграции = %+v, %v; want четыре задачи", overview.Tasks, err)
 	}
@@ -644,7 +700,7 @@ func TestTheDatabaseBeforeTheVersionsOfTheNoticeIsRefusedUntilTheCoordinatorMigr
 	}
 	db.Close()
 	reader := readerOf(path)
-	_, err := reader.Overview(context.Background(), Filter{})
+	_, _, err := reader.Overview(context.Background(), tpScope, Filter{})
 	if !errors.Is(err, store.ErrSchema) || !strings.Contains(err.Error(), "decisions.defaults_version") ||
 		!strings.Contains(err.Error(), "координатор") {
 		t.Errorf("Overview() прежней схемы error = %v; want %v с именем столбца и указанием на координатора", err,
@@ -673,7 +729,7 @@ func TestSourceReadsOnceTheCoordinatorOpensTheDatabase(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "later")
 	path := filepath.Join(dir, "km.sqlite")
 	reader := readerOf(path)
-	_, err := reader.Overview(context.Background(), Filter{})
+	_, _, err := reader.Overview(context.Background(), tpScope, Filter{})
 	if err == nil || errors.Is(err, store.ErrSchema) || !strings.Contains(err.Error(), "unable to open database file") {
 		t.Errorf("Overview() без базы error = %v; want ошибка открытия", err)
 	}
@@ -686,7 +742,7 @@ func TestSourceReadsOnceTheCoordinatorOpensTheDatabase(t *testing.T) {
 	}
 	fillStore(t, coordinator)
 	coordinator.Close()
-	overview, err := reader.Overview(context.Background(), Filter{})
+	overview, _, err := reader.Overview(context.Background(), tpScope, Filter{})
 	if err != nil || len(overview.Tasks) != 4 || overview.Milestone != "M1" {
 		t.Errorf("Overview() после создания базы = %+v, %v; want обзор с вехой M1", overview.Tasks, err)
 	}

@@ -4,18 +4,34 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
+)
+
+// The projects of the tests: example/tp is the project of the fixed database — the repository R
+// of its tasks —, MinistrBob/kilo-man the second project of the fixture of two projects — the
+// repository R2, the first by name. Their pages of tasks and the page of the tasks without a
+// project have the addresses below.
+const (
+	tpName = "example/tp"
+	kmName = "MinistrBob/kilo-man"
+
+	tpTasks    = "/projects/example/tp/tasks"
+	tpState    = "/projects/example/tp/state.json"
+	kmTasks    = "/projects/MinistrBob/kilo-man/tasks"
+	looseTasks = "/tasks"
 )
 
 // owner is the name of the owner and password the content of the file with the password.
@@ -39,6 +55,23 @@ var refresh = regexp.MustCompile(`<meta http-equiv="refresh" content="(\d+)">`)
 func panelFixture(t *testing.T) (http.Handler, string) {
 	t.Helper()
 	st, path := fixedStore(t)
+	syncInProgress(t, st)
+	return panelOver(t, path), path
+}
+
+// projectsFixture is panelFixture over the database of the two projects with a task without a
+// project.
+func projectsFixture(t *testing.T) (http.Handler, string) {
+	t.Helper()
+	st, path := projectsStore(t)
+	syncInProgress(t, st)
+	return panelOver(t, path), path
+}
+
+// syncInProgress brings the marks of a sync in progress after one successful sync and closes the
+// store: the panel reads the database through its own connection.
+func syncInProgress(t *testing.T, st *store.Store) {
+	t.Helper()
 	ctx := context.Background()
 	for _, mark := range []func(context.Context) error{st.CoordinatorStarted, st.SyncSucceeded, st.SyncStarted} {
 		if err := mark(ctx); err != nil {
@@ -48,11 +81,43 @@ func panelFixture(t *testing.T) (http.Handler, string) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
 	}
+}
+
+// looseFixture is the installation of the mode M1: the fixed database without the registration
+// of its project, so every task is without a project. It returns the handler and the path.
+func looseFixture(t *testing.T) (http.Handler, string) {
+	t.Helper()
+	_, path := fixedStore(t)
+	db := connect(t, path)
+	defer db.Close()
+	if _, err := db.Exec(`DELETE FROM projects`); err != nil {
+		t.Fatalf("снятие регистрации проекта: %v", err)
+	}
+	return panelOver(t, path), path
+}
+
+// emptyFixture returns the handler over a database without a project and without a task.
+func emptyFixture(t *testing.T) http.Handler {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "kilo-man.db"))
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	path := st.Path()
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	return panelOver(t, path)
+}
+
+// panelOver returns the handler over the database at path read through the source.
+func panelOver(t *testing.T, path string) http.Handler {
+	t.Helper()
 	auth, err := NewAuth(owner, writePassword(t, password+"\n"))
 	if err != nil {
 		t.Fatalf("NewAuth() error = %v", err)
 	}
-	return Handler(readerOf(path), auth), path
+	return Handler(readerOf(path), auth)
 }
 
 // stripColumns brings the database back to the former schema: without the columns the
@@ -123,33 +188,177 @@ func assertNoSecrets(t *testing.T, body string) {
 	}
 }
 
+// TestEveryRouteAsksForTheCredentials covers every route of the panel: without the credentials
+// of the owner — and with wrong ones — the answer is 401 with the request of the login and no
+// content; with them the former address of the list answers 308, a project that is not
+// registered — 404, and the rest — 200.
 func TestEveryRouteAsksForTheCredentials(t *testing.T) {
-	handler, _ := panelFixture(t)
-	for _, target := range []string{"/", "/tasks/1", "/state.json", "/tasks/1/state.json", "/assets/panel.css"} {
-		anonymous := get(handler, target)
+	handler, _ := projectsFixture(t)
+	for _, tc := range []struct {
+		target string
+		code   int
+	}{
+		{target: "/", code: http.StatusPermanentRedirect},
+		{target: "/state.json", code: http.StatusPermanentRedirect},
+		{target: tpTasks, code: http.StatusOK},
+		{target: tpState, code: http.StatusOK},
+		{target: looseTasks, code: http.StatusOK},
+		{target: looseTasks + "/state.json", code: http.StatusOK},
+		{target: "/tasks/1", code: http.StatusOK},
+		{target: "/tasks/1/state.json", code: http.StatusOK},
+		{target: "/assets/panel.css", code: http.StatusOK},
+		{target: "/projects/example/unknown/tasks", code: http.StatusNotFound},
+		{target: "/projects/example/unknown/state.json", code: http.StatusNotFound},
+	} {
+		anonymous := get(handler, tc.target)
 		if anonymous.Code != http.StatusUnauthorized ||
 			!strings.Contains(anonymous.Header().Get("WWW-Authenticate"), `Basic realm="kilo-man"`) ||
 			strings.Contains(anonymous.Body.String(), "Задача") {
 			t.Errorf("GET %s без входа = %d, %q; want 401 с запросом входа и без содержимого",
-				target, anonymous.Code, anonymous.Body.String())
+				tc.target, anonymous.Code, anonymous.Body.String())
 		}
 		for _, wrong := range [][2]string{{owner, "wrong"}, {"intruder", password}, {"", ""}} {
-			if got := get(handler, target, wrong[0], wrong[1]); got.Code != http.StatusUnauthorized {
-				t.Errorf("GET %s с %q = %d; want 401", target, wrong, got.Code)
+			if got := get(handler, tc.target, wrong[0], wrong[1]); got.Code != http.StatusUnauthorized {
+				t.Errorf("GET %s с %q = %d; want 401", tc.target, wrong, got.Code)
 			}
 		}
-		if got := get(handler, target, owner, password); got.Code != http.StatusOK {
-			t.Errorf("GET %s с учётными данными = %d, %q; want 200", target, got.Code, got.Body.String())
+		if got := get(handler, tc.target, owner, password); got.Code != tc.code {
+			t.Errorf("GET %s с учётными данными = %d, %q; want %d", tc.target, got.Code, got.Body.String(), tc.code)
+		}
+	}
+}
+
+// TestHomeLeadsToTheFirstProjectByTheName covers the former address of the list on the database
+// of two projects: / answers 308 to the tasks of the first project by name — MinistrBob/kilo-man
+// before example/tp —, keeping the filters and the order of the query, and /state.json — to the
+// model of the same set. The model at the new address is the one of the first project.
+func TestHomeLeadsToTheFirstProjectByTheName(t *testing.T) {
+	handler, _ := projectsFixture(t)
+	for _, tc := range []struct{ target, location string }{
+		{target: "/", location: kmTasks},
+		{target: "/?milestone=M1&stage=queue&sort=number", location: kmTasks + "?milestone=M1&stage=queue&sort=number"},
+		{target: "/state.json", location: "/projects/MinistrBob/kilo-man/state.json"},
+		{target: "/state.json?sort=number", location: "/projects/MinistrBob/kilo-man/state.json?sort=number"},
+	} {
+		got := get(handler, tc.target, owner, password)
+		if got.Code != http.StatusPermanentRedirect || got.Header().Get("Location") != tc.location {
+			t.Errorf("GET %s = %d, Location %q; want 308 на %q", tc.target, got.Code,
+				got.Header().Get("Location"), tc.location)
+		}
+	}
+	followed := get(handler, "/projects/MinistrBob/kilo-man/state.json", owner, password)
+	var overview Overview
+	if followed.Code != http.StatusOK || json.Unmarshal(followed.Body.Bytes(), &overview) != nil ||
+		len(overview.Tasks) != 1 || overview.Tasks[0].Number != 7 || overview.Nav.Tasks != 1 {
+		t.Errorf("модель по адресу перенаправления = %d, %s; want обзор первого проекта с его задачей 7",
+			followed.Code, followed.Body.String())
+	}
+}
+
+// TestHomeLeadsToTheTasksWithoutAProjectOrSaysNoProjectIsRegistered covers the former address of
+// the list without a registered project. When there are tasks without a project — the
+// installation of the mode M1 —, / answers 308 to /tasks and /state.json to /tasks/state.json
+// with the parameters kept, and the tree shows «Без проекта» with «Задачи» counting every task
+// and «Настройки» of the program alone. When there is neither a project nor a task, / shows the
+// page «Проекты не зарегистрированы» in the layout — with the text about the command connect and
+// the link «Добавить новый проект», without an item of the tree marked —, and /state.json is 404.
+func TestHomeLeadsToTheTasksWithoutAProjectOrSaysNoProjectIsRegistered(t *testing.T) {
+	handler, _ := looseFixture(t)
+	for _, tc := range []struct{ target, location string }{
+		{target: "/", location: looseTasks},
+		{target: "/?milestone=M1&stage=queue&sort=number", location: looseTasks + "?milestone=M1&stage=queue&sort=number"},
+		{target: "/state.json", location: looseTasks + "/state.json"},
+	} {
+		got := get(handler, tc.target, owner, password)
+		if got.Code != http.StatusPermanentRedirect || got.Header().Get("Location") != tc.location {
+			t.Errorf("GET %s = %d, Location %q; want 308 на %q", tc.target, got.Code,
+				got.Header().Get("Location"), tc.location)
+		}
+	}
+	body := get(handler, looseTasks, owner, password).Body.String()
+	nav := between(t, body, `<nav aria-label="Навигация">`, `</nav>`)
+	for _, want := range []string{`<span class="name">Без проекта</span>`,
+		`<li><a href="/tasks" aria-current="page">Задачи<span class="count">4</span></a></li>`,
+		`<li><a href="/settings">Настройки</a></li>`} {
+		if !strings.Contains(nav, want) {
+			t.Errorf("дерево без проектов не содержит %q:\n%s", want, nav)
+		}
+	}
+	if strings.Count(nav, `<span class="name">`) != 1 || strings.Contains(nav, tpName) {
+		t.Errorf("дерево без проектов содержит пункт проекта:\n%s", nav)
+	}
+	if line := firstLine(between(t, body, "<main>", "</main>")); line != "<h1>Задачи без проекта</h1>" {
+		t.Errorf("первая строка рабочей области %q; want <h1>Задачи без проекта</h1>", line)
+	}
+
+	empty := emptyFixture(t)
+	page := get(empty, "/", owner, password)
+	pageBody := page.Body.String()
+	if page.Code != http.StatusOK || !strings.HasPrefix(page.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("GET / без проектов и задач = %d, %q; want 200 text/html", page.Code, page.Header().Get("Content-Type"))
+	}
+	for _, want := range []string{"<title>kilo-man — проекты не зарегистрированы</title>",
+		"<h1>Проекты не зарегистрированы</h1>", "<code>kilo-man connect --db … --policy …</code>",
+		`<a href="/projects/new">Добавить новый проект</a>`,
+		`<link rel="stylesheet" href="/assets/panel.css">`} {
+		if !strings.Contains(pageBody, want) {
+			t.Errorf("страница «Проекты не зарегистрированы» не содержит %q:\n%s", want, pageBody)
+		}
+	}
+	// Дерево — только «Настройки» программы: пунктов проектов и «Без проекта» нет, открытого пункта нет.
+	emptyNav := between(t, pageBody, `<nav aria-label="Навигация">`, `</nav>`)
+	if strings.TrimLeft(emptyNav, "\n") != "<ul>\n<li><a href=\"/settings\">Настройки</a></li>\n</ul>\n" {
+		t.Errorf("дерево без проектов и задач = %q; want только «Настройки» программы", emptyNav)
+	}
+	if got := opened(t, pageBody); got != 0 {
+		t.Errorf("открытых пунктов навигации на странице «Проекты не зарегистрированы» = %d; want ни одного", got)
+	}
+	if seconds := refresh.FindStringSubmatch(pageBody); seconds == nil {
+		t.Errorf("на странице «Проекты не зарегистрированы» нет автообновления")
+	}
+	if line := firstLine(between(t, pageBody, "<main>", "</main>")); line != "<h1>Проекты не зарегистрированы</h1>" {
+		t.Errorf("первая строка рабочей области %q; want заголовок страницы", line)
+	}
+	if strings.Contains(pageBody, `aria-label="Хлебные крошки"`) {
+		t.Errorf("страница «Проекты не зарегистрированы» содержит хлебные крошки; want корневая страница")
+	}
+	if got := get(empty, "/state.json", owner, password); got.Code != http.StatusNotFound ||
+		!strings.Contains(got.Body.String(), "Проект отсутствует") {
+		t.Errorf("GET /state.json без проектов и задач = %d, %q; want 404 «Проект отсутствует»", got.Code, got.Body.String())
+	}
+}
+
+// TestTheProjectOfTheAddressIsFoundIgnoringTheCase covers the project in the address: the name
+// owner/name is looked up as the name of a repository of GitHub — ignoring the case —, and the
+// links of the page are built by the name as the database spells it. A project that is not
+// registered is 404 with the text, as a task that does not exist is.
+func TestTheProjectOfTheAddressIsFoundIgnoringTheCase(t *testing.T) {
+	handler, _ := panelFixture(t)
+	page := get(handler, "/projects/Example/TP/tasks", owner, password)
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "<h1>Задачи — example/tp</h1>") ||
+		!strings.Contains(page.Body.String(), `href="/projects/example/tp/tasks?sort=number"`) {
+		t.Errorf("GET /projects/Example/TP/tasks = %d; want 200 со страницей проекта example/tp и его адресом в ссылках:\n%s",
+			page.Code, page.Body.String())
+	}
+	if got := get(handler, "/projects/EXAMPLE/tp/state.json", owner, password); got.Code != http.StatusOK ||
+		!strings.HasPrefix(got.Header().Get("Content-Type"), "application/json") {
+		t.Errorf("GET /projects/EXAMPLE/tp/state.json = %d, %q; want 200 application/json", got.Code, got.Header().Get("Content-Type"))
+	}
+	for _, target := range []string{"/projects/example/unknown/tasks", "/projects/example/unknown/state.json"} {
+		got := get(handler, target, owner, password)
+		if got.Code != http.StatusNotFound || !strings.Contains(got.Body.String(), "Проект не зарегистрирован") ||
+			strings.Contains(got.Body.String(), "<!DOCTYPE") {
+			t.Errorf("GET %s = %d, %q; want 404 «Проект не зарегистрирован» текстом", target, got.Code, got.Body.String())
 		}
 	}
 }
 
 func TestListPageShowsTheOverviewAndReloadsItself(t *testing.T) {
 	handler, _ := panelFixture(t)
-	got := get(handler, "/", owner, password)
+	got := get(handler, tpTasks, owner, password)
 	body := got.Body.String()
 	if got.Code != http.StatusOK || !strings.HasPrefix(got.Header().Get("Content-Type"), "text/html") {
-		t.Fatalf("GET / = %d, %q; want 200 text/html", got.Code, got.Header().Get("Content-Type"))
+		t.Fatalf("GET %s = %d, %q; want 200 text/html", tpTasks, got.Code, got.Header().Get("Content-Type"))
 	}
 	for _, want := range []string{
 		"Идёт сверка с GitHub", "Последняя успешная сверка с GitHub",
@@ -157,7 +366,7 @@ func TestListPageShowsTheOverviewAndReloadsItself(t *testing.T) {
 		"Активная веха: <strong>M1</strong>", "занято 2 из 3, свободно 1",
 		"Текущие запуски", "reviewer", "#15 Задача 15 &lt;script&gt;alert(1)&lt;/script&gt;",
 		"Ожидание CI в PR", "Ожидание CI в целевой ветке", `<a href="https://github.com/example/tp/pull/35" target="_blank" rel="noopener noreferrer">#35</a>`,
-		"#18 Подключена, но не выдана", `href="/?milestone=M1"`, `href="/?stage=target-ci"`, `href="/?stage=queue"`,
+		"#18 Подключена, но не выдана", `href="` + tpTasks + `?milestone=M1"`, `href="` + tpTasks + `?stage=target-ci"`, `href="` + tpTasks + `?stage=queue"`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("список не содержит %q:\n%s", want, body)
@@ -171,9 +380,9 @@ func TestListPageShowsTheOverviewAndReloadsItself(t *testing.T) {
 	if interval, _ := strconv.Atoi(seconds[1]); interval <= 0 || interval > 30 {
 		t.Errorf("автообновление списка через %d с; want не реже чем через 30 с", interval)
 	}
-	if got := get(handler, "/state.json", owner, password); got.Code != http.StatusOK ||
+	if got := get(handler, tpState, owner, password); got.Code != http.StatusOK ||
 		!strings.Contains(got.Header().Get("Content-Type"), "application/json") {
-		t.Errorf("GET /state.json = %d, %q; want 200 application/json", got.Code, got.Header().Get("Content-Type"))
+		t.Errorf("GET %s = %d, %q; want 200 application/json", tpState, got.Code, got.Header().Get("Content-Type"))
 	} else {
 		var overview Overview
 		if err := json.Unmarshal(got.Body.Bytes(), &overview); err != nil {
@@ -194,11 +403,11 @@ func TestListPageFiltersByMilestoneAndStage(t *testing.T) {
 		shown  []string
 		hidden []string
 	}{
-		{target: "/?stage=target-ci", shown: []string{`pull/36" target="_blank" rel="noopener noreferrer">#36`}, hidden: []string{`pull/35" target="_blank" rel="noopener noreferrer">#35`, "#17", "#18"}},
-		{target: "/?milestone=M1", shown: []string{`pull/35" target="_blank" rel="noopener noreferrer">#35`, `pull/36" target="_blank" rel="noopener noreferrer">#36`}, hidden: []string{"#17", "#18"}},
-		{target: "/?milestone=M1&stage=waiting-pr-ci", shown: []string{`pull/35" target="_blank" rel="noopener noreferrer">#35`, `href="/?milestone=M1&amp;stage=target-ci"`}, hidden: []string{`pull/36" target="_blank" rel="noopener noreferrer">#36`, "#17", "#18"}},
-		{target: "/?stage=queue", shown: []string{"#18 Подключена, но не выдана"}, hidden: []string{`pull/35" target="_blank" rel="noopener noreferrer">#35`, `pull/36" target="_blank" rel="noopener noreferrer">#36`, "#17"}},
-		{target: "/?stage=developing", shown: []string{"#17 Задача 17"}, hidden: []string{`pull/35" target="_blank" rel="noopener noreferrer">#35`, `pull/36" target="_blank" rel="noopener noreferrer">#36`, "#18"}},
+		{target: tpTasks + "?stage=target-ci", shown: []string{`pull/36" target="_blank" rel="noopener noreferrer">#36`}, hidden: []string{`pull/35" target="_blank" rel="noopener noreferrer">#35`, "#17", "#18"}},
+		{target: tpTasks + "?milestone=M1", shown: []string{`pull/35" target="_blank" rel="noopener noreferrer">#35`, `pull/36" target="_blank" rel="noopener noreferrer">#36`}, hidden: []string{"#17", "#18"}},
+		{target: tpTasks + "?milestone=M1&stage=waiting-pr-ci", shown: []string{`pull/35" target="_blank" rel="noopener noreferrer">#35`, `href="` + tpTasks + `?milestone=M1&amp;stage=target-ci"`}, hidden: []string{`pull/36" target="_blank" rel="noopener noreferrer">#36`, "#17", "#18"}},
+		{target: tpTasks + "?stage=queue", shown: []string{"#18 Подключена, но не выдана"}, hidden: []string{`pull/35" target="_blank" rel="noopener noreferrer">#35`, `pull/36" target="_blank" rel="noopener noreferrer">#36`, "#17"}},
+		{target: tpTasks + "?stage=developing", shown: []string{"#17 Задача 17"}, hidden: []string{`pull/35" target="_blank" rel="noopener noreferrer">#35`, `pull/36" target="_blank" rel="noopener noreferrer">#36`, "#18"}},
 	} {
 		got := get(handler, tc.target, owner, password)
 		body := got.Body.String()
@@ -235,11 +444,24 @@ func listed(t *testing.T, body string) []int {
 	return numbers
 }
 
+// linked returns the identifier of the task the link of the list with the label leads to.
+func linked(t *testing.T, body, label string) int64 {
+	t.Helper()
+	found := regexp.MustCompile(`<a href="/tasks/(\d+)">` + regexp.QuoteMeta(label) + `</a>`).FindStringSubmatch(body)
+	if found == nil {
+		t.Fatalf("страница не содержит ссылки на задачу %q:\n%s", label, body)
+	}
+	id, _ := strconv.ParseInt(found[1], 10, 64)
+	return id
+}
+
 // TestListPageSwitchesTheOrderOfTheTasks covers the switch of the order over the table: by
 // default — and with an unknown or empty sort — the rows go by the time of appearance, the
 // newest first, and «По номеру» leads to the order by the number of the issue with the filters
-// kept; there «Сначала новые» leads back. Under the order by number the items of the
-// navigation and the filters carry it and keep the other filter; «Задачи» resets everything.
+// kept; there «Сначала новые» leads back. The switch and the links of the filters stand on the
+// address of the project and carry the order, keeping the other filter; the item «Задачи» of
+// the project leads to the list without filters and order and is the open one on every page
+// of the list.
 func TestListPageSwitchesTheOrderOfTheTasks(t *testing.T) {
 	handler, path := panelFixture(t)
 	retime(t, path, appeared)
@@ -249,11 +471,11 @@ func TestListPageSwitchesTheOrderOfTheTasks(t *testing.T) {
 		other  string
 		want   []int
 	}{
-		{target: "/", link: `<a href="/?sort=number">По номеру</a>`, other: "Сначала новые", want: []int{16, 18, 17, 15}},
-		{target: "/?sort=number", link: `<a href="/">Сначала новые</a>`, other: "По номеру", want: []int{15, 16, 17, 18}},
-		{target: "/?sort=other", link: `<a href="/?sort=number">По номеру</a>`, other: "Сначала новые", want: []int{16, 18, 17, 15}},
-		{target: "/?sort=", link: `<a href="/?sort=number">По номеру</a>`, other: "Сначала новые", want: []int{16, 18, 17, 15}},
-		{target: "/?milestone=M1&stage=queue", link: `<a href="/?milestone=M1&amp;stage=queue&amp;sort=number">По номеру</a>`,
+		{target: tpTasks, link: `<a href="` + tpTasks + `?sort=number">По номеру</a>`, other: "Сначала новые", want: []int{16, 18, 17, 15}},
+		{target: tpTasks + "?sort=number", link: `<a href="` + tpTasks + `">Сначала новые</a>`, other: "По номеру", want: []int{15, 16, 17, 18}},
+		{target: tpTasks + "?sort=other", link: `<a href="` + tpTasks + `?sort=number">По номеру</a>`, other: "Сначала новые", want: []int{16, 18, 17, 15}},
+		{target: tpTasks + "?sort=", link: `<a href="` + tpTasks + `?sort=number">По номеру</a>`, other: "Сначала новые", want: []int{16, 18, 17, 15}},
+		{target: tpTasks + "?milestone=M1&stage=queue", link: `<a href="` + tpTasks + `?milestone=M1&amp;stage=queue&amp;sort=number">По номеру</a>`,
 			other: "Сначала новые", want: nil},
 	} {
 		got := get(handler, tc.target, owner, password)
@@ -274,45 +496,54 @@ func TestListPageSwitchesTheOrderOfTheTasks(t *testing.T) {
 		}
 	}
 
-	// Порядок «По номеру» несут переключатель, пункты навигации и связки фильтров, сохраняя
-	// другой фильтр; «Задачи» сбрасывает фильтры и порядок.
-	byNumber := get(handler, "/?milestone=M1&sort=number", owner, password).Body.String()
+	// Порядок «По номеру» несут переключатель и связки фильтров, сохраняя другой фильтр.
+	byNumber := get(handler, tpTasks+"?milestone=M1&sort=number", owner, password).Body.String()
 	for _, want := range []string{
-		`<a href="/?milestone=M1">Сначала новые</a>`,
-		`href="/?sort=number">Все вехи</a>`, `href="/?milestone=M1&amp;sort=number" class="active">Все стадии</a>`,
-		`href="/?milestone=M1&amp;stage=queue&amp;sort=number">`,
+		`<a href="` + tpTasks + `?milestone=M1">Сначала новые</a>`,
+		`href="` + tpTasks + `?sort=number">Все вехи</a>`, `href="` + tpTasks + `?milestone=M1&amp;sort=number" class="active">Все стадии</a>`,
+		`href="` + tpTasks + `?milestone=M1&amp;stage=queue&amp;sort=number">`,
 	} {
 		if !strings.Contains(byNumber, want) {
 			t.Errorf("список по номеру не содержит %q", want)
 		}
 	}
-	if active, hasCount, href := navItemLabelled(t, byNumber, "M1"); !active || hasCount || href != "/?milestone=M1&amp;sort=number" {
-		t.Errorf("пункт вехи M1 по номеру: открыт %v, счётчик есть %v, адрес %q; want открыт с порядком", active, hasCount, href)
-	}
-	if active, hasCount, count := navItem(t, byNumber, "/"); active || !hasCount || count != "4" {
-		t.Errorf("пункт «Задачи» по номеру: открыт %v, счётчик %q (есть %v); want закрыт со счётчиком 4", active, count, hasCount)
-	}
 
-	// По умолчанию ни один пункт навигации и ни одна связка порядка не несут; переключатель
-	// предлагает порядок по номеру и сохраняет веху.
-	newest := get(handler, "/?milestone=M1", owner, password).Body.String()
+	// По умолчанию ни одна связка порядка не несёт; переключатель предлагает порядок по номеру
+	// и сохраняет веху.
+	newest := get(handler, tpTasks+"?milestone=M1", owner, password).Body.String()
 	for _, want := range []string{
-		`<a href="/?milestone=M1&amp;sort=number">По номеру</a>`,
-		`href="/?milestone=M1&amp;stage=queue">`, `href="/">Все вехи</a>`, `href="/?milestone=M1" class="active">Все стадии</a>`,
+		`<a href="` + tpTasks + `?milestone=M1&amp;sort=number">По номеру</a>`,
+		`href="` + tpTasks + `?milestone=M1&amp;stage=queue">`, `href="` + tpTasks + `">Все вехи</a>`, `href="` + tpTasks + `?milestone=M1" class="active">Все стадии</a>`,
 	} {
 		if !strings.Contains(newest, want) {
 			t.Errorf("список по умолчанию не содержит %q", want)
 		}
 	}
-	if active, hasCount, href := navItemLabelled(t, newest, "M1"); !active || hasCount || href != "/?milestone=M1" {
-		t.Errorf("пункт вехи M1 по умолчанию: открыт %v, счётчик есть %v, адрес %q; want открыт без порядка", active, hasCount, href)
+
+	// Пункт «Задачи» проекта не несёт ни фильтров, ни порядка, отмечен на каждой странице
+	// списка и считает все задачи проекта; стадий и вех в навигации больше нет — они остались
+	// фильтрами рабочей области.
+	for _, page := range []string{byNumber, newest} {
+		nav := between(t, page, `<nav aria-label="Навигация">`, `</nav>`)
+		if active, hasCount, count := navItem(t, page, tpTasks); !active || !hasCount || count != "4" {
+			t.Errorf("пункт «Задачи» проекта: открыт %v, счётчик %q (есть %v); want открыт со счётчиком 4", active, count, hasCount)
+		}
+		for _, unwanted := range []string{"stage=", "milestone=", "Очередь", "Выполнение", "M1"} {
+			if strings.Contains(nav, unwanted) {
+				t.Errorf("навигация содержит %q; want без пунктов стадий и вех", unwanted)
+			}
+		}
+		if got := opened(t, page); got != 1 {
+			t.Errorf("открытых пунктов навигации на странице списка = %d; want один", got)
+		}
 	}
 }
 
 // TestStateJSONOrdersTheTasksLikeThePage covers the model of the overview: the parameter sort is
 // read by the same filterOf as the page — Sort is newest without the parameter and with an
 // unknown or empty value, number with sort=number —, the tasks go in the order of the list,
-// and every element carries the time of its appearance.
+// and every element carries the time of its appearance. The model of the tasks without a
+// project reads the parameter at its own address the same way.
 func TestStateJSONOrdersTheTasksLikeThePage(t *testing.T) {
 	handler, path := panelFixture(t)
 	retime(t, path, appeared)
@@ -321,10 +552,11 @@ func TestStateJSONOrdersTheTasksLikeThePage(t *testing.T) {
 		sort   string
 		want   []int
 	}{
-		{target: "/state.json", sort: SortNewest, want: []int{16, 18, 17, 15}},
-		{target: "/state.json?sort=number", sort: SortNumber, want: []int{15, 16, 17, 18}},
-		{target: "/state.json?sort=other", sort: SortNewest, want: []int{16, 18, 17, 15}},
-		{target: "/state.json?sort=", sort: SortNewest, want: []int{16, 18, 17, 15}},
+		{target: tpState, sort: SortNewest, want: []int{16, 18, 17, 15}},
+		{target: tpState + "?sort=number", sort: SortNumber, want: []int{15, 16, 17, 18}},
+		{target: tpState + "?sort=other", sort: SortNewest, want: []int{16, 18, 17, 15}},
+		{target: tpState + "?sort=", sort: SortNewest, want: []int{16, 18, 17, 15}},
+		{target: looseTasks + "/state.json?sort=number", sort: SortNumber, want: nil},
 	} {
 		got := get(handler, tc.target, owner, password)
 		var overview Overview
@@ -349,7 +581,7 @@ func TestStateJSONOrdersTheTasksLikeThePage(t *testing.T) {
 		}
 	}
 	// Поле времени появления в элементе tasks названо по полю Go, как прочие поля модели.
-	if body := get(handler, "/state.json", owner, password).Body.String(); !strings.Contains(body,
+	if body := get(handler, tpState, owner, password).Body.String(); !strings.Contains(body,
 		`"CreatedAt":"2026-12-26T10:05:00Z"`) {
 		t.Errorf("state.json не несёт CreatedAt у элемента tasks:\n%s", body)
 	}
@@ -373,7 +605,8 @@ func TestSortParameterIsReadByTheListAlone(t *testing.T) {
 }
 
 // A time of appearance that does not parse is an error of reading the database: 503 with the
-// cause, as every error of reading is, whichever order is asked for.
+// cause, as every error of reading is, whichever order is asked for — on every address that
+// reads the tasks, the former address of the list included.
 func TestUnreadableTimeOfAppearanceIs503WithTheCause(t *testing.T) {
 	handler, path := panelFixture(t)
 	db := connect(t, path)
@@ -381,13 +614,194 @@ func TestUnreadableTimeOfAppearanceIs503WithTheCause(t *testing.T) {
 	if _, err := db.Exec(`UPDATE tasks SET created_at = 'не время' WHERE number = 15`); err != nil {
 		t.Fatalf("created_at задачи 15: %v", err)
 	}
-	for _, target := range []string{"/", "/?sort=number", "/state.json"} {
+	for _, target := range []string{"/", "/?sort=number", "/state.json", tpTasks, looseTasks, tpState} {
 		got := get(handler, target, owner, password)
 		body := got.Body.String()
 		if got.Code != http.StatusServiceUnavailable || !strings.Contains(body, "База недоступна") ||
 			!strings.Contains(body, "чтение задач") || strings.Contains(body, "<!DOCTYPE") {
 			t.Errorf("GET %s с неразбираемым временем = %d, %q; want 503 с причиной", target, got.Code, body)
 		}
+	}
+}
+
+// TestTheProjectsAreKeptApartOnTheirPages covers the fixture of two projects — a task with the
+// number 7 in each — and a task without a project: the overview of a project holds its tasks,
+// its milestones and its runs alone, the page of a project shows neither the task of the other
+// project nor the task without a project, and /tasks shows the tasks without a project alone.
+// The sync with GitHub and the slots are those of the installation on every page. The panel
+// shows a project whatever its policy is: the paths of the policies of the fixture name no file.
+func TestTheProjectsAreKeptApartOnTheirPages(t *testing.T) {
+	handler, path := projectsFixture(t)
+	first := get(handler, kmTasks, owner, password).Body.String()
+	for _, want := range []string{"<h1>Задачи — MinistrBob/kilo-man</h1>", "#7 " + km7Title,
+		"Активная веха: <strong>M2</strong>", "developer", "занято 3 из 3, свободно 0",
+		"Последняя успешная сверка с GitHub"} {
+		if !strings.Contains(first, want) {
+			t.Errorf("страница первого проекта не содержит %q:\n%s", want, first)
+		}
+	}
+	for _, unwanted := range []string{"#7 " + tp7Title, "#7 " + loose7Title, "M1", "reviewer", "Задача 15"} {
+		if strings.Contains(first, unwanted) {
+			t.Errorf("страница первого проекта содержит %q:\n%s", unwanted, first)
+		}
+	}
+	second := get(handler, tpTasks, owner, password).Body.String()
+	for _, want := range []string{"<h1>Задачи — example/tp</h1>", "#7 " + tp7Title, "#15 Задача 15", "#16 Задача 16",
+		"#17 Задача 17", "#18 Подключена, но не выдана", "Активная веха: <strong>M1</strong>", "reviewer",
+		"занято 3 из 3, свободно 0"} {
+		if !strings.Contains(second, want) {
+			t.Errorf("страница второго проекта не содержит %q:\n%s", want, second)
+		}
+	}
+	for _, unwanted := range []string{"#7 " + km7Title, "#7 " + loose7Title, "M2", "developer"} {
+		if strings.Contains(second, unwanted) {
+			t.Errorf("страница второго проекта содержит %q:\n%s", unwanted, second)
+		}
+	}
+	loose := get(handler, looseTasks, owner, password).Body.String()
+	for _, want := range []string{"<h1>Задачи без проекта</h1>", "#7 " + loose7Title, "Активная веха: <strong>не названа</strong>",
+		"Роли не запущены.", "занято 3 из 3, свободно 0"} {
+		if !strings.Contains(loose, want) {
+			t.Errorf("страница задач без проекта не содержит %q:\n%s", want, loose)
+		}
+	}
+	for _, unwanted := range []string{"#7 " + km7Title, "#7 " + tp7Title, "#15", "#16", "#17", "#18", "M1", "M2"} {
+		if strings.Contains(loose, unwanted) {
+			t.Errorf("страница задач без проекта содержит %q:\n%s", unwanted, loose)
+		}
+	}
+	assertNoSecrets(t, first+second+loose)
+
+	// Модель чтения отбирает те же строки: обзор проекта — только его задачи, вехи и запуски;
+	// дерево считает задачи каждого проекта и задачи без проекта.
+	reader := readerOf(path)
+	ctx := context.Background()
+	km, tree, err := reader.Overview(ctx, Scope{Project: kmName}, Filter{})
+	if err != nil || !reflect.DeepEqual(issueNumbers(km.Tasks), []int{7}) || km.Milestone != "M2" ||
+		!reflect.DeepEqual(km.Milestones, []string{"M2"}) || len(km.Runs) != 1 || km.Runs[0].Role != "developer" ||
+		km.Runs[0].Number != 7 || km.Nav.Tasks != 1 || tree.Project != kmName {
+		t.Errorf("обзор %s = %+v, дерево %+v, %v; want задача 7, веха M2 и запуск developer одни", kmName, km, tree, err)
+	}
+	if !reflect.DeepEqual(tree, Tree{Projects: []Project{{Name: kmName, RepoID: "R2", Tasks: 1},
+		{Name: tpName, RepoID: "R", Tasks: 5}}, Loose: 1, Project: kmName}) {
+		t.Errorf("дерево = %+v; want два проекта по имени с их задачами и одна задача без проекта", tree)
+	}
+	tp, _, err := reader.Overview(ctx, Scope{Project: tpName}, Filter{})
+	if err != nil || !reflect.DeepEqual(issueNumbers(tp.Tasks), []int{7, 18, 17, 16, 15}) ||
+		!reflect.DeepEqual(tp.Milestones, []string{"M1"}) || len(tp.Runs) != 1 || tp.Runs[0].Role != "reviewer" ||
+		tp.Nav.Tasks != 5 {
+		t.Errorf("обзор %s: задачи %v, вехи %q, запуски %+v, %v; want пять задач, веха M1 и запуск reviewer", tpName,
+			issueNumbers(tp.Tasks), tp.Milestones, tp.Runs, err)
+	}
+	without, tree, err := reader.Overview(ctx, Scope{}, Filter{})
+	if err != nil || !reflect.DeepEqual(issueNumbers(without.Tasks), []int{7}) || len(without.Milestones) != 0 ||
+		len(without.Runs) != 0 || without.Nav.Tasks != 1 || tree.Project != "" {
+		t.Errorf("обзор задач без проекта: задачи %v, вехи %q, запуски %+v, проект %q, %v; want одна задача без вехи и запусков",
+			issueNumbers(without.Tasks), without.Milestones, without.Runs, tree.Project, err)
+	}
+	if _, _, err := reader.Overview(ctx, Scope{Project: "example/unknown"}, Filter{}); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("Обзор незарегистрированного проекта error = %v; want %v", err, store.ErrNotFound)
+	}
+}
+
+// TestTheCardLeadsToTheTasksOfItsSetByTheBreadcrumbs covers the card of a task of a project and
+// of a task without a project: the breadcrumbs name the project of the task and lead to its
+// tasks; the card of a task without a project starts with the name of the page of these tasks.
+func TestTheCardLeadsToTheTasksOfItsSetByTheBreadcrumbs(t *testing.T) {
+	handler, _ := projectsFixture(t)
+	list := get(handler, kmTasks, owner, password).Body.String() + get(handler, looseTasks, owner, password).Body.String()
+	for _, tc := range []struct{ task, crumb string }{
+		{task: "#7 " + km7Title, crumb: `<a href="` + kmTasks + `">MinistrBob/kilo-man</a> › <span class="current">#7 ` + km7Title},
+		{task: "#7 " + loose7Title, crumb: `<a href="/tasks">Задачи без проекта</a> › <span class="current">#7 ` + loose7Title},
+	} {
+		page := get(handler, "/tasks/"+strconv.FormatInt(linked(t, list, tc.task), 10), owner, password)
+		if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), tc.crumb) {
+			t.Errorf("карточка %s = %d; want крошки %q:\n%s", tc.task, page.Code, tc.crumb, page.Body.String())
+		}
+	}
+	card := get(handler, "/tasks/1", owner, password).Body.String()
+	if !strings.Contains(card, `<a href="`+tpTasks+`">example/tp</a> › <span class="current">#15 Задача 15`) {
+		t.Errorf("карточка задачи проекта не содержит крошек с именем проекта и ссылкой на его задачи:\n%s", card)
+	}
+}
+
+// TestNavigationIsTheTreeOfTheProjectsAndCountsTheirTasks covers the tree of the navigation on
+// the fixture of two projects with a task without a project: the caption «Проекты»; the names of
+// the projects as texts — not links — with the items «Задачи», counting every task of the
+// project, and «Настройки»; the item «Без проекта» with «Задачи» alone; «Настройки» of the
+// program as the last item. The stages and the milestones left the tree for the filters of the
+// working area. Exactly one item is marked as the open page on every page of the tree — «Задачи»
+// of the project on its page and on the card of its task, «Задачи» of «Без проекта» on /tasks
+// and on the card of a task without a project —, whatever the filters of the page are.
+func TestNavigationIsTheTreeOfTheProjectsAndCountsTheirTasks(t *testing.T) {
+	handler, _ := projectsFixture(t)
+	body := get(handler, tpTasks, owner, password).Body.String()
+	nav := between(t, body, `<nav aria-label="Навигация">`, `</nav>`)
+	for _, want := range []string{
+		`<p class="nav-caption">Проекты</p>`,
+		`<li><span class="name">` + kmName + `</span>`,
+		`<li><a href="` + kmTasks + `">Задачи<span class="count">1</span></a></li>`,
+		`<li><a href="/projects/MinistrBob/kilo-man/settings">Настройки</a></li>`,
+		`<li><span class="name">` + tpName + `</span>`,
+		`<li><a href="` + tpTasks + `" aria-current="page">Задачи<span class="count">5</span></a></li>`,
+		`<li><a href="/projects/example/tp/settings">Настройки</a></li>`,
+		`<li><span class="name">Без проекта</span>`,
+		`<li><a href="/tasks">Задачи<span class="count">1</span></a></li>`,
+	} {
+		if !strings.Contains(nav, want) {
+			t.Errorf("дерево навигации не содержит %q:\n%s", want, nav)
+		}
+	}
+	// Вложенные списки: список проектов, у каждого проекта и у «Без проекта» — свой список
+	// подпунктов, и список с последним пунктом — «Настройки» программы. У «Без проекта» один
+	// подпункт, настроек у него нет.
+	if got := strings.Count(nav, "<ul>"); got != 5 || strings.Count(nav, "</ul>") != 5 || strings.Count(nav, "<li") != 9 {
+		t.Errorf("в дереве списков %d и пунктов %d; want пять списков и девять пунктов:\n%s", got, strings.Count(nav, "<li"), nav)
+	}
+	if !strings.HasSuffix(nav, `</ul>`+"\n"+`<ul>`+"\n"+`<li><a href="/settings">Настройки</a></li>`+"\n</ul>"+"\n") {
+		t.Errorf("дерево не заканчивается пунктом «Настройки» программы:\n%s", nav)
+	}
+	for _, unwanted := range []string{"Стадии", "Вехи", "/?stage=", "/?milestone=", `<a href="/projects/` + kmName + `"`,
+		`<a href="/projects/` + tpName + `"`, `<a href="/tasks/settings">`} {
+		if strings.Contains(nav, unwanted) {
+			t.Errorf("дерево навигации содержит %q", unwanted)
+		}
+	}
+
+	list := get(handler, kmTasks, owner, password).Body.String() + get(handler, looseTasks, owner, password).Body.String()
+	kmID, looseID := linked(t, list, "#7 "+km7Title), linked(t, list, "#7 "+loose7Title)
+	for _, tc := range []struct {
+		target string
+		open   string
+		count  string
+	}{
+		{target: tpTasks, open: tpTasks, count: "5"},
+		{target: tpTasks + "?milestone=M1&stage=queue&sort=number", open: tpTasks, count: "5"},
+		{target: "/tasks/1", open: tpTasks, count: "5"},
+		{target: kmTasks, open: kmTasks, count: "1"},
+		{target: kmTasks + "?sort=number", open: kmTasks, count: "1"},
+		{target: "/tasks/" + strconv.FormatInt(kmID, 10), open: kmTasks, count: "1"},
+		{target: looseTasks, open: looseTasks, count: "1"},
+		{target: looseTasks + "?stage=queue", open: looseTasks, count: "1"},
+		{target: "/tasks/" + strconv.FormatInt(looseID, 10), open: looseTasks, count: "1"},
+	} {
+		page := get(handler, tc.target, owner, password).Body.String()
+		active, hasCount, count := navItem(t, page, tc.open)
+		if !active || !hasCount || count != tc.count {
+			t.Errorf("пункт %s на %s: открыт %v, счётчик %q (есть %v); want открыт со счётчиком %s", tc.open, tc.target,
+				active, count, hasCount, tc.count)
+		}
+		if got := opened(t, page); got != 1 {
+			t.Errorf("открытых пунктов навигации на %s = %d; want один", tc.target, got)
+		}
+	}
+
+	// Название программы ушло из панели навигации в верхнее меню своей записи: на базе одного
+	// проекта в навигации нет строки «kilo-man».
+	single, _ := panelFixture(t)
+	nav = between(t, get(single, tpTasks, owner, password).Body.String(), `<nav aria-label="Навигация">`, `</nav>`)
+	if strings.Contains(nav, "kilo-man") || strings.Contains(nav, "Без проекта") {
+		t.Errorf("навигация на базе одного проекта содержит название программы или «Без проекта»:\n%s", nav)
 	}
 }
 
@@ -399,7 +813,7 @@ func TestCardPageShowsTheTaskWithItsHistory(t *testing.T) {
 		t.Fatalf("GET /tasks/1 = %d; want 200 text/html:\n%s", got.Code, body)
 	}
 	for _, want := range []string{
-		`<nav aria-label="Хлебные крошки">`, `<a href="/">Задачи</a> › <span class="current">#15 Задача 15`,
+		`<nav aria-label="Хлебные крошки">`, `<a href="` + tpTasks + `">example/tp</a> › <span class="current">#15 Задача 15`,
 		"Задача #15: Задача 15 &lt;script&gt;alert(1)&lt;/script&gt;",
 		`href="https://github.com/example/tp/issues/15"`,
 		"Идёт сверка с GitHub", "Ожидание CI в PR", "последняя известная", "последний известный",
@@ -467,7 +881,7 @@ func TestUnknownTaskIsNotFoundAndAbsentStorageIsUnavailable(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	for _, target := range []string{"/", "/tasks/1", "/state.json"} {
+	for _, target := range []string{"/", "/tasks/1", "/state.json", tpTasks, looseTasks} {
 		got := get(handler, target, owner, password)
 		body := got.Body.String()
 		if got.Code != http.StatusServiceUnavailable || !strings.Contains(body, "База недоступна") ||
@@ -486,11 +900,7 @@ func TestCardPageShowsTheQuestionAndTheDiscussionLink(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
 	}
-	auth, err := NewAuth(owner, writePassword(t, password+"\n"))
-	if err != nil {
-		t.Fatalf("NewAuth() error = %v", err)
-	}
-	handler := Handler(readerOf(path), auth)
+	handler := panelOver(t, path)
 	got := get(handler, "/tasks/3", owner, password)
 	body := got.Body.String()
 	if got.Code != http.StatusOK {
@@ -528,7 +938,7 @@ func TestCardPageShowsTheQuestionAndTheDiscussionLink(t *testing.T) {
 func TestFormerSchemaAnswers503WithTheCause(t *testing.T) {
 	handler, path := panelFixture(t)
 	stripColumns(t, path)
-	for _, target := range []string{"/", "/tasks/1", "/state.json", "/tasks/1/state.json"} {
+	for _, target := range []string{"/", "/tasks/1", "/state.json", "/tasks/1/state.json", tpTasks, looseTasks} {
 		got := get(handler, target, owner, password)
 		body := got.Body.String()
 		if got.Code != http.StatusServiceUnavailable || !strings.Contains(body, "прежней схемой") ||
@@ -544,22 +954,19 @@ func TestFormerSchemaAnswers503WithTheCause(t *testing.T) {
 		t.Fatalf("store.Open() прежней базы error = %v", err)
 	}
 	coordinator.Close()
-	if got := get(handler, "/", owner, password); got.Code != http.StatusOK ||
+	if got := get(handler, tpTasks, owner, password); got.Code != http.StatusOK ||
 		!strings.Contains(got.Body.String(), "#15 Задача 15") {
-		t.Errorf("GET / после миграции = %d; want 200 с задачами:\n%s", got.Code, got.Body.String())
+		t.Errorf("GET %s после миграции = %d; want 200 с задачами:\n%s", tpTasks, got.Code, got.Body.String())
 	}
 }
 
 // A storage that cannot be opened costs 503 with the cause; the next request reads it once
-// the coordinator has opened the database: the service never stops trying.
+// the coordinator has opened the database: the service never stops trying. The former address /
+// leads to the tasks of the project the fixture registers then.
 func TestStorageThatAppearsLaterIsReadOnTheNextRequest(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "later")
 	path := filepath.Join(dir, "km.sqlite")
-	auth, err := NewAuth(owner, writePassword(t, password+"\n"))
-	if err != nil {
-		t.Fatalf("NewAuth() error = %v", err)
-	}
-	handler := Handler(New(NewSource(path), 3, nil), auth)
+	handler := panelOver(t, path)
 	got := get(handler, "/", owner, password)
 	if got.Code != http.StatusServiceUnavailable || !strings.Contains(got.Body.String(), "База недоступна") {
 		t.Errorf("GET / без базы = %d, %q; want 503 с причиной", got.Code, got.Body.String())
@@ -573,9 +980,12 @@ func TestStorageThatAppearsLaterIsReadOnTheNextRequest(t *testing.T) {
 	}
 	fillStore(t, coordinator)
 	coordinator.Close()
-	got = get(handler, "/", owner, password)
-	if got.Code != http.StatusOK || !strings.Contains(got.Body.String(), "#15 Задача 15") {
-		t.Errorf("GET / после создания базы = %d; want 200 с задачами:\n%s", got.Code, got.Body.String())
+	moved := get(handler, "/", owner, password)
+	if moved.Code != http.StatusPermanentRedirect || moved.Header().Get("Location") != tpTasks {
+		t.Errorf("GET / после создания базы = %d, Location %q; want 308 на %s", moved.Code, moved.Header().Get("Location"), tpTasks)
+	}
+	if got = get(handler, tpTasks, owner, password); got.Code != http.StatusOK || !strings.Contains(got.Body.String(), "#15 Задача 15") {
+		t.Errorf("GET %s после создания базы = %d; want 200 с задачами:\n%s", tpTasks, got.Code, got.Body.String())
 	}
 }
 
@@ -626,17 +1036,18 @@ func opened(t *testing.T, body string) int {
 	return strings.Count(between(t, body, `<nav aria-label="Навигация">`, `</nav>`), `aria-current="page"`)
 }
 
-// TestPagesAreBuiltByOneLayout covers the layout: every page — the list and the card — is built
-// by one layout with the panel of the navigation and the working area; the page sets only the
-// content of the working area. The name of the panel is the first line of the navigation, over
-// its items, and is not repeated in the working area of the list; the titles of the pages stay.
-// There is no top bar, no form of the exit and no word «Выйти»: the entry stays the dialogue
-// of the browser.
+// TestPagesAreBuiltByOneLayout covers the layout: every page — the list of a project, the list
+// of the tasks without a project and the card — is built by one layout with the tree of the
+// navigation and the working area; the page sets only the content of the working area. The tree
+// begins with the caption «Проекты», the name of the program is not in the panel — it moves to
+// the top menu with its own record —; the titles of the pages stay. The pages of tasks are the
+// root of the panel: they begin with their heading and have no breadcrumbs. There is no top bar,
+// no form of the exit and no word «Выйти»: the entry stays the dialogue of the browser.
 func TestPagesAreBuiltByOneLayout(t *testing.T) {
 	handler, _ := panelFixture(t)
-	for _, tc := range []struct{ target, title string }{
-		{"/", "<title>kilo-man — задачи</title>"},
-		{"/tasks/1", "<title>kilo-man — задача #15</title>"},
+	for _, tc := range []struct{ target, title, heading string }{
+		{tpTasks, "<title>kilo-man — задачи — example/tp</title>", "<h1>Задачи — example/tp</h1>"},
+		{"/tasks/1", "<title>kilo-man — задача #15</title>", ""},
 	} {
 		body := get(handler, tc.target, owner, password).Body.String()
 		if !strings.Contains(body, tc.title) {
@@ -651,23 +1062,23 @@ func TestPagesAreBuiltByOneLayout(t *testing.T) {
 			}
 		}
 		nav := between(t, body, `<nav aria-label="Навигация">`, `</nav>`)
-		if line := firstLine(nav); !strings.Contains(line, "kilo-man") || strings.Contains(line, "<li") {
-			t.Errorf("GET %s: первая строка навигации %q; want название панели над пунктами", tc.target, line)
+		if line := firstLine(nav); !strings.Contains(line, "Проекты") || strings.Contains(line, "<li") || strings.Contains(line, "kilo-man") {
+			t.Errorf("GET %s: первая строка навигации %q; want подпись «Проекты» над пунктами, без названия программы", tc.target, line)
 		}
 		work := between(t, body, "<main>", "</main>")
+		if navAt, mainAt := strings.Index(body, `<nav aria-label="Навигация">`), strings.Index(body, "<main>"); navAt < 0 || mainAt < 0 || navAt > mainAt {
+			t.Errorf("GET %s: навигация не идёт перед рабочей областью", tc.target)
+		}
 		switch tc.target {
-		case "/":
-			if navAt, mainAt := strings.Index(body, `<nav aria-label="Навигация">`), strings.Index(body, "<main>"); navAt < 0 || mainAt < 0 || navAt > mainAt {
-				t.Errorf("GET /: навигация не идёт перед рабочей областью")
-			}
-			if line := firstLine(work); line != "<h1>Задачи</h1>" {
-				t.Errorf("GET /: первая строка рабочей области %q; want <h1>Задачи</h1>", line)
+		case tpTasks:
+			if line := firstLine(work); line != tc.heading {
+				t.Errorf("GET %s: первая строка рабочей области %q; want %s", tc.target, line, tc.heading)
 			}
 			if strings.Contains(work, "kilo-man") {
-				t.Errorf("GET /: рабочая область повторяет название панели")
+				t.Errorf("GET %s: рабочая область повторяет название программы", tc.target)
 			}
 			if strings.Contains(body, `aria-label="Хлебные крошки"`) {
-				t.Errorf("GET / содержит хлебные крошки; want без них на корне панели")
+				t.Errorf("GET %s содержит хлебные крошки; want без них на корне панели", tc.target)
 			}
 		case "/tasks/1":
 			if line := firstLine(work); !strings.HasPrefix(line, "<nav") || !strings.Contains(line, `aria-label="Хлебные крошки"`) {
@@ -675,127 +1086,33 @@ func TestPagesAreBuiltByOneLayout(t *testing.T) {
 			}
 		}
 	}
+	// Страница задач без проекта — тоже корневая, со своим заголовком и названием в <title>.
+	loose, _ := looseFixture(t)
+	body := get(loose, looseTasks, owner, password).Body.String()
+	work := between(t, body, "<main>", "</main>")
+	if !strings.Contains(body, "<title>kilo-man — задачи без проекта</title>") || firstLine(work) != "<h1>Задачи без проекта</h1>" ||
+		strings.Contains(body, `aria-label="Хлебные крошки"`) {
+		t.Errorf("GET /tasks: заголовок или крошки не те; want корневая страница «Задачи без проекта»:\n%s", body)
+	}
 }
 
 // TestCardPageShowsTheBreadcrumbsBeforeTheTask covers the breadcrumbs of the card: the first
-// line of the working area, before the heading of the task, with the link to the list and the
-// task as the last link — text; the former link «← Все задачи» is gone.
+// line of the working area, before the heading of the task, with the link to the tasks of the
+// project of the task and the task as the last link — text; the former link «← Все задачи» is
+// gone.
 func TestCardPageShowsTheBreadcrumbsBeforeTheTask(t *testing.T) {
 	handler, _ := panelFixture(t)
 	body := get(handler, "/tasks/1", owner, password).Body.String()
 	work := between(t, body, "<main>", "</main>")
 	crumbs := between(t, body, `<nav aria-label="Хлебные крошки">`, `</nav>`)
-	if !strings.Contains(crumbs, `<a href="/">Задачи</a> › <span class="current">#15 Задача 15`) {
-		t.Errorf("крошки = %q; want «Задачи» ссылкой на / и задача последним звеном-текстом", crumbs)
+	if !strings.Contains(crumbs, `<a href="`+tpTasks+`">example/tp</a> › <span class="current">#15 Задача 15`) {
+		t.Errorf("крошки = %q; want «example/tp» ссылкой на задачи проекта и задача последним звеном-текстом", crumbs)
 	}
 	if heading := strings.Index(work, "<h1>"); heading < 0 || strings.Index(work, "Хлебные крошки") > heading {
 		t.Errorf("крошки идут после заголовка задачи; want первой строкой рабочей области")
 	}
 	if strings.Contains(body, "← Все задачи") {
 		t.Errorf("карточка содержит прежнюю ссылку «← Все задачи»")
-	}
-}
-
-// navItemLabelled returns the item of the navigation with the label: whether it is marked as
-// the open page, the counter it shows and its address.
-func navItemLabelled(t *testing.T, body, label string) (active, hasCount bool, href string) {
-	t.Helper()
-	nav := between(t, body, `<nav aria-label="Навигация">`, `</nav>`)
-	found := regexp.MustCompile(`<a href="([^"]*)"([^>]*)>` + regexp.QuoteMeta(label) +
-		`(?:<span class="count">\d+</span>)?</a>`).FindStringSubmatch(nav)
-	if found == nil {
-		t.Fatalf("навигация не содержит пункт %q:\n%s", label, nav)
-	}
-	return strings.Contains(found[2], `aria-current="page"`), strings.Contains(found[0], `<span class="count">`), found[1]
-}
-
-// TestNavigationLeadsToTheFiltersAndCountsTheTasks covers the items of the navigation: «Задачи»
-// leads to the list without filters and counts every task of the database, «Очередь» and the
-// stages lead to the list with the stage, the milestones — with the milestone; the links keep
-// the other filter, as the links of the filters do. The open items are the chosen values of the
-// filter, and «Задачи» on the card. The counter of a stage counts the tasks that open by its
-// link — in the chosen milestone, so a task without a milestone is not counted there —, and an
-// item without tasks keeps the zero.
-func TestNavigationLeadsToTheFiltersAndCountsTheTasks(t *testing.T) {
-	handler, _ := panelFixture(t)
-	body := get(handler, "/", owner, password).Body.String()
-	for _, tc := range []struct {
-		href   string
-		active bool
-		count  string
-	}{
-		{href: "/", active: true, count: "4"},
-		{href: "/?stage=queue", count: "1"},
-		{href: "/?stage=waiting-pr-ci", count: "1"},
-		{href: "/?stage=target-ci", count: "1"},
-		{href: "/?stage=developing", count: "1"},
-		{href: "/?stage=done", count: "0"},
-		{href: "/?milestone=M1", active: false},
-	} {
-		active, hasCount, count := navItem(t, body, tc.href)
-		if active != tc.active {
-			t.Errorf("пункт %s открыт = %v; want %v", tc.href, active, tc.active)
-		}
-		if tc.count == "" && hasCount {
-			t.Errorf("пункт %s показывает счётчик %q; want без счётчика", tc.href, count)
-		}
-		if tc.count != "" && (!hasCount || count != tc.count) {
-			t.Errorf("пункт %s: счётчик %q (есть %v); want %q", tc.href, count, hasCount, tc.count)
-		}
-	}
-	for _, stage := range stages {
-		if active, hasCount, _ := navItem(t, body, "/?stage="+stage); active || !hasCount {
-			t.Errorf("пункт стадии %s: открыт %v, счётчик есть %v; want закрыт со счётчиком", stage, active, hasCount)
-		}
-	}
-	if got := opened(t, body); got != 1 {
-		t.Errorf("открытых пунктов навигации на / = %d; want один", got)
-	}
-
-	filtered := get(handler, "/?milestone=M1&stage=queue", owner, password).Body.String()
-	for _, tc := range []struct {
-		href   string
-		active bool
-		count  string
-	}{
-		{href: "/"},
-		{href: "/?milestone=M1&amp;stage=queue", active: true, count: "0"},
-		{href: "/?milestone=M1&amp;stage=waiting-pr-ci", count: "1"},
-		{href: "/?milestone=M1&amp;stage=developing", count: "0"},
-	} {
-		active, hasCount, count := navItem(t, filtered, tc.href)
-		if active != tc.active || (tc.count != "" && (!hasCount || count != tc.count)) {
-			t.Errorf("пункт %s: открыт %v, счётчик %q (есть %v); want открыт %v, счётчик %q",
-				tc.href, active, count, hasCount, tc.active, tc.count)
-		}
-	}
-	if active, hasCount, count := navItemLabelled(t, filtered, "M1"); !active || hasCount || count != "/?milestone=M1&amp;stage=queue" {
-		t.Errorf("пункт вехи M1: открыт %v, счётчик есть %v, адрес %q; want открыт без счётчика на /?milestone=M1&amp;stage=queue",
-			active, hasCount, count)
-	}
-	if got := opened(t, filtered); got != 2 {
-		t.Errorf("открытых пунктов навигации на /?milestone=M1&stage=queue = %d; want два: «Очередь» и M1", got)
-	}
-	for _, want := range []string{`<a href="/?stage=queue" class="active">Все вехи</a>`, `<a href="/?milestone=M1" class="active">Все стадии</a>`} {
-		if strings.Contains(filtered, want) {
-			t.Errorf("связка %q отмечена активной при выбранном фильтре; want не активна", want)
-		}
-	}
-	for _, want := range []string{`href="/?stage=queue">Все вехи</a>`, `href="/?milestone=M1">Все стадии</a>`} {
-		if !strings.Contains(filtered, want) {
-			t.Errorf("связки фильтров не содержат %q: «Все вехи» и «Все стадии» сохраняют другой фильтр", want)
-		}
-	}
-
-	card := get(handler, "/tasks/1", owner, password).Body.String()
-	if active, hasCount, count := navItem(t, card, "/"); !active || !hasCount || count != "4" {
-		t.Errorf("пункт «Задачи» на карточке: открыт %v, счётчик %q (есть %v); want открыт со счётчиком 4", active, count, hasCount)
-	}
-	if active, _, _ := navItem(t, card, "/?stage=queue"); active {
-		t.Errorf("пункт «Очередь» на карточке открыт; want закрыт")
-	}
-	if got := opened(t, card); got != 1 {
-		t.Errorf("открытых пунктов навигации на карточке = %d; want один: «Задачи»", got)
 	}
 }
 
@@ -822,11 +1139,7 @@ func TestCardPageShowsTheTableOfContentsOfItsSections(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
 	}
-	auth, err := NewAuth(owner, writePassword(t, password+"\n"))
-	if err != nil {
-		t.Fatalf("NewAuth() error = %v", err)
-	}
-	waiting := Handler(readerOf(path), auth)
+	waiting := panelOver(t, path)
 	body := get(waiting, "/tasks/3", owner, password).Body.String()
 	if got := contents(body); strings.Join(got, " ") != "#question #resolution #ci #calls #history" {
 		t.Errorf("оглавление карточки с вопросом = %q; want пять разделов", got)
@@ -870,7 +1183,7 @@ func TestStyleSheetIsServedByThePanelBehindTheCredentials(t *testing.T) {
 	if other := get(handler, "/assets/other.css", owner, password); other.Code != http.StatusNotFound {
 		t.Errorf("GET /assets/other.css = %d; want 404", other.Code)
 	}
-	for _, target := range []string{"/", "/tasks/1"} {
+	for _, target := range []string{tpTasks, "/tasks", "/tasks/1"} {
 		body := get(handler, target, owner, password).Body.String()
 		for _, unwanted := range []string{"<style", "style=", "<script", "src=\"http", `url(`} {
 			if strings.Contains(body, unwanted) {
@@ -891,8 +1204,8 @@ func TestStyleSheetIsServedByThePanelBehindTheCredentials(t *testing.T) {
 func TestEveryAnswerCarriesTheContentSecurityPolicy(t *testing.T) {
 	handler, _ := panelFixture(t)
 	const policy = "default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
-	for _, target := range []string{"/", "/tasks/1", "/state.json", "/tasks/1/state.json", "/assets/panel.css",
-		"/assets/other.css", "/tasks/999"} {
+	for _, target := range []string{"/", tpTasks, looseTasks, "/tasks/1", "/state.json", "/tasks/1/state.json",
+		"/assets/panel.css", "/assets/other.css", "/tasks/999", "/projects/example/unknown/tasks"} {
 		for _, got := range []*httptest.ResponseRecorder{get(handler, target), get(handler, target, owner, password)} {
 			if got.Header().Get("Content-Security-Policy") != policy {
 				t.Errorf("GET %s: CSP = %q; want %q", target, got.Header().Get("Content-Security-Policy"), policy)
@@ -901,14 +1214,37 @@ func TestEveryAnswerCarriesTheContentSecurityPolicy(t *testing.T) {
 	}
 }
 
-// TestStateJSONCarriesTheCountersOfTheNavigation covers the model of the overview: beside the
-// former fields it carries the counters of the navigation with the names of the fields of Go,
-// as the models have no tags.
+// TestStateJSONCarriesTheCountersOfTheNavigation covers the model of the overview on the fixture
+// of two projects: beside the former fields — the set of the fields is the former one — it carries
+// the counters of the navigation with the names of the fields of Go, as the models have no tags,
+// and the counters are counted within the set of the page: the project, or the tasks without a
+// project. Under a chosen milestone the counters of the stages count its tasks of the project.
 func TestStateJSONCarriesTheCountersOfTheNavigation(t *testing.T) {
-	handler, _ := panelFixture(t)
-	got := get(handler, "/state.json", owner, password)
-	if want := `"Nav":{"Tasks":4,"Stages":[{"Stage":"queue","Count":1},{"Stage":"developing","Count":1}`; got.Code != http.StatusOK ||
-		!strings.Contains(got.Body.String(), want) {
-		t.Errorf("GET /state.json = %d, %s; want счётчики навигации %q", got.Code, got.Body.String(), want)
+	handler, _ := projectsFixture(t)
+	for _, tc := range []struct{ target, want string }{
+		{target: tpState, want: `"Nav":{"Tasks":5,"Stages":[{"Stage":"queue","Count":2},{"Stage":"developing","Count":1},` +
+			`{"Stage":"waiting-pr","Count":0},{"Stage":"waiting-pr-ci","Count":1}`},
+		{target: tpState + "?milestone=M1", want: `"Nav":{"Tasks":5,"Stages":[{"Stage":"queue","Count":0},{"Stage":"developing","Count":0},` +
+			`{"Stage":"waiting-pr","Count":0},{"Stage":"waiting-pr-ci","Count":1}`},
+		{target: "/projects/MinistrBob/kilo-man/state.json", want: `"Nav":{"Tasks":1,"Stages":[{"Stage":"queue","Count":0},{"Stage":"developing","Count":1}`},
+		{target: looseTasks + "/state.json", want: `"Nav":{"Tasks":1,"Stages":[{"Stage":"queue","Count":1},{"Stage":"developing","Count":0}`},
+	} {
+		got := get(handler, tc.target, owner, password)
+		var model map[string]json.RawMessage
+		if got.Code != http.StatusOK || json.Unmarshal(got.Body.Bytes(), &model) != nil {
+			t.Errorf("GET %s = %d, %s; want 200 с моделью обзора", tc.target, got.Code, got.Body.String())
+			continue
+		}
+		var fields []string
+		for field := range model {
+			fields = append(fields, field)
+		}
+		slices.Sort(fields)
+		if !strings.Contains(got.Body.String(), tc.want) {
+			t.Errorf("GET %s = %s; want счётчики навигации %q", tc.target, got.Body.String(), tc.want)
+		}
+		if !reflect.DeepEqual(fields, []string{"Filter", "Milestone", "Milestones", "Nav", "Runs", "Slots", "Sync", "Tasks"}) {
+			t.Errorf("GET %s: поля модели %v; want прежний состав", tc.target, fields)
+		}
 	}
 }

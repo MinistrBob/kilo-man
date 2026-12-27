@@ -40,12 +40,14 @@ func freeAddress(t *testing.T) string {
 	return address
 }
 
-// awaitPanel requests the page until the panel answers on the address.
-func awaitPanel(t *testing.T, address string, credentials bool) *http.Response {
+// awaitPanel requests the page of target until the panel answers on the address. A redirect is
+// answered as it is, not followed: the tests check where the former address of the list leads.
+func awaitPanel(t *testing.T, address, target string, credentials bool) *http.Response {
 	t.Helper()
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	for start := time.Now(); ; {
-		request, err := http.NewRequest(http.MethodGet, "http://"+address+"/", nil)
+		request, err := http.NewRequest(http.MethodGet, "http://"+address+target, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -113,17 +115,24 @@ func TestWebServesTheStoredStateUntilStopped(t *testing.T) {
 			"--password-file", password}, io.Discard, stderr)
 	})
 	awaitText(t, service.stderr, "Панель слушает")
-	page := awaitPanel(t, address, true)
+	// База фикстуры не регистрирует проект — установка режима M1: прежний адрес списка ведёт на
+	// задачи без проекта, и страница приходит с того адреса.
+	moved := awaitPanel(t, address, "/", true)
+	moved.Body.Close()
+	if moved.StatusCode != http.StatusPermanentRedirect || moved.Header.Get("Location") != "/tasks" {
+		t.Errorf("GET / = %d, Location %q; want 308 на /tasks", moved.StatusCode, moved.Header.Get("Location"))
+	}
+	page := awaitPanel(t, address, "/tasks", true)
 	body, _ := io.ReadAll(page.Body)
 	page.Body.Close()
 	if page.StatusCode != http.StatusOK || !strings.Contains(string(body), "#"+strconv.Itoa(reserved.Task.Number)) ||
 		!strings.Contains(string(body), `<meta http-equiv="refresh" content="20">`) {
-		t.Errorf("GET / = %d, %s; want 200 с задачей и автообновлением", page.StatusCode, body)
+		t.Errorf("GET /tasks = %d, %s; want 200 с задачей и автообновлением", page.StatusCode, body)
 	}
-	denied := awaitPanel(t, address, false)
+	denied := awaitPanel(t, address, "/tasks", false)
 	denied.Body.Close()
 	if denied.StatusCode != http.StatusUnauthorized {
-		t.Errorf("GET / без входа = %d; want 401", denied.StatusCode)
+		t.Errorf("GET /tasks без входа = %d; want 401", denied.StatusCode)
 	}
 	if code := service.stop(t, cancel); code != 0 {
 		t.Errorf("web завершился с кодом %d; want 0 после отмены", code)
@@ -142,14 +151,15 @@ func TestWebAnswers503UntilTheCoordinatorOpensTheDatabase(t *testing.T) {
 			"--password-file", password}, io.Discard, stderr)
 	})
 	awaitText(t, service.stderr, "База недоступна")
-	unavailable := awaitPanel(t, address, true)
+	unavailable := awaitPanel(t, address, "/", true)
 	body, err := io.ReadAll(unavailable.Body)
 	unavailable.Body.Close()
 	if unavailable.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(body), "запустите его") {
 		t.Errorf("GET / без базы = %d, %s; want 503 с причиной", unavailable.StatusCode, body)
 	}
 
-	// Координатор открывает базу: следующий запрос панели отвечает сохранённым состоянием.
+	// Координатор открывает базу: следующий запрос панели отвечает сохранённым состоянием —
+	// прежний адрес списка перенаправляет на задачи без проекта, там та же задача.
 	if err := os.MkdirAll(filepath.Dir(absent), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -163,11 +173,16 @@ func TestWebAnswers503UntilTheCoordinatorOpensTheDatabase(t *testing.T) {
 		t.Fatalf("Reserve() error = %v", err)
 	}
 	coordinator.Close()
-	page := awaitPanel(t, address, true)
+	moved := awaitPanel(t, address, "/", true)
+	moved.Body.Close()
+	if moved.StatusCode != http.StatusPermanentRedirect || moved.Header.Get("Location") != "/tasks" {
+		t.Errorf("GET / после создания базы = %d, Location %q; want 308 на /tasks", moved.StatusCode, moved.Header.Get("Location"))
+	}
+	page := awaitPanel(t, address, "/tasks", true)
 	body, err = io.ReadAll(page.Body)
 	page.Body.Close()
 	if page.StatusCode != http.StatusOK || !strings.Contains(string(body), "#"+strconv.Itoa(reserved.Task.Number)) {
-		t.Errorf("GET / после создания базы = %d, %s; want 200 с задачей", page.StatusCode, body)
+		t.Errorf("GET /tasks после создания базы = %d, %s; want 200 с задачей", page.StatusCode, body)
 	}
 	if code := service.stop(t, cancel); code != 0 {
 		t.Errorf("web завершился с кодом %d; want 0 после отмены", code)
