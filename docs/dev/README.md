@@ -37,6 +37,7 @@ Developer указывает новую заметку в описании св�
 - [make-only-shell.md](make-only-shell.md) — в сессии под КМ нет gofmt и rm.
 - [merge-admission-by-policy.md](merge-admission-by-policy.md) — допуск к мержу по политике: `human.pr`, `human.protected`, ключ `gates`, защита от подмены PASS.
 - [notice-after-policy-change.md](notice-after-policy-change.md) — смена политики не делает обращение нерешаемым: без ответа оно переиздаётся под действующей версией, а решение прежней версии снимается правилом 003 и спрашивается заново.
+- [notice-keeps-defaults-and-flags.md](notice-keeps-defaults-and-flags.md) — обращение и решение хранят версию умолчаний и свёртку действующих флагов (миграция 8): правка умолчаний заменяет вопрос только при изменении флагов, пустая свёртка — запись прежней программы.
 - [panel-entry-and-readonly-store.md](panel-entry-and-readonly-store.md) — панель открывает базу на каждый запрос.
 - [reissue-by-label-after-unsuccessful.md](reissue-by-label-after-unsuccessful.md) — метка `status:ready`, поставленная снова после конца попытки без успеха, выдаёт задачу снова: `store.Reissue`, `queue.putAgain`.
 - [readonly-command-leaves-wal-files.md](readonly-command-leaves-wal-files.md) — команда только чтения оставляет у базы файлы `-wal` и `-shm`: «база не изменилась» — главный файл, а не снимок каталога.
