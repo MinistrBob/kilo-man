@@ -1,5 +1,5 @@
-/* Единая таблица стилей страниц панели: макет, панель навигации, рабочая область, хлебные
-   крошки, оглавление, таблицы. Шкала значений — переменные :root. Внешних ресурсов нет. */
+/* Единая таблица стилей страниц панели: макет, верхнее меню, панель навигации, рабочая область,
+   хлебные крошки, оглавление, таблицы. Шкала значений — переменные :root. Внешних ресурсов нет. */
 
 :root {
   --text: #1a1a1a;
@@ -29,7 +29,12 @@
   box-sizing: border-box;
 }
 
+/* Тело — колонка из верхнего меню и макета: макет занимает остаток высоты окна, поэтому
+   короткая страница не прокручивается на высоту меню. */
 body {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
   margin: 0;
   font-family: var(--font);
   line-height: 1.5;
@@ -71,11 +76,12 @@ a:focus-visible {
   outline-offset: 2px;
 }
 
-/* Макет: панель навигации слева, рабочая область справа. */
+/* Макет: панель навигации слева, рабочая область справа; под верхним меню — на остаток высоты
+   окна. */
 .layout {
   display: grid;
+  flex: 1 0 auto;
   grid-template-columns: var(--nav-width) minmax(0, 1fr);
-  min-height: 100vh;
 }
 
 .layout > nav {
@@ -88,6 +94,104 @@ a:focus-visible {
   min-width: 0;
   max-width: 80rem;
   padding: var(--space-6);
+}
+
+/* Верхнее меню: полоса на всю ширину над панелью навигации и рабочей областью — слева название
+   программы и меню «Проекты», справа «Login». Подменю — <details> без JavaScript: в широком
+   окне раскрывается вниз поверх страницы, в узком — в потоке меню (правило узкого окна ниже).
+   «Login» — текст без действия; его подсказка показывается при наведении и фокусе. */
+header {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+header > a,
+header summary,
+header details a,
+.login {
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius);
+  color: var(--text);
+  text-decoration: none;
+}
+
+header > a {
+  font-weight: 600;
+}
+
+header summary {
+  cursor: pointer;
+}
+
+header details {
+  position: relative;
+}
+
+/* Подменю раскрывается вниз под «Проекты» и не сдвигает страницу; ширина — по пункту. */
+header details ul {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  z-index: 1;
+  min-width: 100%;
+  margin: 0;
+  padding: var(--space-1);
+  list-style: none;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+header details a {
+  display: block;
+  white-space: nowrap;
+}
+
+header > a:hover,
+header summary:hover,
+header details a:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+header > a:focus-visible,
+header summary:focus-visible,
+header details a:focus-visible,
+.login:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.login {
+  position: relative;
+  margin-left: auto;
+}
+
+/* Подсказка «Login»: скрыта, показывается при наведении на «Login» и при фокусе на нём;
+   выровнена по правому краю и не шире панели навигации — растёт влево и не выходит за край
+   окна от 360 CSS-пикселей. */
+.login .hint {
+  display: none;
+  position: absolute;
+  top: 100%;
+  right: 0;
+  z-index: 1;
+  width: max-content;
+  max-width: var(--nav-width);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.login:hover .hint,
+.login:focus .hint {
+  display: block;
 }
 
 /* Панель навигации: дерево — подпись «Проекты» с проектами и их подпунктами, последним
@@ -256,8 +360,19 @@ th {
   white-space: nowrap;
 }
 
-/* Узкое окно: панель навигации над рабочей областью. */
+/* Узкое окно: панель навигации над рабочей областью; подменю верхнего меню — в потоке. */
 @media (max-width: 60rem) {
+  /* Подменю раскрывается вниз в потоке меню — растёт вместе с «Проекты», отодвигая панель
+     навигации, и переносит текст пункта: с 360 CSS-пикселей не выходит за край окна. */
+  header details ul {
+    position: static;
+    margin-top: var(--space-1);
+  }
+
+  header details a {
+    white-space: normal;
+  }
+
   .layout {
     grid-template-columns: minmax(0, 1fr);
   }

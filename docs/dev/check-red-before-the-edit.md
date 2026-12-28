@@ -2,7 +2,8 @@
 
 Компоненты и пути: разработка КМ — цели `make` в `Makefile`, тесты `cmd/kilo-man/deploy_test.go`
 (`TestDispatchSendsTheFirstCallTheExecutorEndedBeforeItsProcessToTheHuman`,
-`TestComposePublishesThePanelPortOfTheEnvironment`), подготовка worktree —
+`TestComposePublishesThePanelPortOfTheEnvironment`,
+`TestComposeGivesTheLeadingServiceTheCloneOfTheProject`), подготовка worktree —
 `cmd/kilo-man/internal/runner/workspace.go` (`Workspace.Prepare`, `Verify`)
 
 ## Что случилось
@@ -32,11 +33,17 @@
 `Kilo.Check` с путём CLI из каталога теста. Этот вид сведён по коду, прогоном подтверждён только
 первый. Вернулся один из этих текстов — в тесте снова стоит настоящий путь машины прогона.
 
+К issue #195 (28.12.2026, worktree `/work/issue-195`) на хосте без docker до правок падают уже
+два теста compose в `deploy_test.go`: `TestComposePublishesThePanelPortOfTheEnvironment` и
+`TestComposeGivesTheLeadingServiceTheCloneOfTheProject` — оба запускают `docker compose config`;
+остальные пакеты и `make lint` зелёные. То же после правок: состав отказов не изменился.
+
 ## Как распознать
 
 `make check` останавливается на `make test` с `FAIL github.com/MinistrBob/kilo-man/cmd/kilo-man`,
-в выводе — те же два теста, после задачи #133 — только тест без `docker`. Правок в затронутых
-файлах при этом может не быть вовсе.
+в выводе — те же тесты (`exec: "docker": executable file not found in $PATH`), после задачи #133 —
+только тесты compose без docker, с #195 их два. Правок в затронутых файлах при этом может не быть
+вовсе.
 
 ## Как правильно
 
@@ -52,9 +59,10 @@
 4. Есть ли `docker` на хосте, показывает сама make без команд оболочки — как в
    [make-only-shell.md](make-only-shell.md), пункт 6:
    `make --eval='$(info DOCKER=$(wildcard /usr/bin/docker /usr/local/bin/docker))' -n deps`.
-5. Остальное на таком хосте подтверждают пропуском двух хостовых тестов — имена через `|`
+5. Остальное на таком хосте подтверждают пропуском хостовых тестов — имена через `|`
    одним аргументом в кавычках, как `-run` в пункте 7 заметки про make:
-   `make test "GOFLAGS=-skip=TestDispatchSendsTheFirstCallTheExecutorEndedBeforeItsProcessToTheHuman|TestComposePublishesThePanelPortOfTheEnvironment"`.
-   Цель `check` останавливается на `test`, поэтому `make build` и `make secrets` запускают
-   отдельно. Так сделано в issue #138: оба хостовых теста падали до правок и после, все прочие
-   пакеты и три остальные цели зелёные.
+   `make test "GOFLAGS=-skip=TestDispatchSendsTheFirstCallTheExecutorEndedBeforeItsProcessToTheHuman|TestComposePublishesThePanelPortOfTheEnvironment|TestComposeGivesTheLeadingServiceTheCloneOfTheProject"`
+   (на хосте без docker хватает двух последних имён). Цель `check` останавливается на `test`,
+   поэтому `make build` и `make secrets` запускают отдельно. Так сделано в issue #138: оба
+   хостовых теста падали до правок и после, все прочие пакеты и три остальные цели зелёные; так
+   же в issue #195 — с двумя тестами compose.

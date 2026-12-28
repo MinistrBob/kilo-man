@@ -25,7 +25,7 @@ const refreshSeconds = 20
 // is parsed together with it and executes it with its data.
 const layoutTemplate = "layout.html"
 
-//go:embed templates/layout.html templates/list.html templates/card.html templates/no-projects.html
+//go:embed templates/layout.html templates/list.html templates/card.html templates/no-projects.html templates/new-project.html
 var pages embed.FS
 
 //go:embed static/panel.css
@@ -53,8 +53,9 @@ type panel struct {
 	templates map[string]*template.Template
 }
 
-// layoutData is the data of the layout every page is built by: the tree of the navigation on
-// the left and the working area on the right, where the page puts its content.
+// layoutData is the data of the layout every page is built by: the top menu, the tree of the
+// navigation on the left and the working area on the right, where the page puts its content.
+// The top menu is the same on every page and takes nothing from the data.
 type layoutData struct {
 	// Refresh is the seconds after which the browser reloads the page.
 	Refresh int
@@ -127,9 +128,10 @@ type listView struct {
 	Stages []Choice
 }
 
-// noProjectsView is the data of the page that says no project is registered: the layout alone —
-// the content is the same whatever the database holds.
-type noProjectsView struct {
+// plainView is the data of a page that holds nothing but the layout — the tree of the
+// navigation alone —: the content is the same whatever the database holds, as on the page that
+// says no project is registered and on the stub of the new project.
+type plainView struct {
 	Layout layoutData
 }
 
@@ -148,12 +150,14 @@ type Choice struct {
 	Active bool
 }
 
-// Addresses of the pages outside the projects: the tasks without a project and the settings of
-// the program — the latter is served by its own record; the addresses of a project are built by
-// projectAddress.
+// Addresses of the pages outside the projects: the tasks without a project, the settings of
+// the program — the latter is served by its own record — and the stub of the new project — the
+// page is outside the tree of the navigation, no item of it leads there; the addresses of a
+// project are built by projectAddress.
 const (
-	looseAddress    = "/tasks"
-	settingsAddress = "/settings"
+	looseAddress      = "/tasks"
+	settingsAddress   = "/settings"
+	newProjectAddress = "/projects/new"
 )
 
 // How the panel names the tasks without a project: looseName is the item of the tree,
@@ -171,6 +175,8 @@ const (
 //	                                   is registered —, or the page «Проекты не зарегистрированы»
 //	GET /state.json                    308 to the model of the same set
 //	GET /projects/{owner}/{name}/tasks the overview with the tasks of the project
+//	GET /projects/new                  the stub «Добавление проекта»: the panel creates no
+//	                                   project — the command connect registers one
 //	GET /tasks                         the overview with the tasks without a project
 //	GET /tasks/{id}                    the card of the task with its history
 //	GET /projects/{owner}/{name}/state.json, /tasks/state.json
@@ -183,12 +189,14 @@ const (
 // project of an address is looked up by its name owner/name ignoring the case.
 func Handler(reader *Reader, auth *Auth) http.Handler {
 	p := &panel{reader: reader, templates: map[string]*template.Template{
-		"list": page("list"), "card": page("card"), "no-projects": page("no-projects")}}
+		"list": page("list"), "card": page("card"), "no-projects": page("no-projects"),
+		"new-project": page("new-project")}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", p.home)
 	mux.HandleFunc("GET /state.json", p.homeJSON)
 	mux.HandleFunc("GET /projects/{owner}/{name}/tasks", p.listPage)
 	mux.HandleFunc("GET /projects/{owner}/{name}/state.json", p.stateJSON)
+	mux.HandleFunc("GET /projects/new", p.newProjectPage)
 	mux.HandleFunc("GET /tasks", p.listPage)
 	mux.HandleFunc("GET /tasks/state.json", p.stateJSON)
 	mux.HandleFunc("GET /tasks/{id}", p.cardPage)
@@ -261,7 +269,7 @@ func (p *panel) home(w http.ResponseWriter, r *http.Request) {
 	}
 	scope, ok := tree.first()
 	if !ok {
-		p.render(w, "no-projects", noProjectsView{Layout: layoutData{Refresh: refreshSeconds,
+		p.render(w, "no-projects", plainView{Layout: layoutData{Refresh: refreshSeconds,
 			Title: "kilo-man — проекты не зарегистрированы", Nav: navigationOf(tree, "")}})
 		return
 	}
@@ -284,6 +292,21 @@ func (p *panel) homeJSON(w http.ResponseWriter, r *http.Request) {
 	}
 	filter := filterOf(r)
 	moved(w, filterLink(stateAddress(scope.Project), filter.Milestone, filter.Stage, filter.Sort))
+}
+
+// newProjectPage shows the stub of the creation of a project — the item «Добавить новый
+// проект» of the top menu. The panel creates no project: the command connect registers one, so
+// the page names the command and the record that brings the creation into the panel, M4-08.
+// The page stands in the layout with the tree of the registered projects and is outside the
+// tree: no item of it is marked as the open page.
+func (p *panel) newProjectPage(w http.ResponseWriter, r *http.Request) {
+	tree, err := p.reader.Tree(r.Context())
+	if err != nil {
+		failed(w, err, "Проект отсутствует")
+		return
+	}
+	p.render(w, "new-project", plainView{Layout: layoutData{Refresh: refreshSeconds,
+		Title: "kilo-man — добавление проекта", Nav: navigationOf(tree, newProjectAddress)}})
 }
 
 // cardPage shows the card of the task with its history: the breadcrumbs lead to the tasks of
@@ -327,9 +350,10 @@ func (p *panel) asset(w http.ResponseWriter, r *http.Request) {
 // navigationOf returns the tree of the navigation over the projects the reader counted. The
 // item whose address is the one of the open page is marked as the open one — «Задачи» of the
 // project of the page or of the tasks without a project —; a page outside the tree, as the one
-// that says no project is registered, marks none. «Задачи» leads to the list without filters and
-// in the default order and counts every task of its set: as many as open by its link. The links
-// are built by the names of the projects as the database spells them.
+// that says no project is registered and the stub of the new project, marks none. «Задачи»
+// leads to the list without filters and in the default order and counts every task of its set:
+// as many as open by its link. The links are built by the names of the projects as the
+// database spells them.
 func navigationOf(tree Tree, open string) navigation {
 	nav := navigation{Projects: []projectItems{},
 		Settings: Item{Label: "Настройки", URL: settingsAddress, Active: settingsAddress == open}}

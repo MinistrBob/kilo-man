@@ -8,6 +8,16 @@
 <link rel="stylesheet" href="/assets/panel.css">
 </head>
 <body>
+<header>
+<a href="/">kilo-man</a>
+<details>
+<summary>Проекты</summary>
+<ul>
+<li><a href="/projects/new">Добавить новый проект</a></li>
+</ul>
+</details>
+<span class="login" tabindex="0">Login<span class="hint">Вход и имя владельца появятся с записью о входе</span></span>
+</header>
 <div class="layout">
 <nav aria-label="Навигация">
 {{if or .Layout.Nav.Projects .Layout.Nav.Loose -}}

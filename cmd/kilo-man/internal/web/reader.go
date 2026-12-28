@@ -315,7 +315,8 @@ func (r *Reader) Overview(ctx context.Context, scope Scope, filter Filter) (Over
 }
 
 // Tree returns the tree of the navigation alone, for the pages that show no set of tasks:
-// where the former address of the list leads, and the page that says no project is registered.
+// where the former address of the list leads, the page that says no project is registered and
+// the stub of the new project.
 func (r *Reader) Tree(ctx context.Context) (Tree, error) {
 	var tree Tree
 	err := r.source.read(func(st *store.Store) (err error) {
