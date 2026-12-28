@@ -96,8 +96,9 @@ func looseFixture(t *testing.T) (http.Handler, string) {
 	return panelOver(t, path), path
 }
 
-// emptyFixture returns the handler over a database without a project and without a task.
-func emptyFixture(t *testing.T) http.Handler {
+// emptyFixture returns the handler over a database without a project and without a task, and
+// the path of the database.
+func emptyFixture(t *testing.T) (http.Handler, string) {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "kilo-man.db"))
 	if err != nil {
@@ -107,7 +108,7 @@ func emptyFixture(t *testing.T) http.Handler {
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
 	}
-	return panelOver(t, path)
+	return panelOver(t, path), path
 }
 
 // panelOver returns the handler over the database at path read through the source.
@@ -118,6 +119,34 @@ func panelOver(t *testing.T, path string) http.Handler {
 		t.Fatalf("NewAuth() error = %v", err)
 	}
 	return Handler(readerOf(path), auth)
+}
+
+// panelPage is the database of a fixture of the panel with one page it serves: the name of
+// the page in the tests and its address.
+type panelPage struct {
+	name   string
+	path   string
+	target string
+}
+
+// panelPages returns every page of the panel over the databases of the fixtures: the fixture
+// of two projects with a task without a project — the list of the first project, the card of
+// the task 1 and the stub of the new project —, the installation of the mode M1 — the list of
+// the tasks without a project — and the database without a project and without a task — the
+// page «Проекты не зарегистрированы». A test builds the handler over the path by its own:
+// panelOver serves the owner of the fixtures.
+func panelPages(t *testing.T) []panelPage {
+	t.Helper()
+	_, projects := projectsFixture(t)
+	_, loose := looseFixture(t)
+	_, empty := emptyFixture(t)
+	return []panelPage{
+		{name: "project list", path: projects, target: kmTasks},
+		{name: "card", path: projects, target: "/tasks/1"},
+		{name: "tasks without a project", path: loose, target: looseTasks},
+		{name: "no project registered", path: empty, target: "/"},
+		{name: "new project", path: projects, target: newProjectAddress},
+	}
 }
 
 // stripColumns brings the database back to the former schema: without the columns the
@@ -191,7 +220,7 @@ func assertNoSecrets(t *testing.T, body string) {
 // TestEveryRouteAsksForTheCredentials covers every route of the panel: without the credentials
 // of the owner — and with wrong ones — the answer is 401 with the request of the login and no
 // content; with them the former address of the list answers 308, a project that is not
-// registered — 404, and the rest — 200.
+// registered — 404, and the rest — 200, the stub of the new project included.
 func TestEveryRouteAsksForTheCredentials(t *testing.T) {
 	handler, _ := projectsFixture(t)
 	for _, tc := range []struct {
@@ -202,6 +231,7 @@ func TestEveryRouteAsksForTheCredentials(t *testing.T) {
 		{target: "/state.json", code: http.StatusPermanentRedirect},
 		{target: tpTasks, code: http.StatusOK},
 		{target: tpState, code: http.StatusOK},
+		{target: "/projects/new", code: http.StatusOK},
 		{target: looseTasks, code: http.StatusOK},
 		{target: looseTasks + "/state.json", code: http.StatusOK},
 		{target: "/tasks/1", code: http.StatusOK},
@@ -291,7 +321,7 @@ func TestHomeLeadsToTheTasksWithoutAProjectOrSaysNoProjectIsRegistered(t *testin
 		t.Errorf("первая строка рабочей области %q; want <h1>Задачи без проекта</h1>", line)
 	}
 
-	empty := emptyFixture(t)
+	empty, _ := emptyFixture(t)
 	page := get(empty, "/", owner, password)
 	pageBody := page.Body.String()
 	if page.Code != http.StatusOK || !strings.HasPrefix(page.Header().Get("Content-Type"), "text/html") {
@@ -989,11 +1019,12 @@ func TestUnknownTaskIsNotFoundAndAbsentStorageIsUnavailable(t *testing.T) {
 		}
 	}
 
-	// Файла базы нет: 503 с причиной и следующим шагом, а не пустая страница и не паника.
+	// Файла базы нет: 503 с причиной и следующим шагом, а не пустая страница и не паника —
+	// на каждой странице, заглушка добавления проекта тоже читает дерево навигации.
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	for _, target := range []string{"/", "/tasks/1", "/state.json", tpTasks, looseTasks} {
+	for _, target := range []string{"/", "/tasks/1", "/state.json", tpTasks, looseTasks, "/projects/new"} {
 		got := get(handler, target, owner, password)
 		body := got.Body.String()
 		if got.Code != http.StatusServiceUnavailable || !strings.Contains(body, "База недоступна") ||
@@ -1149,12 +1180,13 @@ func opened(t *testing.T, body string) int {
 }
 
 // TestPagesAreBuiltByOneLayout covers the layout: every page — the list of a project, the list
-// of the tasks without a project and the card — is built by one layout with the tree of the
-// navigation and the working area; the page sets only the content of the working area. The tree
-// begins with the caption «Проекты», the name of the program is not in the panel — it moves to
-// the top menu with its own record —; the titles of the pages stay. The pages of tasks are the
-// root of the panel: they begin with their heading and have no breadcrumbs. There is no top bar,
-// no form of the exit and no word «Выйти»: the entry stays the dialogue of the browser.
+// of the tasks without a project and the card — is built by one layout with the top menu, the
+// tree of the navigation and the working area; the page sets only the content of the working
+// area. The tree begins with the caption «Проекты», the name of the program is not in the panel
+// — it stands in the top menu, covered by its own test —; the titles of the pages stay. The
+// pages of tasks are the root of the panel: they begin with their heading and have no
+// breadcrumbs. There is no form of the exit and no word «Выйти»: the entry stays the dialogue
+// of the browser.
 func TestPagesAreBuiltByOneLayout(t *testing.T) {
 	handler, _ := panelFixture(t)
 	for _, tc := range []struct{ target, title, heading string }{
@@ -1168,9 +1200,9 @@ func TestPagesAreBuiltByOneLayout(t *testing.T) {
 		if !strings.Contains(body, `<link rel="stylesheet" href="/assets/panel.css">`) {
 			t.Errorf("GET %s не связывает таблицу стилей", tc.target)
 		}
-		for _, unwanted := range []string{"<form", "Выйти", "<header"} {
+		for _, unwanted := range []string{"<form", "Выйти"} {
 			if strings.Contains(body, unwanted) {
-				t.Errorf("GET %s содержит %q; want без верхней полосы и выхода", tc.target, unwanted)
+				t.Errorf("GET %s содержит %q; want без формы выхода и слова «Выйти»", tc.target, unwanted)
 			}
 		}
 		nav := between(t, body, `<nav aria-label="Навигация">`, `</nav>`)
@@ -1206,6 +1238,118 @@ func TestPagesAreBuiltByOneLayout(t *testing.T) {
 		strings.Contains(body, `aria-label="Хлебные крошки"`) {
 		t.Errorf("GET /tasks: заголовок или крошки не те; want корневая страница «Задачи без проекта»:\n%s", body)
 	}
+}
+
+// TestTheTopMenuIsTheFirstElementOfTheBodyOnEveryPage covers the top menu on every page of the
+// panel: <header> is the first element of the body and stands before the navigation panel and
+// the working area; on the left it holds the name of the program — the link to / —, after it
+// the menu «Проекты» — a details without JavaScript with the one item «Добавить новый проект»,
+// the link to /projects/new —, and on the right the text «Login». The top menu is not the top
+// bar of the record of the entry: it holds no breadcrumbs.
+func TestTheTopMenuIsTheFirstElementOfTheBodyOnEveryPage(t *testing.T) {
+	for _, fixture := range panelPages(t) {
+		t.Run(fixture.name, func(t *testing.T) {
+			got := get(panelOver(t, fixture.path), fixture.target, owner, password)
+			if got.Code != http.StatusOK {
+				t.Fatalf("GET %s = %d; want 200", fixture.target, got.Code)
+			}
+			assertTopMenu(t, got.Body.String())
+		})
+	}
+}
+
+// assertTopMenu checks the top menu of the page and returns it: <header> is the first element
+// of the body — only the line break stands between it and <body> — and the only one; it stands
+// before the navigation panel and the working area. From the left: the name of the program as
+// the link to /, the menu «Проекты» — a details whose submenu holds the one link «Добавить
+// новый проект» to /projects/new —, the text «Login» to the right of the menu. The two links
+// are the only ones of the menu, and it holds no breadcrumbs — neither the element, nor the
+// separator and the class of the last crumb.
+func assertTopMenu(t *testing.T, body string) string {
+	t.Helper()
+	if at := strings.Index(body, "<body>"); at < 0 || !strings.HasPrefix(body[at:], "<body>\n<header>") {
+		t.Errorf("тело страницы не начинается с <header>:\n%s", body)
+	}
+	if got := strings.Count(body, "<header"); got != 1 {
+		t.Errorf("элементов <header> на странице %d; want один", got)
+	}
+	top, nav, main := strings.Index(body, "<header>"), strings.Index(body, `<nav aria-label="Навигация">`), strings.Index(body, "<main>")
+	if top < 0 || nav < top || main < nav {
+		t.Errorf("<header>, навигация и рабочая область стоят на %d, %d и %d; want верхнее меню раньше навигации и рабочей области",
+			top, nav, main)
+	}
+	menu := between(t, body, "<header>", "</header>")
+	name, details, login := strings.Index(menu, `<a href="/">kilo-man</a>`), strings.Index(menu, "<details>"), strings.Index(menu, "Login")
+	if name < 0 || details < name || login < details {
+		t.Errorf("название программы, меню «Проекты» и «Login» стоят на %d, %d и %d; want слева название, за ним меню, справа «Login»:\n%s",
+			name, details, login, menu)
+	}
+	if item := between(t, menu, "<details>", "</details>"); !strings.Contains(item, "<summary>Проекты</summary>") ||
+		!strings.Contains(item, `<a href="/projects/new">Добавить новый проект</a>`) {
+		t.Errorf("подменю «Проекты» не содержит summary и ссылку «Добавить новый проект» на /projects/new:\n%s", item)
+	}
+	if got := strings.Count(menu, "<a "); got != 2 {
+		t.Errorf("ссылок в верхнем меню %d; want две — название программы и «Добавить новый проект»:\n%s", got, menu)
+	}
+	for _, unwanted := range []string{`aria-label="Хлебные крошки"`, "›", `class="current"`} {
+		if strings.Contains(menu, unwanted) {
+			t.Errorf("верхнее меню содержит %q; want без хлебных крошек:\n%s", unwanted, menu)
+		}
+	}
+	return menu
+}
+
+// TestTheNewProjectIsAStubThatNamesTheConnectCommand covers the address of the item «Добавить
+// новый проект» of the top menu: the page is the stub in the layout — behind the credentials,
+// as every route —, it says that the panel creates no project yet and names the command
+// connect and the record that brings the creation, M4-08; it holds no form of the creation.
+// The page stands in the layout with the tree of the registered projects and is outside the
+// tree: no item is marked on it, whatever projects are registered, and it has no breadcrumbs —
+// like the page that says no project is registered.
+func TestTheNewProjectIsAStubThatNamesTheConnectCommand(t *testing.T) {
+	handler, _ := projectsFixture(t)
+	got := get(handler, newProjectAddress, owner, password)
+	body := got.Body.String()
+	if got.Code != http.StatusOK || !strings.HasPrefix(got.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("GET %s = %d, %q; want 200 text/html:\n%s", newProjectAddress, got.Code, got.Header().Get("Content-Type"), body)
+	}
+	for _, want := range []string{
+		"<title>kilo-man — добавление проекта</title>", `<link rel="stylesheet" href="/assets/panel.css">`,
+		"<h1>Добавление проекта</h1>",
+		"Создание проекта в панели пока не реализовано. Чтобы подключить ТП, подготовьте файл политики и выполните команду " +
+			"<code>kilo-man connect --db … --policy …</code> — порядок в docs/deploy.md. Создание проекта в панели — задача M4-08.",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("заглушка не содержит %q:\n%s", want, body)
+		}
+	}
+	assertTopMenu(t, body)
+	if line := firstLine(between(t, body, "<main>", "</main>")); line != "<h1>Добавление проекта</h1>" {
+		t.Errorf("первая строка рабочей области %q; want <h1>Добавление проекта</h1>", line)
+	}
+	if strings.Contains(body, `aria-label="Хлебные крошки"`) {
+		t.Errorf("заглушка содержит хлебные крошки; want корневая страница")
+	}
+	for _, unwanted := range []string{"<form", "<input", "<button"} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("заглушка содержит %q; want без формы создания — проект регистрирует команда connect", unwanted)
+		}
+	}
+	// Дерево навигации — проекты фикстуры; страница вне дерева, отмеченного пункта нет.
+	tree := between(t, body, `<nav aria-label="Навигация">`, `</nav>`)
+	for _, want := range []string{kmName, tpName, "Без проекта"} {
+		if !strings.Contains(tree, want) {
+			t.Errorf("дерево навигации заглушки не содержит %q:\n%s", want, tree)
+		}
+	}
+	if marked := opened(t, body); marked != 0 {
+		t.Errorf("открытых пунктов навигации на заглушке %d; want ни одного", marked)
+	}
+	// Страница перезагружается, как остальные: дерево навигации на ней следует базе.
+	if seconds := refresh.FindStringSubmatch(body); seconds == nil {
+		t.Errorf("на заглушке нет автообновления:\n%s", body)
+	}
+	assertNoSecrets(t, body)
 }
 
 // TestCardPageShowsTheBreadcrumbsBeforeTheTask covers the breadcrumbs of the card: the first
@@ -1295,7 +1439,7 @@ func TestStyleSheetIsServedByThePanelBehindTheCredentials(t *testing.T) {
 	if other := get(handler, "/assets/other.css", owner, password); other.Code != http.StatusNotFound {
 		t.Errorf("GET /assets/other.css = %d; want 404", other.Code)
 	}
-	for _, target := range []string{tpTasks, "/tasks", "/tasks/1"} {
+	for _, target := range []string{tpTasks, "/tasks", "/tasks/1", "/projects/new"} {
 		body := get(handler, target, owner, password).Body.String()
 		for _, unwanted := range []string{"<style", "style=", "<script", "src=\"http", `url(`} {
 			if strings.Contains(body, unwanted) {
@@ -1310,6 +1454,65 @@ func TestStyleSheetIsServedByThePanelBehindTheCredentials(t *testing.T) {
 	}
 }
 
+// mediaBlocks returns the bodies of the blocks @media of the style sheet — from the brace that
+// opens the block to the one that closes it.
+func mediaBlocks(css string) []string {
+	var bodies []string
+	for at := 0; ; {
+		open := strings.Index(css[at:], "@media")
+		if open < 0 {
+			return bodies
+		}
+		from := strings.Index(css[at+open:], "{")
+		if from < 0 {
+			return bodies
+		}
+		from += at + open
+		depth := 0
+		for i := from; i < len(css); i++ {
+			switch css[i] {
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if depth == 0 {
+					bodies = append(bodies, css[from+1:i])
+					at = i + 1
+				}
+			}
+			if depth == 0 {
+				break
+			}
+		}
+		if depth > 0 {
+			return bodies
+		}
+	}
+}
+
+// TestTheStyleSheetLaysOutTheTopMenu covers the style sheet of the top menu: the rules of the
+// menu, of its submenu and of the hint of «Login», shown on hover and on focus; the rule
+// @media for <header> — from 360 CSS-pixels the menu needs no horizontal scrolling and the
+// submenu opens downwards. The view itself is taken by the owner on the stand.
+func TestTheStyleSheetLaysOutTheTopMenu(t *testing.T) {
+	css := string(styleSheet)
+	// Правило @media для <header>: селектор header стоит в теле блока, открывающегося @media.
+	rule := false
+	for _, block := range mediaBlocks(css) {
+		if strings.Contains(block, "header") {
+			rule = true
+		}
+	}
+	if !rule {
+		t.Errorf("в таблице стилей нет правила @media для <header>:\n%s", css)
+	}
+	for _, want := range []string{"header {", "header details ul", ".login:hover .hint", ".login:focus .hint"} {
+		if !strings.Contains(css, want) {
+			t.Errorf("таблица стилей не содержит %q — правило верхнего меню", want)
+		}
+	}
+}
+
 // TestEveryAnswerCarriesTheContentSecurityPolicy covers the header of the policy on every answer
 // — the pages, the data, the style sheet and the errors: the style comes from the panel itself
 // only, and neither script nor frame nor a foreign base or form is allowed.
@@ -1317,7 +1520,7 @@ func TestEveryAnswerCarriesTheContentSecurityPolicy(t *testing.T) {
 	handler, _ := panelFixture(t)
 	const policy = "default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 	for _, target := range []string{"/", tpTasks, looseTasks, "/tasks/1", "/state.json", "/tasks/1/state.json",
-		"/assets/panel.css", "/assets/other.css", "/tasks/999", "/projects/example/unknown/tasks"} {
+		"/projects/new", "/assets/panel.css", "/assets/other.css", "/tasks/999", "/projects/example/unknown/tasks"} {
 		for _, got := range []*httptest.ResponseRecorder{get(handler, target), get(handler, target, owner, password)} {
 			if got.Header().Get("Content-Security-Policy") != policy {
 				t.Errorf("GET %s: CSP = %q; want %q", target, got.Header().Get("Content-Security-Policy"), policy)
