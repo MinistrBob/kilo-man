@@ -53,6 +53,7 @@ Developer указывает новую заметку в описании св�
 - [sessions-only-export-tests.md](sessions-only-export-tests.md) — проверки исполнителя выгрузки: многоточие в номере сессии примера, стенд Kilo CLI молчит без `KILO_MAN_TEST_KILO`, `Decoder.More` глотает обрыв между строками.
 - [runner-tests-parallel.md](runner-tests-parallel.md) — параллельные прогоны тестов runner.
 - [stopped-developer-without-pr.md](stopped-developer-without-pr.md) — таймаут ожидания PR и снимок диффа.
+- [ui-mount-keeps-target-content.md](ui-mount-keeps-target-content.md) — Svelte mount не очищает корневой элемент: текст загрузки убирает вход; поиск `style=` по исходникам — подстрока.
 - [unconfirmed-stop.md](unconfirmed-stop.md) — пустой поиск по /proc не подтверждает остановку.
 - [usage-text-after-merge.md](usage-text-after-merge.md) — слияние веток теряет команду из текста использования.
 - [versioned-migrations.md](versioned-migrations.md) — версионированные миграции.

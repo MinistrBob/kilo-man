@@ -54,13 +54,18 @@ func (a *Auth) allows(r *http.Request) bool {
 
 // wrap passes the request to the next handler only with the credentials of the owner; without
 // them the answer is 401 and the browser asks for them. No answer is stored by a cache.
+//
+// The policy of the content on every answer (record 008, section 4) lets the browser run the
+// script of the bundle and connect to the panel for its models — both from this origin only —
+// and keeps the rest closed: no other resource, no frame, no foreign base or form, no inline
+// script or style. TestEveryAnswerCarriesTheContentSecurityPolicy fixes the value verbatim.
 func (a *Auth) wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		header := w.Header()
 		header.Set("Cache-Control", "no-store")
 		header.Set("X-Content-Type-Options", "nosniff")
 		header.Set("Referrer-Policy", "no-referrer")
-		header.Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+		header.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 		if !a.allows(r) {
 			header.Set("WWW-Authenticate", `Basic realm="kilo-man", charset="UTF-8"`)
 			http.Error(w, "Требуется вход владельца", http.StatusUnauthorized)

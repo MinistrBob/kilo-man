@@ -1,4 +1,10 @@
 <!DOCTYPE html>
+<!-- Встроенный документ панели (запись 008): единственный HTML, который отдаёт сервис web на
+     адресах страниц (задачи 008-4 и 008-5), с входом и заголовками страниц. Данных страниц в нём
+     нет: их рисует приложение — бандл ui/, /assets/main.js и /assets/main.css. Корневой элемент
+     #app держит текст и адреса моделей для случая, когда бандл не загрузился; приложение
+     заменяет их при старте (ui/main.js). Своего стиля и встроенного скрипта здесь нет — CSP их
+     не пускает. -->
 <html lang="ru">
 <head>
   <meta charset="utf-8">
@@ -7,7 +13,13 @@
   <link rel="stylesheet" href="/assets/main.css">
 </head>
 <body>
-  <div id="app"></div>
+  <noscript>
+    <p>Для работы панели нужен JavaScript. Данные открыты напрямую: модели задач и карточек — по адресам <code>/projects/&lt;owner&gt;/&lt;name&gt;/state.json</code>, <a href="/tasks/state.json">/tasks/state.json</a>, <code>/tasks/&lt;id&gt;/state.json</code>, модели настроек — <code>/projects/&lt;owner&gt;/&lt;name&gt;/settings.json</code>, <a href="/settings.json">/settings.json</a>. Правка настроек из панели без JavaScript недоступна.</p>
+  </noscript>
+  <div id="app">
+    <p>Загрузка панели…</p>
+    <p>Данные открыты напрямую: модели задач и карточек — по адресам <code>/projects/&lt;owner&gt;/&lt;name&gt;/state.json</code>, <a href="/tasks/state.json">/tasks/state.json</a>, <code>/tasks/&lt;id&gt;/state.json</code>, модели настроек — <code>/projects/&lt;owner&gt;/&lt;name&gt;/settings.json</code>, <a href="/settings.json">/settings.json</a>.</p>
+  </div>
   <script type="module" src="/assets/main.js"></script>
 </body>
 </html>
