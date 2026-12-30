@@ -31,6 +31,21 @@ var pages embed.FS
 //go:embed static/panel.css
 var styleSheet []byte
 
+// bundleScript, bundleStyle and indexHTML are the bundle of the panel — the application the
+// owner's browser runs, built from ui/ (record 008): the one module, its style sheet and the
+// embedded document that connects them. They are committed next to the sources of the panel, so
+// the build and the tests need no Node. The document is not a file under /assets: the record
+// 008-2 serves it at the addresses of the pages.
+//
+//go:embed static/main.js
+var bundleScript []byte
+
+//go:embed static/main.css
+var bundleStyle []byte
+
+//go:embed static/index.html
+var indexHTML []byte
+
 // funcs are the functions of the pages beyond the data: the labels and the time in UTC.
 var funcs = template.FuncMap{
 	"stage": StageLabel,
@@ -183,6 +198,9 @@ const (
 //	                                   the model of the overview as JSON
 //	GET /tasks/{id}/state.json         the model of the card as JSON
 //	GET /assets/panel.css              the style sheet of the pages
+//	GET /assets/main.js, /assets/main.css
+//	                                   the bundle of the panel — the application built from ui/
+//	                                   (record 008); another file under /assets is 404
 //
 // The lists are filtered by the query parameters milestone and stage and ordered by sort:
 // number is the order by the number of the issue, anything else — the newest first. The
@@ -336,15 +354,28 @@ func (p *panel) cardJSON(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, card)
 }
 
-// asset answers the style sheet of the pages, the only file under /assets; another name is
-// 404, as any unknown path.
+// assets are the files the panel answers under /assets, by name: the type of the content and
+// the embedded bytes. Another name is 404, as any unknown path. The embedded document of the
+// bundle is not among them — the record 008-2 serves it at the addresses of the pages.
+var assets = map[string]struct {
+	contentType string
+	content     []byte
+}{
+	"panel.css": {contentType: "text/css; charset=utf-8", content: styleSheet},
+	"main.js":   {contentType: "text/javascript; charset=utf-8", content: bundleScript},
+	"main.css":  {contentType: "text/css; charset=utf-8", content: bundleStyle},
+}
+
+// asset answers the static files of the panel — the style sheet of the pages and the bundle of
+// the application — from what is embedded in the binary; another name is 404.
 func (p *panel) asset(w http.ResponseWriter, r *http.Request) {
-	if name := r.PathValue("file"); name != "panel.css" {
+	file, known := assets[r.PathValue("file")]
+	if !known {
 		http.NotFound(w, r)
 		return
 	}
-	w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	w.Write(styleSheet)
+	w.Header().Set("Content-Type", file.contentType)
+	w.Write(file.content)
 }
 
 // navigationOf returns the tree of the navigation over the projects the reader counted. The
