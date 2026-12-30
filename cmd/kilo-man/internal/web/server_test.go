@@ -1,10 +1,12 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -236,6 +238,7 @@ func TestEveryRouteAsksForTheCredentials(t *testing.T) {
 		{target: looseTasks + "/state.json", code: http.StatusOK},
 		{target: "/tasks/1", code: http.StatusOK},
 		{target: "/tasks/1/state.json", code: http.StatusOK},
+		{target: "/api/tree.json", code: http.StatusOK},
 		{target: "/assets/panel.css", code: http.StatusOK},
 		{target: "/assets/main.js", code: http.StatusOK},
 		{target: "/assets/main.css", code: http.StatusOK},
@@ -1461,7 +1464,9 @@ func TestStyleSheetIsServedByThePanelBehindTheCredentials(t *testing.T) {
 // answered by the panel with the headers of the pages and the bytes of the committed files;
 // another name under /assets is 404, the embedded document of the bundle included. The bundle
 // is self-sufficient: main.js names no http(s) address as a resource and imports nothing
-// dynamically — the file is one —, main.css has no @import and no http address.
+// dynamically — the file is one —, main.css has no @import and no http address; neither has
+// a web font, and main.js carries no <style> and no style= — the styles of the components
+// leave as the external file, the policy allows no inline one.
 func TestTheBundleIsServedByThePanelBehindTheCredentials(t *testing.T) {
 	handler, _ := panelFixture(t)
 	for _, tc := range []struct{ target, contentType, file string }{
@@ -1480,14 +1485,14 @@ func TestTheBundleIsServedByThePanelBehindTheCredentials(t *testing.T) {
 		}
 	}
 	for _, unwanted := range []string{`src="http`, `src='http`, `href="http`, `href='http`,
-		"url(http", "url('http", `url("http`, "import("} {
+		"url(http", "url('http", `url("http`, "import(", "<style", "style="} {
 		if strings.Contains(string(bundleScript), unwanted) {
-			t.Errorf("main.js содержит %q; want без внешних ресурсов и динамических импортов", unwanted)
+			t.Errorf("main.js содержит %q; want без внешних ресурсов, динамических импортов и своего стиля", unwanted)
 		}
 	}
-	for _, unwanted := range []string{"@import", "url(http"} {
+	for _, unwanted := range []string{"@import", "url(http", "@font-face"} {
 		if strings.Contains(string(bundleStyle), unwanted) {
-			t.Errorf("main.css содержит %q; want без внешних ресурсов", unwanted)
+			t.Errorf("main.css содержит %q; want без внешних ресурсов и веб-шрифтов", unwanted)
 		}
 	}
 	for _, other := range []string{"/assets/other.js", "/assets/index.html", "/assets/main.js.map"} {
@@ -1497,6 +1502,94 @@ func TestTheBundleIsServedByThePanelBehindTheCredentials(t *testing.T) {
 	}
 	if len(indexHTML) == 0 {
 		t.Error("встроенный документ index.html не встроен")
+	}
+}
+
+// modelAddresses are the addresses of the models the embedded document names: the tasks and the
+// cards of a project and of the tasks without a project, and the models of the settings of the
+// record 006. The ones with a placeholder are patterns the owner fills in; the panel answers
+// the others as they are.
+var modelAddresses = []string{"/projects/<owner>/<name>/state.json", "/tasks/state.json",
+	"/tasks/<id>/state.json", "/projects/<owner>/<name>/settings.json", "/settings.json"}
+
+// TestTheEmbeddedDocumentLoadsTheBundleAndNamesTheAddressesOfTheModels covers the embedded
+// document of the bundle (record 008, sections 1, 2 and 4) — the one HTML the panel is to
+// answer at the addresses of the pages: the record 008-4 and 008-5 put it there. It holds no
+// data of the pages and no style or script of its own; it connects the style sheet and the
+// module of the bundle; and it names the addresses of the models twice — in the root element,
+// under the text the owner reads while the bundle has not loaded — the application replaces
+// the content at its start —, and in <noscript>, for the browser with JavaScript off, with the
+// text of the owner's decision. In the document and in main.js there is no <style> and no
+// style=, so no inline style meets the policy that allows none; in the document the angles of
+// the patterns are escaped, as the markup needs.
+func TestTheEmbeddedDocumentLoadsTheBundleAndNamesTheAddressesOfTheModels(t *testing.T) {
+	document := string(indexHTML)
+	if !strings.HasPrefix(document, "<!DOCTYPE html>") {
+		t.Errorf("встроенный документ начинается с %q; want <!DOCTYPE html>", firstLine(document))
+	}
+	head := between(t, document, "<head>", "</head>")
+	for _, want := range []string{`<meta charset="utf-8">`, `<meta name="viewport"`, "<title>",
+		`<link rel="stylesheet" href="/assets/main.css">`} {
+		if !strings.Contains(head, want) {
+			t.Errorf("<head> встроенного документа не содержит %q:\n%s", want, head)
+		}
+	}
+	body := between(t, document, "<body>", "</body>")
+	root := between(t, document, `<div id="app">`, "</div>")
+	noscript := between(t, document, "<noscript>", "</noscript>")
+	for _, want := range []string{"Загрузка панели…", "Данные открыты напрямую"} {
+		if !strings.Contains(root, want) {
+			t.Errorf("корневой элемент встроенного документа не содержит %q:\n%s", want, root)
+		}
+	}
+	// Текст <noscript> — от первого слова до последнего: решение владельца записи 008 (В2).
+	text := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(noscript), "</p>"))
+	if !strings.HasPrefix(text, "<p>Для работы панели нужен JavaScript. Данные открыты напрямую: "+
+		"модели задач и карточек — по адресам ") ||
+		!strings.HasSuffix(text, ". Правка настроек из панели без JavaScript недоступна.") {
+		t.Errorf("<noscript> встроенного документа без текста решения владельца:\n%s", noscript)
+	}
+	// Адреса названы в экранированной форме: разметка не принимает уголки образца за тег.
+	escaped := html.EscapeString
+	for _, address := range modelAddresses {
+		for _, part := range []string{root, noscript} {
+			if !strings.Contains(part, escaped(address)) ||
+				(escaped(address) != address && strings.Contains(part, address)) {
+				t.Errorf("встроенный документ называет адрес модели %s не так, как требует разметка:\n%s", address, part)
+			}
+		}
+	}
+	if !strings.Contains(noscript, "&lt;owner&gt;") || !strings.Contains(noscript, "&lt;name&gt;") ||
+		!strings.Contains(noscript, "&lt;id&gt;") {
+		t.Errorf("<noscript> без экранированных уголков адресов:\n%s", noscript)
+	}
+	// Адреса ведут на модели: ссылка — на адрес без образца; моделей с образцом ссылка не имеет.
+	for _, link := range regexp.MustCompile(`<a href="([^"]+)">`).FindAllStringSubmatch(document, -1) {
+		if !slices.Contains(modelAddresses, link[1]) {
+			t.Errorf("встроенный документ ссылается на %q; want адрес модели без образца", link[1])
+		}
+	}
+	const script = `<script type="module" src="/assets/main.js">`
+	if strings.Count(document, "<script") != 1 || !strings.Contains(body, script) ||
+		strings.Index(body, script) < strings.Index(body, `</div>`) {
+		t.Errorf("встроенный документ не подключивает %s после корневого элемента:\n%s", script, body)
+	}
+	// Ни в документе, ни в main.js нет своего стиля; в документе нет и внешнего ресурса.
+	for _, unwanted := range []string{"<style", "style=", "http"} {
+		if strings.Contains(document, unwanted) {
+			t.Errorf("встроенный документ содержит %q; want без своего стиля и внешних ресурсов", unwanted)
+		}
+	}
+	for _, unwanted := range []string{"<style", "style="} {
+		if strings.Contains(string(bundleScript), unwanted) {
+			t.Errorf("main.js содержит %q; want без <style> и style=", unwanted)
+		}
+	}
+	// Данных страниц в документе нет: их рисует приложение по моделям.
+	for _, data := range []string{"Активная веха", tpName, kmName, "Задача 15"} {
+		if strings.Contains(document, data) {
+			t.Errorf("встроенный документ содержит данные страниц %q", data)
+		}
 	}
 }
 
@@ -1560,14 +1653,17 @@ func TestTheStyleSheetLaysOutTheTopMenu(t *testing.T) {
 }
 
 // TestEveryAnswerCarriesTheContentSecurityPolicy covers the header of the policy on every answer
-// — the pages, the data, the style sheet and the errors: the style comes from the panel itself
-// only, and neither script nor frame nor a foreign base or form is allowed.
+// — the pages, the data, the style sheet, the bundle and the errors, with the credentials and
+// without them: the style, the script and the connections of the panel come from the panel
+// itself only — the bundle of the application (record 008) and the models it reads —, and no
+// frame, foreign base or foreign form is allowed. The value is the one of the record, verbatim:
+// a change of a directive fails here.
 func TestEveryAnswerCarriesTheContentSecurityPolicy(t *testing.T) {
 	handler, _ := panelFixture(t)
-	const policy = "default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+	const policy = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 	for _, target := range []string{"/", tpTasks, looseTasks, "/tasks/1", "/state.json", "/tasks/1/state.json",
-		"/projects/new", "/assets/panel.css", "/assets/main.js", "/assets/main.css", "/assets/other.css",
-		"/tasks/999", "/projects/example/unknown/tasks"} {
+		"/projects/new", "/api/tree.json", "/assets/panel.css", "/assets/main.js", "/assets/main.css",
+		"/assets/other.css", "/tasks/999", "/projects/example/unknown/tasks"} {
 		for _, got := range []*httptest.ResponseRecorder{get(handler, target), get(handler, target, owner, password)} {
 			if got.Header().Get("Content-Security-Policy") != policy {
 				t.Errorf("GET %s: CSP = %q; want %q", target, got.Header().Get("Content-Security-Policy"), policy)
@@ -1608,5 +1704,76 @@ func TestStateJSONCarriesTheCountersOfTheNavigation(t *testing.T) {
 		if !reflect.DeepEqual(fields, []string{"Filter", "Milestone", "Milestones", "Nav", "Runs", "Slots", "Sync", "Tasks"}) {
 			t.Errorf("GET %s: поля модели %v; want прежний состав", tc.target, fields)
 		}
+	}
+}
+
+// TestTreeJSONCarriesTheTreeOfTheNavigation covers the model of the tree of the navigation at
+// its own address (record 008, section 3, point 2): the application of the panel draws the tree
+// and the top menu on every page by it, so the address answers 200 application/json behind the
+// credentials with the model Tree as every page reads it — the registered projects by name with
+// the number of their tasks and the number of the tasks without a project, under the names of
+// the fields of Go — and with no project of a page: the address shows no set of tasks. The
+// composition is the one the tree of the navigation is built of, so the counters of the two do
+// not diverge. The reading is the one of Reader.Tree — no new query of the store, one
+// connection for reading only: the database is the same after the answer —, and the panel
+// reaches no GitHub. A storage that cannot be opened is 503 with the cause, as on every page.
+func TestTreeJSONCarriesTheTreeOfTheNavigation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		fixture func(*testing.T) (http.Handler, string)
+		want    string
+	}{
+		{name: "two projects and a task without a project", fixture: projectsFixture, want: `{"Projects":[` +
+			`{"Name":"MinistrBob/kilo-man","RepoID":"R2","Tasks":1},{"Name":"example/tp","RepoID":"R","Tasks":5}],"Loose":1,"Project":""}`},
+		{name: "no project registered", fixture: looseFixture, want: `{"Projects":[],"Loose":4,"Project":""}`},
+		{name: "neither project nor task", fixture: emptyFixture, want: `{"Projects":[],"Loose":0,"Project":""}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler, path := tc.fixture(t)
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("база до запроса: %v", err)
+			}
+			got := get(handler, "/api/tree.json", owner, password)
+			if got.Code != http.StatusOK || got.Header().Get("Content-Type") != "application/json; charset=utf-8" ||
+				got.Header().Get("Cache-Control") != "no-store" || got.Body.String() != tc.want+"\n" {
+				t.Fatalf("GET /api/tree.json = %d, %q, %s; want 200 application/json с деревом %s", got.Code,
+					got.Header().Get("Content-Type"), got.Body.String(), tc.want)
+			}
+			// Соединение только для чтения: файл базы после ответа тот же.
+			if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+				t.Errorf("база после GET /api/tree.json изменилась: %v, %d байт до и %d после", err, len(before), len(after))
+			}
+		})
+	}
+
+	// То же дерево, из которого страницы строят навигацию: проекты по именам в том же порядке и
+	// с теми же счётчиками, задачи без проекта — их числом; проект страницы не назван.
+	handler, path := projectsFixture(t)
+	tree, err := readerOf(path).Tree(context.Background())
+	if err != nil {
+		t.Fatalf("Tree() error = %v", err)
+	}
+	var model Tree
+	if got := get(handler, "/api/tree.json", owner, password); json.Unmarshal(got.Body.Bytes(), &model) != nil ||
+		!reflect.DeepEqual(model, tree) {
+		t.Errorf("GET /api/tree.json = %s; want дерево чтения %+v", got.Body.String(), tree)
+	}
+	nav := navigationOf(tree, "")
+	if len(model.Projects) != len(nav.Projects) || (nav.Loose != nil) != (model.Loose > 0) {
+		t.Fatalf("дерево JSON %+v не сходится с навигацией %+v", model, nav)
+	}
+	for i, project := range nav.Projects {
+		if project.Name != model.Projects[i].Name || project.Tasks.Count != model.Projects[i].Tasks {
+			t.Errorf("проект навигации %q с %d задачами; want %q с %d — как в дереве JSON", project.Name,
+				project.Tasks.Count, model.Projects[i].Name, model.Projects[i].Tasks)
+		}
+	}
+
+	// Базы нет: 503 с причиной и следующим шагом — как на страницах, текстом без разметки.
+	absent := panelOver(t, filepath.Join(t.TempDir(), "later", "km.sqlite"))
+	if got := get(absent, "/api/tree.json", owner, password); got.Code != http.StatusServiceUnavailable ||
+		!strings.Contains(got.Body.String(), "База недоступна") || !strings.Contains(got.Body.String(), "запустите его") {
+		t.Errorf("GET /api/tree.json без базы = %d, %q; want 503 с причиной", got.Code, got.Body.String())
 	}
 }

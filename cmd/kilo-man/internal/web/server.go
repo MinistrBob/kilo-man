@@ -34,8 +34,8 @@ var styleSheet []byte
 // bundleScript, bundleStyle and indexHTML are the bundle of the panel — the application the
 // owner's browser runs, built from ui/ (record 008): the one module, its style sheet and the
 // embedded document that connects them. They are committed next to the sources of the panel, so
-// the build and the tests need no Node. The document is not a file under /assets: the record
-// 008-2 serves it at the addresses of the pages.
+// the build and the tests need no Node. The document is not a file under /assets: the records
+// 008-4 and 008-5 serve it at the addresses of the pages; until then the pages stay templates.
 //
 //go:embed static/main.js
 var bundleScript []byte
@@ -197,6 +197,10 @@ const (
 //	GET /projects/{owner}/{name}/state.json, /tasks/state.json
 //	                                   the model of the overview as JSON
 //	GET /tasks/{id}/state.json         the model of the card as JSON
+//	GET /api/tree.json                 the model of the tree of the navigation as JSON — the
+//	                                   projects with the number of their tasks and the tasks
+//	                                   without a project —, for the application of the panel
+//	                                   (record 008)
 //	GET /assets/panel.css              the style sheet of the pages
 //	GET /assets/main.js, /assets/main.css
 //	                                   the bundle of the panel — the application built from ui/
@@ -219,6 +223,7 @@ func Handler(reader *Reader, auth *Auth) http.Handler {
 	mux.HandleFunc("GET /tasks/state.json", p.stateJSON)
 	mux.HandleFunc("GET /tasks/{id}", p.cardPage)
 	mux.HandleFunc("GET /tasks/{id}/state.json", p.cardJSON)
+	mux.HandleFunc("GET /api/tree.json", p.treeJSON)
 	mux.HandleFunc("GET /assets/{file}", p.asset)
 	return auth.wrap(mux)
 }
@@ -354,9 +359,25 @@ func (p *panel) cardJSON(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, card)
 }
 
+// treeJSON answers the model of the tree of the navigation as JSON — the projects with the
+// number of their tasks and the number of the tasks without a project. The application of the
+// panel draws the tree and the top menu on every page by it (record 008, section 3): the
+// counters of the model of the overview are counted within the filter of the page and would
+// not do. The tree is read as every page reads it — Reader.Tree, one connection for reading
+// only, no access to GitHub —; the model is the Tree the pages build the navigation of, with
+// the name of no project of a page: the address shows no set of tasks.
+func (p *panel) treeJSON(w http.ResponseWriter, r *http.Request) {
+	tree, err := p.reader.Tree(r.Context())
+	if err != nil {
+		failed(w, err, "Проект отсутствует")
+		return
+	}
+	writeJSON(w, tree)
+}
+
 // assets are the files the panel answers under /assets, by name: the type of the content and
 // the embedded bytes. Another name is 404, as any unknown path. The embedded document of the
-// bundle is not among them — the record 008-2 serves it at the addresses of the pages.
+// bundle is not among them — the records 008-4 and 008-5 serve it at the addresses of the pages.
 var assets = map[string]struct {
 	contentType string
 	content     []byte
