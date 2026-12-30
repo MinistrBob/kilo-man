@@ -28,7 +28,8 @@ secrets:
 		echo "secrets: ok"; \
 	fi
 
-check: lint test build secrets ui-lint ui-test ui-verify	@echo "check: ok"
+check: lint test build secrets ui-lint ui-test ui-verify
+	@echo "check: ok"
 
 # Интерфейс панели (ui/, запись 008). Нужен Node версии engines из ui/package.json и make ui-deps;
 # на машине без Node make check останавливается на ui-lint, а make build и go test работают —
