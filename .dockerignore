@@ -1,7 +1,9 @@
-# В контекст сборки входят только go.mod, go.sum, Makefile и cmd.
+# В контекст сборки входят go.mod, go.sum, Makefile, cmd и исходники интерфейса ui (без node_modules).
 .git
 **/*
 !go.mod
 !go.sum
 !Makefile
 !cmd/**
+!ui/**
+ui/node_modules/**

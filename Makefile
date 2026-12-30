@@ -1,6 +1,6 @@
 # Контракт с конвейером dev-pipeline: роли агентов знают только эти цели.
 
-.PHONY: deps build test lint secrets check
+.PHONY: deps build test lint secrets check ui-deps ui-build ui-lint ui-test ui-verify
 
 deps:
 	go mod download
@@ -28,5 +28,25 @@ secrets:
 		echo "secrets: ok"; \
 	fi
 
-check: lint test build secrets
+check: lint test build secrets ui-lint ui-test ui-verify
 	@echo "check: ok"
+
+# Интерфейс панели (ui/, запись 008). Нужен Node версии engines из ui/package.json и make ui-deps;
+# на машине без Node make check останавливается на ui-lint, а make build и go test работают —
+# собранный бандл закоммичен в cmd/kilo-man/internal/web/static/.
+ui-deps:
+	cd ui && npm ci
+
+ui-build:
+	cd ui && npm run build
+
+ui-lint:
+	@command -v node >/dev/null || { echo "ui-lint: нет Node — нужна версия engines из ui/package.json"; exit 1; }
+	cd ui && npm run lint
+
+ui-test:
+	cd ui && npm test
+
+# Пересборка и побайтное сравнение с закоммиченным бандлом: расхождение — отказ.
+ui-verify: ui-build
+	git diff --exit-code -- cmd/kilo-man/internal/web/static/main.js cmd/kilo-man/internal/web/static/main.css

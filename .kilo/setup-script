@@ -3,4 +3,4 @@
 # WORKTREE_PATH и REPO_PATH задаёт Kilo. Лимит времени — 5 минут.
 set -e
 cd "$WORKTREE_PATH"
-make deps
+make deps ui-deps

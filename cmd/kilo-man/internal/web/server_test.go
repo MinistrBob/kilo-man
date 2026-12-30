@@ -237,6 +237,8 @@ func TestEveryRouteAsksForTheCredentials(t *testing.T) {
 		{target: "/tasks/1", code: http.StatusOK},
 		{target: "/tasks/1/state.json", code: http.StatusOK},
 		{target: "/assets/panel.css", code: http.StatusOK},
+		{target: "/assets/main.js", code: http.StatusOK},
+		{target: "/assets/main.css", code: http.StatusOK},
 		{target: "/projects/example/unknown/tasks", code: http.StatusNotFound},
 		{target: "/projects/example/unknown/state.json", code: http.StatusNotFound},
 	} {
@@ -1454,6 +1456,50 @@ func TestStyleSheetIsServedByThePanelBehindTheCredentials(t *testing.T) {
 	}
 }
 
+// TestTheBundleIsServedByThePanelBehindTheCredentials covers the bundle of the panel — the
+// application the owner's browser runs, built from ui/ (record 008): main.js and main.css are
+// answered by the panel with the headers of the pages and the bytes of the committed files;
+// another name under /assets is 404, the embedded document of the bundle included. The bundle
+// is self-sufficient: main.js names no http(s) address as a resource and imports nothing
+// dynamically — the file is one —, main.css has no @import and no http address.
+func TestTheBundleIsServedByThePanelBehindTheCredentials(t *testing.T) {
+	handler, _ := panelFixture(t)
+	for _, tc := range []struct{ target, contentType, file string }{
+		{target: "/assets/main.js", contentType: "text/javascript; charset=utf-8", file: "static/main.js"},
+		{target: "/assets/main.css", contentType: "text/css; charset=utf-8", file: "static/main.css"},
+	} {
+		got := get(handler, tc.target, owner, password)
+		committed, err := os.ReadFile(tc.file)
+		if err != nil {
+			t.Fatalf("файл бандла %s: %v", tc.file, err)
+		}
+		if got.Code != http.StatusOK || got.Header().Get("Content-Type") != tc.contentType ||
+			got.Header().Get("Cache-Control") != "no-store" || got.Body.String() != string(committed) {
+			t.Errorf("GET %s = %d, %q, %d байт; want 200 %s с заголовками страниц и байтами %s",
+				tc.target, got.Code, got.Header().Get("Content-Type"), got.Body.Len(), tc.contentType, tc.file)
+		}
+	}
+	for _, unwanted := range []string{`src="http`, `src='http`, `href="http`, `href='http`,
+		"url(http", "url('http", `url("http`, "import("} {
+		if strings.Contains(string(bundleScript), unwanted) {
+			t.Errorf("main.js содержит %q; want без внешних ресурсов и динамических импортов", unwanted)
+		}
+	}
+	for _, unwanted := range []string{"@import", "url(http"} {
+		if strings.Contains(string(bundleStyle), unwanted) {
+			t.Errorf("main.css содержит %q; want без внешних ресурсов", unwanted)
+		}
+	}
+	for _, other := range []string{"/assets/other.js", "/assets/index.html", "/assets/main.js.map"} {
+		if got := get(handler, other, owner, password); got.Code != http.StatusNotFound {
+			t.Errorf("GET %s = %d; want 404", other, got.Code)
+		}
+	}
+	if len(indexHTML) == 0 {
+		t.Error("встроенный документ index.html не встроен")
+	}
+}
+
 // mediaBlocks returns the bodies of the blocks @media of the style sheet — from the brace that
 // opens the block to the one that closes it.
 func mediaBlocks(css string) []string {
@@ -1520,7 +1566,8 @@ func TestEveryAnswerCarriesTheContentSecurityPolicy(t *testing.T) {
 	handler, _ := panelFixture(t)
 	const policy = "default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 	for _, target := range []string{"/", tpTasks, looseTasks, "/tasks/1", "/state.json", "/tasks/1/state.json",
-		"/projects/new", "/assets/panel.css", "/assets/other.css", "/tasks/999", "/projects/example/unknown/tasks"} {
+		"/projects/new", "/assets/panel.css", "/assets/main.js", "/assets/main.css", "/assets/other.css",
+		"/tasks/999", "/projects/example/unknown/tasks"} {
 		for _, got := range []*httptest.ResponseRecorder{get(handler, target), get(handler, target, owner, password)} {
 			if got.Header().Get("Content-Security-Policy") != policy {
 				t.Errorf("GET %s: CSP = %q; want %q", target, got.Header().Get("Content-Security-Policy"), policy)

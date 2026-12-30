@@ -9,3 +9,5 @@
 web.passwd
 /data/
 /bin/
+# Зависимости интерфейса (ui/package.json) ставит make ui-deps — вне Git.
+node_modules/

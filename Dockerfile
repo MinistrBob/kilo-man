@@ -6,8 +6,22 @@ ARG GO_VERSION=1.27.4
 ARG GO_IMAGE=golang:1.27-bookworm
 ARG BASE_IMAGE=debian:bookworm-slim
 ARG NODE_IMAGE=node:22-bookworm
+ARG NODE_VERSION=22.24.0
 ARG KILO_VERSION=7.8.32
 ARG GH_VERSION=2.106.1
+
+# Сборка интерфейса панели (ui/, запись 008): бандл main.js и main.css для embed. Node есть только
+# на этом этапе; его версия равна engines в ui/package.json — при расхождении сборка падает.
+# В рабочем образе нет ни Node, ни исходников ui/.
+FROM ${NODE_IMAGE} AS ui
+ARG NODE_VERSION
+WORKDIR /src
+RUN test "$(node --version)" = "v${NODE_VERSION}" \
+    || { echo "ui: Node $(node --version), ожидалась v${NODE_VERSION} — engines в ui/package.json"; exit 1; }
+COPY ui/package.json ui/package-lock.json ./ui/
+RUN cd ui && npm ci
+COPY ui/ ./ui/
+RUN cd ui && npm run build
 
 FROM ${GO_IMAGE} AS build
 ARG GO_VERSION
@@ -16,6 +30,8 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY Makefile ./
 COPY cmd ./cmd
+# Пересобранный бандл ложится поверх закоммиченного: образ и репозиторий совпадают (make ui-verify).
+COPY --from=ui /src/cmd/kilo-man/internal/web/static/main.js /src/cmd/kilo-man/internal/web/static/main.css ./cmd/kilo-man/internal/web/static/
 RUN CGO_ENABLED=0 make build
 
 # Координатор: статический бинарник, git и сертификаты. База и журнал — в /data/km.
@@ -53,7 +69,7 @@ ENV PATH=/usr/local/go/bin:/usr/local/bin:$PATH
 RUN npm install -g --omit=dev "@kilocode/cli@${KILO_VERSION}"
 COPY --from=build /src/bin/kilo-man /usr/local/bin/kilo-man
 RUN mkdir -p /home/kilo/.local/share/kilo /home/kilo/.local/state/kilo /home/kilo/.config/kilo \
-    /home/kilo/go /home/kilo/.cache /work /var/log/kilo-man \
+    /home/kilo/go /home/kilo/.cache /home/kilo/.npm /work /var/log/kilo-man \
     && chown -R node:node /home/kilo /work /var/log/kilo-man
 ENV HOME=/home/kilo
 RUN git config --global credential.helper '!gh auth git-credential' \
