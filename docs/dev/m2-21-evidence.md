@@ -59,7 +59,6 @@ d8524c994e9ae0de5d198f3f0c8ac1c0adb176a45f31ab7c999453d2dea56e11  /opt/kilo-man/
  Container kilo-man-coordinator-run-8b07e4ca9943 Creating 
  Container kilo-man-coordinator-run-8b07e4ca9943 Created 
 {"repo":"MinistrBob/kilo-man","policy_path":"/data/km/policy-kilo-man.json","policy_version":"665ab39c3583e04678116ef83e498f3245232a4ecb681f082aaed0ff170d13d5","defaults_path":"/data/km/defaults.json","defaults_version":"d8524c994e9ae0de5d198f3f0c8ac1c0adb176a45f31ab7c999453d2dea56e11","settings":{"agent.automation":{"value":true,"source":"policy"},"agent.branch_autoupdate":{"value":false,"source":"defaults"},"app_checks":{"value":false,"source":"defaults"},"human.change":{"value":true,"source":"defaults"},"human.cleanup":{"value":true,"source":"defaults"},"human.close_issue":{"value":false,"source":"policy"},"human.exception":{"value":true,"source":"defaults"},"human.milestone":{"value":true,"source":"defaults"},"human.plan":{"value":true,"source":"defaults"},"human.pr":{"value":false,"source":"policy"},"human.production":{"value":true,"source":"defaults"},"human.protected":{"value":true,"source":"defaults"},"human.release":{"value":true,"source":"defaults"},"human.spec":{"value":true,"source":"defaults"},"interval":{"value":"30s","source":"defaults"},"label":{"value":"status:ready","source":"defaults"},"merge_method":{"value":"merge","source":"defaults"},"model":{"value":"zai-coding-plan/glm-5.4","source":"defaults"},"worktrees":{"value":"/work","source":"defaults"}}}
-EXIT=0
 ```
 
 ## Критерий 1: правка interval в работающей службе
@@ -99,7 +98,6 @@ kilo-man — координатор разработки
 
 kilo-man [--help]
 kilo-man check-spec --repo <репозиторий> --path <путь в Git> --ref <ссылка> --accepted <SHA>
-EXIT=0
 --- расходящийся --model:
 Неизвестный аргумент "--db".
 kilo-man — координатор разработки
@@ -149,7 +147,6 @@ restarting restarts=7
 ```text
 ## 2026-12-27T22:18:48Z критерий 5: полный вывод policy
 {"repo":"MinistrBob/kilo-man","policy_path":"/data/km/policy-kilo-man.json","policy_version":"2afea18bac0cd9a0a43a705933f4143ccbee7a5f6d8378f6e5188225b8deafd3","defaults_path":"/data/km/defaults.json","defaults_version":"d8524c994e9ae0de5d198f3f0c8ac1c0adb176a45f31ab7c999453d2dea56e11","settings":{"agent.automation":{"value":true,"source":"policy"},"agent.branch_autoupdate":{"value":false,"source":"defaults"},"app_checks":{"value":false,"source":"defaults"},"human.change":{"value":true,"source":"defaults"},"human.cleanup":{"value":true,"source":"defaults"},"human.close_issue":{"value":false,"source":"policy"},"human.exception":{"value":true,"source":"defaults"},"human.milestone":{"value":true,"source":"defaults"},"human.plan":{"value":true,"source":"defaults"},"human.pr":{"value":true,"source":"policy"},"human.production":{"value":true,"source":"defaults"},"human.protected":{"value":true,"source":"defaults"},"human.release":{"value":true,"source":"defaults"},"human.spec":{"value":true,"source":"defaults"},"interval":{"value":"30s","source":"defaults"},"label":{"value":"status:ready","source":"defaults"},"merge_method":{"value":"merge","source":"defaults"},"model":{"value":"zai-coding-plan/glm-5.4","source":"defaults"},"worktrees":{"value":"/work","source":"defaults"}}}
-EXIT=0
 ```
 
 ## Критерий 2: human.pr
@@ -168,7 +165,6 @@ EXIT=0
 human.pr: {'value': False, 'source': 'defaults'} defaults_version: ed4cd5178961f8d50fb74b9c5bf94b2da239ddbdc93dd3a961f88a744e312ec9
 --- merge --task 25:
 {"stage":"needs-human","reason":"допуск к мержу выполнен: PR #188 на b48fee4180df0ca97f6b912dc0dd7d331a52c20b — обязательный CI успешен, независимый PASS reviewer, исход каждого замечания подтверждён, база не менялась; нужно одобрение владельца (human.pr = true, политика 2afea18bac0cd9a0a43a705933f4143ccbee7a5f6d8378f6e5188225b8deafd3)","sha":"b48fee4180df0ca97f6b912dc0dd7d331a52c20b","merge":""}
-EXIT=0
 ```
 
 ## Критерий 6
@@ -209,3 +205,48 @@ EXIT=0
 ## 2026-12-27T22:29:54Z критерий 6 (worktrees): в политике ТП worktrees: /work/wt-003
 код 0; worktrees: {'value': '/work/wt-003', 'source': 'policy'} human.pr: {'value': False, 'source': 'policy'}
 ```
+
+## 2026-12-30T04:20:21Z критерий 3 (дополнение по четвёртому вердикту): служба без файла умолчаний с прежними флагами — три раунда
+
+Одноразовый запуск сервиса `leader` с `/work` (файл `/opt/kilo-man/coordinator/defaults.json` переименован на время запуска, затем возвращён; сервис `leader` на время проверки остановлен и запущен снова):
+
+```
+docker compose -p kilo-man -f compose.yml --env-file .env --profile lead run -d --name m221-c3 leader coordinator --db /data/km/km.sqlite --lead --project MinistrBob/kilo-man --slots 3 --worktrees /work --model zai-coding-plan/glm-5.4 --label status:ready --merge-method merge
+docker logs -t m221-c3
+```
+
+`docker logs -t` (метки времени Docker): начало раунда — строка состояния задачи 31 в каждом раунде; пауза между раундами — `interval` 30 с плюс длительность обхода.
+
+```
+2026-12-30T04:20:21.500536598Z умолчания: файл /data/km/defaults.json отсутствует, действуют вшитые значения
+2026-12-30T04:20:21.500669587Z задача 31: needs-human таймаут ТП 30m0s с конца вызова, PR с веткой feature/205-issue в develop не найден: вызов developer завершился без ошибки; снимок worktree: локальный дифф не получен: worktree задачи недоступен координатору: в контейнерном режиме worktree задачи лежит в контейнере вызова
+2026-12-30T04:20:58.945625249Z задача 31: needs-human таймаут ТП 30m0s с конца вызова, PR с веткой feature/205-issue в develop не найден: вызов developer завершился без ошибки; снимок worktree: локальный дифф не получен: worktree задачи недоступен координатору: в контейнерном режиме worktree задачи лежит в контейнере вызова
+2026-12-30T04:21:32.522083971Z задача 31: needs-human таймаут ТП 30m0s с конца вызова, PR с веткой feature/205-issue в develop не найден: вызов developer завершился без ошибки; снимок worktree: локальный дифф не получен: worktree задачи недоступен координатору: в контейнерном режиме worktree задачи лежит в контейнере вызова
+```
+
+Три раунда: `04:20:21Z` → `04:20:58Z` → `04:21:32Z` (37 и 34 секунды — пауза 30 с и обход GitHub); строка «умолчания: файл /data/km/defaults.json отсутствует, действуют вшитые значения» — та же, что в `03-no-defaults-file.txt`.
+
+Прежняя политика из копии — SHA-256:
+
+```
+665ab39c3583e04678116ef83e498f3245232a4ecb681f082aaed0ff170d13d5  /home/bobrovsky/kilo-work/kilo-man/scratch/db-backup/m2-21-20261228/coordinator/policy-kilo-man.json
+```
+
+`policy` на момент дополнения (30.12, после проверок критериев 2 и 6 и standing-политики `human.pr: false`, `human.close_issue: false`): код 0.
+
+```
+## 2026-12-30T04:22:19Z policy --db /data/km/km.sqlite --project MinistrBob/kilo-man
+ Container kilo-man-leader-1 Running 
+ Container kilo-man-coordinator-1 Running 
+ Container kilo-man-web-1 Running 
+ Container kilo-man-entry-1 Running 
+ Container kilo-man-coordinator-run-c7c3965b4b38 Creating 
+ Container kilo-man-coordinator-run-c7c3965b4b38 Created 
+{"repo":"MinistrBob/kilo-man","policy_path":"/data/km/policy-kilo-man.json","policy_version":"9f3b59258cd0a299744f92aa5e57057ac6ace2c94faa0ff6f20150d1091c7a66","defaults_path":"/data/km/defaults.json","defaults_version":"ed4cd5178961f8d50fb74b9c5bf94b2da239ddbdc93dd3a961f88a744e312ec9","settings":{"agent.automation":{"value":true,"source":"policy"},"agent.branch_autoupdate":{"value":false,"source":"defaults"},"app_checks":{"value":false,"source":"defaults"},"human.change":{"value":true,"source":"defaults"},"human.cleanup":{"value":true,"source":"defaults"},"human.close_issue":{"value":false,"source":"policy"},"human.exception":{"value":true,"source":"defaults"},"human.milestone":{"value":true,"source":"defaults"},"human.plan":{"value":true,"source":"defaults"},"human.pr":{"value":false,"source":"policy"},"human.production":{"value":true,"source":"defaults"},"human.protected":{"value":true,"source":"defaults"},"human.release":{"value":true,"source":"defaults"},"human.spec":{"value":true,"source":"defaults"},"interval":{"value":"30s","source":"defaults"},"label":{"value":"status:ready","source":"defaults"},"merge_method":{"value":"merge","source":"defaults"},"model":{"value":"zai-coding-plan/glm-5.4","source":"defaults"},"worktrees":{"value":"/work","source":"policy"}}}
+```
+
+## 2026-12-30 решения владельца (сессия координатора, дословно)
+
+Критерий 2: «Критерий 2 - принимаю» — мерж без одобрения выполнен службой (запись попытки 26: «…решение КМ: human.pr = false (умолчания ed4cd517…); одобрение не требуется, шаг мержа оценит допуск по правилу политики» → «PR #188 слит…»), ручного мержа не было; принято как расхождение с протоколом. Вид обращения 41 — `protected` (PR #188 изменяет гейты, `human.protected = true`).
+
+Критерий 7: «Критерий 7 - да» — `compose.override.yml` в каталоге Compose пуст (0 байт): секций и секретов нет, флагов службе не передаёт.
