@@ -1,0 +1,25 @@
+{
+  "name": "kilo-man-ui",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Панель владельца kilo-man — приложение Svelte; собирается в cmd/kilo-man/internal/web/static (docs/changes/008-panel-svelte.md).",
+  "engines": {
+    "node": "22.24.0"
+  },
+  "scripts": {
+    "build": "vite build",
+    "lint": "svelte-check --fail-on-warnings",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "7.4.0",
+    "@testing-library/svelte": "5.4.2",
+    "jsdom": "31.3.0",
+    "svelte": "5.64.0",
+    "svelte-check": "4.8.2",
+    "typescript": "6.0.3",
+    "vite": "8.4.6",
+    "vitest": "5.1.2"
+  }
+}

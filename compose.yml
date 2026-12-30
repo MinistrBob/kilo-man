@@ -35,6 +35,8 @@ x-executor: &executor
     # Кэши стека тестового ТП: модули и сборка Go.
     - ${KILO_MAN_EXECUTOR_DATA:?}/go:/home/kilo/go
     - ${KILO_MAN_EXECUTOR_DATA:?}/go-build:/home/kilo/.cache
+    # Кэш npm — пакеты интерфейса панели (ui/) не скачиваются заново на каждую задачу.
+    - ${KILO_MAN_EXECUTOR_DATA:?}/npm:/home/kilo/.npm
 
 services:
   coordinator:
@@ -77,6 +79,8 @@ services:
       - ${KILO_MAN_EXECUTOR_DATA:?}/go:/home/kilo/go
       - --executor-binds
       - ${KILO_MAN_EXECUTOR_DATA:?}/go-build:/home/kilo/.cache
+      - --executor-binds
+      - ${KILO_MAN_EXECUTOR_DATA:?}/npm:/home/kilo/.npm
       - --executor-env-file
       - /run/kilo-man/executor.env
     volumes:
@@ -141,6 +145,8 @@ services:
       - ${KILO_MAN_EXECUTOR_DATA:?}/go:/home/kilo/go
       - --executor-binds
       - ${KILO_MAN_EXECUTOR_DATA:?}/go-build:/home/kilo/.cache
+      - --executor-binds
+      - ${KILO_MAN_EXECUTOR_DATA:?}/npm:/home/kilo/.npm
       - --executor-env-file
       - /run/kilo-man/executor.env
     volumes:
