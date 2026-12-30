@@ -21,5 +21,10 @@ jobs:
           go-version-file: go.mod
           cache: false
 
-      - run: make deps
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: ui/package.json
+          cache: false
+
+      - run: make deps ui-deps
       - run: make check
