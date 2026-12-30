@@ -1,0 +1,597 @@
+/* Единая таблица стилей панели (ui/style.css, запись 008): в начале — токены двух тем, светлая в :root
+   и тёмная в :root внутри @media (prefers-color-scheme: dark); дальше база, каркас (верхнее меню,
+   дерево навигации, рабочая область), компоненты и правила узкого окна. Значения визуального языка —
+   только токены (запись 007, раздел 2): вне блоков темы нет литералов цвета, размеров в rem и em;
+   px вне блоков — только рамки, линии и кольцо фокуса (1–4px) и пороги @media. Внешних ресурсов и
+   веб-шрифтов нет; переходы — не длиннее 150ms, только для наведения и фокуса. */
+
+:root {
+  color-scheme: light;
+
+  /* Нейтральные: фон страницы, поверхность (панели, меню), текст, линии. */
+  --background: #f5f8fa;
+  --surface: #ffffff;
+  --text: #101d2e;
+  --text-muted: #4b5f78;
+  --border: #cfd9e6;
+  --border-strong: #5b6f88;
+
+  /* Акцент один: ссылки, открытый пункт навигации, основная кнопка. Мягкий фон — акцент на
+     поверхности через color-mix(). */
+  --accent: #007463;
+  --accent-soft: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  --on-accent: #ffffff;
+
+  /* Ссылки наружу — на GitHub. */
+  --link-external: #2c5cd4;
+
+  /* Кольцо фокуса. */
+  --focus: #0e1218;
+
+  /* Пять тонов: насыщенный (рамка, линия состояния, текст контурной «пилюли»), мягкий фон и текст на
+     нём; мягкий фон — 12% тона на поверхности. */
+  --info: #0369a1;
+  --info-soft: color-mix(in srgb, var(--info) 12%, var(--surface));
+  --on-info-soft: #101d2e;
+  --success: #047857;
+  --success-soft: color-mix(in srgb, var(--success) 12%, var(--surface));
+  --on-success-soft: #101d2e;
+  --warning: #a34c07;
+  --warning-soft: color-mix(in srgb, var(--warning) 12%, var(--surface));
+  --on-warning-soft: #101d2e;
+  --danger: #be123c;
+  --danger-soft: color-mix(in srgb, var(--danger) 12%, var(--surface));
+  --on-danger-soft: #101d2e;
+  --neutral: #4b5f78;
+  --neutral-soft: color-mix(in srgb, var(--neutral) 12%, var(--surface));
+  --on-neutral-soft: #101d2e;
+
+  /* Тени двух уровней: верхнее меню и подсказки — первый, раскрытое подменю — второй. */
+  --shadow-1: 0 1px 2px rgba(15, 28, 46, 0.05), 0 10px 28px rgba(15, 28, 46, 0.07);
+  --shadow-2: 0 16px 44px rgba(15, 28, 46, 0.14), 0 2px 8px rgba(15, 28, 46, 0.06);
+
+  /* Типографика: системный стек шрифтов (веб-шрифтов нет), шкала шести размеров, база 16px с
+     межстрочным 1.5, у заголовков 1.25; числа и время — tabular-nums (в базе). */
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --fs-12: 12px;
+  --fs-14: 14px;
+  --fs-16: 16px;
+  --fs-20: 20px;
+  --fs-24: 24px;
+  --fs-32: 32px;
+  --leading: 1.5;
+  --leading-tight: 1.25;
+  --weight-medium: 500;
+  --weight-bold: 600;
+  --weight-strong: 700;
+
+  /* Отступы с шагом 4px; имя — шаг. */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-12: 48px;
+
+  /* Скругления: мелкие метки, элементы управления, карточки и панели, полное — «пилюля». */
+  --radius-s: 4px;
+  --radius-m: 6px;
+  --radius-l: 8px;
+  --radius-pill: 999px;
+
+  /* Боковая колонка навигации. */
+  --side: 224px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+
+    --background: #0e1218;
+    --surface: #151c27;
+    --text: #f0f5fc;
+    --text-muted: #97a8bf;
+    --border: #273246;
+    --border-strong: #6b7f9e;
+
+    --accent: #5de4c7;
+    --accent-soft: color-mix(in srgb, var(--accent) 10%, var(--surface));
+    --on-accent: #041214;
+
+    --link-external: #7ba8ff;
+
+    --focus: #7ba8ff;
+
+    --info: #59b4ff;
+    --info-soft: color-mix(in srgb, var(--info) 12%, var(--surface));
+    --on-info-soft: #f0f5fc;
+    --success: #3cd6ad;
+    --success-soft: color-mix(in srgb, var(--success) 12%, var(--surface));
+    --on-success-soft: #f0f5fc;
+    --warning: #f0b34c;
+    --warning-soft: color-mix(in srgb, var(--warning) 12%, var(--surface));
+    --on-warning-soft: #f0f5fc;
+    --danger: #ff8c8c;
+    --danger-soft: color-mix(in srgb, var(--danger) 12%, var(--surface));
+    --on-danger-soft: #f0f5fc;
+    --neutral: #97a8bf;
+    --neutral-soft: color-mix(in srgb, var(--neutral) 12%, var(--surface));
+    --on-neutral-soft: #f0f5fc;
+
+    --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.42), 0 14px 36px rgba(0, 0, 0, 0.28);
+    --shadow-2: 0 18px 54px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.35);
+  }
+}
+
+/* База. */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  background: var(--background);
+  scrollbar-color: var(--border) transparent;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  margin: 0;
+  font: var(--fs-16) / var(--leading) var(--font);
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  background: var(--background);
+}
+
+h1,
+h2,
+h3 {
+  margin: 0;
+  font-weight: var(--weight-bold);
+  line-height: var(--leading-tight);
+}
+
+h1 {
+  font-size: var(--fs-24);
+}
+
+h2 {
+  font-size: var(--fs-20);
+}
+
+h3 {
+  font-size: var(--fs-16);
+}
+
+p,
+ul {
+  margin: 0;
+}
+
+ul {
+  padding: 0;
+  list-style: none;
+}
+
+a {
+  color: var(--accent);
+}
+
+a:hover {
+  text-decoration-thickness: 2px;
+}
+
+code {
+  font-family: var(--mono);
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* Переходы — только наведение и фокус, не длиннее 150ms. */
+.brand,
+.menu-button,
+.submenu a,
+.nav-link,
+.theme-switch button {
+  transition:
+    background-color 120ms,
+    color 120ms,
+    border-color 120ms;
+}
+
+/* Верхнее меню: полоса на всю ширину над навигацией и рабочей областью — слева название программы и
+   меню «Проекты», справа переключатель темы и «Login» с подсказкой при наведении и фокусе. */
+
+.top {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  background: color-mix(in srgb, var(--surface) 84%, var(--background));
+  border-bottom: 1px solid var(--border);
+  box-shadow: var(--shadow-1);
+}
+
+.brand {
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-m);
+  color: var(--text);
+  font-weight: var(--weight-bold);
+  text-decoration: none;
+}
+
+.menu {
+  position: relative;
+}
+
+.menu-button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  background: var(--background);
+  color: var(--text-muted);
+  font: inherit;
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+}
+
+.submenu {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  z-index: 6;
+  min-width: 100%;
+  margin-top: var(--space-1);
+  padding: var(--space-1);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  box-shadow: var(--shadow-2);
+}
+
+.submenu a {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-m);
+  color: var(--text);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.theme-switch {
+  display: inline-flex;
+  gap: var(--space-1);
+  margin-left: auto;
+  padding: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  background: var(--background);
+}
+
+.theme-switch button {
+  padding: var(--space-1) var(--space-3);
+  border: 0;
+  border-radius: var(--radius-m);
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: var(--fs-14);
+  cursor: pointer;
+}
+
+.login {
+  position: relative;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-m);
+  color: var(--text-muted);
+}
+
+.login .hint {
+  display: none;
+  position: absolute;
+  top: 100%;
+  right: 0;
+  z-index: 6;
+  width: max-content;
+  max-width: var(--side);
+  margin-top: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  background: var(--surface);
+  box-shadow: var(--shadow-1);
+  color: var(--text);
+  font-size: var(--fs-14);
+}
+
+.brand:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.menu-button:hover,
+.menu-button[aria-expanded="true"] {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--border));
+  color: var(--text);
+}
+
+.submenu a:hover,
+.nav-link:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.theme-switch button:hover {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.theme-switch button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: var(--weight-bold);
+}
+
+.login:hover .hint,
+.login:focus .hint {
+  display: block;
+}
+
+/* Макет: дерево навигации слева, рабочая область справа. */
+
+.layout {
+  display: grid;
+  flex: 1 0 auto;
+  grid-template-columns: var(--side) minmax(0, 1fr);
+  align-items: start;
+}
+
+nav[aria-label="Навигация"] {
+  padding: var(--space-4) var(--space-3);
+  overflow-wrap: anywhere;
+  background: color-mix(in srgb, var(--surface) 70%, var(--background));
+  border-right: 1px solid var(--border);
+}
+
+nav[aria-label="Навигация"] > ul + ul {
+  margin-top: var(--space-4);
+}
+
+.nav-caption {
+  margin: 0 0 var(--space-2);
+  padding: 0 var(--space-3);
+  color: var(--text-muted);
+  font-size: var(--fs-12);
+  font-weight: var(--weight-bold);
+  text-transform: uppercase;
+}
+
+.nav-name {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+  padding: var(--space-1) var(--space-3);
+  color: var(--text);
+  font-size: var(--fs-14);
+  font-weight: var(--weight-bold);
+}
+
+nav[aria-label="Навигация"] li ul {
+  margin-left: var(--space-4);
+  padding-left: var(--space-2);
+  border-left: 1px solid var(--border);
+}
+
+.nav-link {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-m);
+  color: var(--text-muted);
+  font-size: var(--fs-14);
+  text-decoration: none;
+}
+
+.nav-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.nav-name .icon {
+  color: var(--text-muted);
+}
+
+.nav-link[aria-current="page"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: var(--weight-bold);
+}
+
+.nav-link[aria-current="page"]::before {
+  content: "";
+  position: absolute;
+  top: var(--space-2);
+  bottom: var(--space-2);
+  left: 0;
+  width: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+}
+
+.nav-link .count {
+  padding: 0 var(--space-2);
+  font-weight: var(--weight-medium);
+}
+
+.nav-link[aria-current="page"] .count {
+  --tone: var(--accent);
+}
+
+.layout > main {
+  min-width: 0;
+  padding: var(--space-6);
+}
+
+/* Хлебные крошки — первая строка рабочей области карточки; последнее звено — текст. */
+
+nav[aria-label="Хлебные крошки"] p {
+  margin: 0 0 var(--space-4);
+  overflow-wrap: anywhere;
+  color: var(--text-muted);
+}
+
+nav[aria-label="Хлебные крошки"] .current {
+  color: var(--text);
+  font-weight: var(--weight-medium);
+}
+
+/* «Пилюля»: тон задаёт смысл (--tone, --tone-soft, --on-tone-soft), форма — по тону: заполненная,
+   требующая действия (рамка и жирный текст) или контурная; фон и рамка — через color-mix() с токенами. */
+
+.pill {
+  --tone: var(--neutral);
+  --tone-soft: var(--neutral-soft);
+  --on-tone-soft: var(--on-neutral-soft);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  font-size: var(--fs-12);
+  font-weight: var(--weight-bold);
+  line-height: var(--leading-tight);
+  white-space: nowrap;
+}
+
+.pill--info {
+  --tone: var(--info);
+  --tone-soft: var(--info-soft);
+  --on-tone-soft: var(--on-info-soft);
+}
+
+.pill--success {
+  --tone: var(--success);
+  --tone-soft: var(--success-soft);
+  --on-tone-soft: var(--on-success-soft);
+}
+
+.pill--warning {
+  --tone: var(--warning);
+  --tone-soft: var(--warning-soft);
+  --on-tone-soft: var(--on-warning-soft);
+}
+
+.pill--danger {
+  --tone: var(--danger);
+  --tone-soft: var(--danger-soft);
+  --on-tone-soft: var(--on-danger-soft);
+}
+
+.pill--neutral {
+  --tone: var(--neutral);
+  --tone-soft: var(--neutral-soft);
+  --on-tone-soft: var(--on-neutral-soft);
+}
+
+.pill--outline {
+  background: transparent;
+  border-color: var(--tone);
+  color: var(--tone);
+}
+
+.pill--action {
+  background: var(--tone-soft);
+  border-color: var(--tone);
+  color: var(--on-tone-soft);
+  font-weight: var(--weight-strong);
+}
+
+.pill--filled {
+  background: var(--tone-soft);
+  border-color: color-mix(in srgb, var(--tone) 24%, transparent);
+  color: var(--on-tone-soft);
+}
+
+/* Значок — декоративный, размер 16px из шкалы. */
+
+.icon {
+  flex: none;
+  width: var(--fs-16);
+  height: var(--fs-16);
+}
+
+/* Состояние страницы: текст причины ошибки модели — макет на месте. */
+
+.state {
+  margin: 0 0 var(--space-4);
+  padding: var(--space-3) var(--space-4);
+  border-left: 3px solid var(--danger);
+  border-radius: var(--radius-s);
+  background: var(--danger-soft);
+  color: var(--on-danger-soft);
+}
+
+/* Узкое окно: от 360 CSS-px навигация над рабочей областью, подменю верхнего меню — в потоке, полоса
+   меню переносится. */
+
+@media (max-width: 960px) {
+  .top {
+    flex-wrap: wrap;
+  }
+
+  .submenu {
+    position: static;
+  }
+
+  .submenu a {
+    white-space: normal;
+  }
+
+  .layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  nav[aria-label="Навигация"] {
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .layout > main {
+    padding: var(--space-4);
+  }
+}
+
+/* ОС просит меньше движения — переходы отключены. */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none;
+  }
+}
