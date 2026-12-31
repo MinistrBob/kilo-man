@@ -353,8 +353,14 @@ func TestCallReturnsCauseAndGivesBackSlotWhenStartIsRefused(t *testing.T) {
 // headroom is the timeout of a call whose role or descendant has to get started on a loaded
 // runner before what is checked happens: a role that ends by itself has to end before the
 // timeout, and a role ended by the timeout has to have started its descendant by then. A call
-// that ends before that tells nothing about the check, so the bound stays wide.
+// that ends before that tells nothing about the check — the descendant is missing and the test
+// falls with «потомок не успел начаться» —, so the bound stays wide. Every scenario of the
+// stand-in that reads the descendant after the call runs under it, through Run and Call alike.
 const headroom = 20 * time.Second
+
+// hangBound is the bound of a call under the headroom: twice the timeout, so that a hang is
+// reported only after the timeout ran out and the stop of the call was looked at.
+const hangBound = 2 * headroom
 
 func TestCallReleasesSlotAfterConfirmedStop(t *testing.T) {
 	// sleep: the role with a descendant in the group ends by the timeout; leave: it ends by
@@ -398,10 +404,10 @@ func TestCallKeepsSlotAndWorktreeWhileDescendantLeftTheGroupLives(t *testing.T) 
 			task, attempt := f.reserved.Task.ID, f.reserved.Attempt.ID
 			scenario(t, f.dir, "mode", mode)
 			slow := f.command
-			slow.Timeout = 2 * time.Second
+			slow.Timeout = headroom
 
 			stopEscaped(t, f.dir)
-			got := bounded(t, 20*time.Second, func() callOf {
+			got := bounded(t, hangBound, func() callOf {
 				call, err := f.calls.Call(ctx, task, slow)
 				return callOf{call: call, err: err}
 			})
@@ -469,15 +475,12 @@ func (f *fixture) vanished(t *testing.T, mode string) (store.Call, int) {
 	task, attempt := f.reserved.Task.ID, f.reserved.Attempt.ID
 	scenario(t, f.dir, "mode", mode)
 	slow := f.command
-	slow.Timeout = 2 * time.Second // vanish: the role waits for the timeout
-	bound := 20 * time.Second
-	if mode == "vanish-leave" {
-		// The role ends by itself: the timeout is a bound that must not run out, and the hang
-		// is reported only after it.
-		slow.Timeout, bound = headroom, 30*time.Second
-	}
+	// vanish: the role waits for the timeout, which has to run out only after it started its
+	// descendant; vanish-leave: the role ends by itself, and the timeout is a bound that must
+	// not run out. Both are the headroom; the hang is reported only after it.
+	slow.Timeout = headroom
 	stopEscaped(t, f.dir)
-	got := bounded(t, bound, func() callOf {
+	got := bounded(t, hangBound, func() callOf {
 		call, err := f.calls.Call(ctx, task, slow)
 		return callOf{call: call, err: err}
 	})

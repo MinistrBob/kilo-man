@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -223,17 +224,29 @@ func TestExecutorStopCancelsActiveCall(t *testing.T) {
 
 // awaitEscaped waits until the descendant of the stand-in has left the group of the role and
 // writes its pulse, and returns its pid. Before the pulse the descendant may still die with the
-// group of the role.
+// group of the role. The role names the pid before it waits for the pulse, but the pulse comes
+// from the descendant: under load it may be seen while the pid is not readable yet, so the wait
+// goes on until both are there.
 func awaitEscaped(t *testing.T, dir string) int {
 	t.Helper()
 	for start := time.Now(); ; time.Sleep(20 * time.Millisecond) {
-		if heartbeat(dir) != "" {
+		if heartbeat(dir) != "" && pidNamed(dir) {
 			return escaped(t, dir)
 		}
 		if time.Since(start) > 10*time.Second {
 			t.Fatalf("потомок стенда не начался: %q", invocations(t, dir))
 		}
 	}
+}
+
+// pidNamed reports whether the scenario directory holds the whole pid of the descendant.
+func pidNamed(dir string) bool {
+	content, err := os.ReadFile(filepath.Join(dir, "pids"))
+	if err != nil {
+		return false
+	}
+	_, err = strconv.Atoi(string(content))
+	return err == nil
 }
 
 func TestExecutorRefusesUnknownRepeatedAndSecondCall(t *testing.T) {
