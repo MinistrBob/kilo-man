@@ -9,7 +9,7 @@ import Crumbs from './Crumbs.svelte'
 // название — текстом (разметка из модели не исполняется).
 const text = (element: Element) => element.textContent?.replace(/\s+/g, ' ').trim() ?? ''
 
-it('крошки карточки: <nav aria-label="Хлебные крошки">, «Задачи › #15 <название>», «Задачи» — на /', () => {
+it('крошки карточки: <nav aria-label="Хлебные крошки">, «Задачи › #15 <название>», «Задачи» — на задачи проекта', () => {
 	const { container } = render(Crumbs, { crumbs: cardCrumbs(models.card, models.tree) })
 	const nav = screen.getByRole('navigation', { name: 'Хлебные крошки' })
 	expect(container.querySelector('nav')?.firstElementChild?.tagName).toBe('P')
