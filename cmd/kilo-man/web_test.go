@@ -116,18 +116,19 @@ func TestWebServesTheStoredStateUntilStopped(t *testing.T) {
 	})
 	awaitText(t, service.stderr, "Панель слушает")
 	// База фикстуры не регистрирует проект — установка режима M1: прежний адрес списка ведёт на
-	// задачи без проекта, и страница приходит с того адреса.
+	// задачи без проекта. Страница приходит с того адреса встроенным документом приложения —
+	// с бандлом и без автообновления: модель перечитывает приложение (запись 008).
 	moved := awaitPanel(t, address, "/", true)
 	moved.Body.Close()
 	if moved.StatusCode != http.StatusPermanentRedirect || moved.Header.Get("Location") != "/tasks" {
 		t.Errorf("GET / = %d, Location %q; want 308 на /tasks", moved.StatusCode, moved.Header.Get("Location"))
 	}
-	page := awaitPanel(t, address, "/tasks", true)
-	body, _ := io.ReadAll(page.Body)
-	page.Body.Close()
-	if page.StatusCode != http.StatusOK || !strings.Contains(string(body), "#"+strconv.Itoa(reserved.Task.Number)) ||
-		!strings.Contains(string(body), `<meta http-equiv="refresh" content="20">`) {
-		t.Errorf("GET /tasks = %d, %s; want 200 с задачей и автообновлением", page.StatusCode, body)
+	assertPanelDocument(t, awaitPanel(t, address, "/tasks", true))
+	model := awaitPanel(t, address, "/tasks/state.json", true)
+	body, _ := io.ReadAll(model.Body)
+	model.Body.Close()
+	if model.StatusCode != http.StatusOK || !strings.Contains(string(body), "#"+strconv.Itoa(reserved.Task.Number)) {
+		t.Errorf("GET /tasks/state.json = %d, %s; want 200 с задачей", model.StatusCode, body)
 	}
 	denied := awaitPanel(t, address, "/tasks", false)
 	denied.Body.Close()
@@ -136,6 +137,23 @@ func TestWebServesTheStoredStateUntilStopped(t *testing.T) {
 	}
 	if code := service.stop(t, cancel); code != 0 {
 		t.Errorf("web завершился с кодом %d; want 0 после отмены", code)
+	}
+}
+
+// assertPanelDocument checks that the answer of the panel is the embedded document of the
+// application (запись 008): 200 text/html with the bundle and without the tag of the reload.
+func assertPanelDocument(t *testing.T, page *http.Response) {
+	t.Helper()
+	body, err := io.ReadAll(page.Body)
+	page.Body.Close()
+	if err != nil {
+		t.Errorf("тело страницы: %v", err)
+	}
+	if page.StatusCode != http.StatusOK || !strings.HasPrefix(page.Header.Get("Content-Type"), "text/html") ||
+		!strings.Contains(string(body), `/assets/main.js`) || !strings.Contains(string(body), `/assets/main.css`) ||
+		strings.Contains(string(body), `http-equiv="refresh"`) {
+		t.Errorf("GET %s = %d, %q, %s; want 200 text/html — документ с бандлом и без автообновления",
+			page.Request.URL.Path, page.StatusCode, page.Header.Get("Content-Type"), body)
 	}
 }
 
@@ -159,7 +177,7 @@ func TestWebAnswers503UntilTheCoordinatorOpensTheDatabase(t *testing.T) {
 	}
 
 	// Координатор открывает базу: следующий запрос панели отвечает сохранённым состоянием —
-	// прежний адрес списка перенаправляет на задачи без проекта, там та же задача.
+	// прежний адрес списка перенаправляет на задачи без проекта, там документ и модель с задачей.
 	if err := os.MkdirAll(filepath.Dir(absent), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -178,11 +196,12 @@ func TestWebAnswers503UntilTheCoordinatorOpensTheDatabase(t *testing.T) {
 	if moved.StatusCode != http.StatusPermanentRedirect || moved.Header.Get("Location") != "/tasks" {
 		t.Errorf("GET / после создания базы = %d, Location %q; want 308 на /tasks", moved.StatusCode, moved.Header.Get("Location"))
 	}
-	page := awaitPanel(t, address, "/tasks", true)
+	assertPanelDocument(t, awaitPanel(t, address, "/tasks", true))
+	page := awaitPanel(t, address, "/tasks/state.json", true)
 	body, err = io.ReadAll(page.Body)
 	page.Body.Close()
 	if page.StatusCode != http.StatusOK || !strings.Contains(string(body), "#"+strconv.Itoa(reserved.Task.Number)) {
-		t.Errorf("GET /tasks после создания базы = %d, %s; want 200 с задачей", page.StatusCode, body)
+		t.Errorf("GET /tasks/state.json после создания базы = %d, %s; want 200 с задачей", page.StatusCode, body)
 	}
 	if code := service.stop(t, cancel); code != 0 {
 		t.Errorf("web завершился с кодом %d; want 0 после отмены", code)
