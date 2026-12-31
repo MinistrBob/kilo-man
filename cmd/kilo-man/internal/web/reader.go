@@ -293,18 +293,22 @@ type Reader struct {
 	// env is the file of the parameters of the stand the block «Окружение стенда» reads — .env of
 	// the directory of Compose: standEnv for the service, another file in the tests.
 	env string
+	// user is the name of the owner of the login — the flag --user —, the author of the entries of
+	// the journal of the changes of the settings the saving writes (record 006, section 5, point 10).
+	user string
 }
 
 // New returns the reader of the source with the common limit of the slots, the flag --slots of
-// the dispatcher. now is the clock of the reader, time.Now when nil.
-func New(source *Source, slotLimit int, now func() time.Time) *Reader {
+// the dispatcher, and the name of the owner of the login — the flag --user —, the author of the
+// journal of the settings. now is the clock of the reader, time.Now when nil.
+func New(source *Source, slotLimit int, now func() time.Time, user string) *Reader {
 	if slotLimit < 1 {
 		slotLimit = 1
 	}
 	if now == nil {
 		now = time.Now
 	}
-	return &Reader{source: source, slotLimit: slotLimit, now: now, env: standEnv}
+	return &Reader{source: source, slotLimit: slotLimit, now: now, env: standEnv, user: user}
 }
 
 // Overview returns the state of the scope for the owner — the sync with GitHub, the active

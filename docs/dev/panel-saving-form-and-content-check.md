@@ -1,8 +1,9 @@
 # `curl -F` шлёт multipart, а файл до записи проверяет `policy` по содержимому
 
 Компоненты и пути: Веб-панель владельца — `cmd/kilo-man/internal/web/saving.go` (`formOf`,
-`saveSettings`, `saved`), `cmd/kilo-man/internal/policy/check.go` (`CheckPolicy`, `CheckDefaults`),
-тесты `web/saving_test.go`, `policy/check_test.go`
+`saveSettings`, `saved`), `cmd/kilo-man/internal/web/journal.go` (`appendJournal`, `changesOf`),
+`cmd/kilo-man/internal/policy/check.go` (`CheckPolicy`, `CheckDefaults`),
+тесты `web/saving_test.go`, `web/journal_test.go`, `policy/check_test.go`
 
 ## Что случилось
 
@@ -42,5 +43,12 @@
   записи читать обратно и сверять байты с проверенным содержимым.
 - Для 303 использовать `saved` (или `http.Redirect` с `StatusSeeOther`), не `moved`.
 - Рядом с `POST` держать шаблон `GET` того же адреса (`settingsPage`), пока страницу не отдаёт
-  запись 008-5: `GET` остаётся 404, остальные методы получают 405 от `ServeMux` с `Allow: GET, POST`.
+  запись 008-5:    `GET` остаётся 404, остальные методы получают 405 от `ServeMux` с `Allow: GET, POST`.
 - В тестах сравнивать значения JSON через `sameJSON` (разбор в `any`), а не по тексту.
+- Запись журнала настроек после записи в файл и чтения обратно не сравнивать с эталоном через
+  `reflect.DeepEqual` (issue #198, `web/journal_test.go`): время, прочитанное `parseRFC3339` из
+  `…Z`, несёт локацию `Local` на хосте с нулевым смещением и `FixedZone` на ином, а время часов
+  — `nil` (UTC); `json.RawMessage` отсутствовавшего значения — `nil` в памяти и `"null"` после
+  чтения. Вывод `%+v` у обоих одинаков, тест падает без видимой причины. Сравнивать по JSON-тексту
+  обеих сторон — `sameEntry` в `journal_test.go`: `json.Marshal` обе разницы стирает, а время
+  модели в `changesOf` приводится к UTC.

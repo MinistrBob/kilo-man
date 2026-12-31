@@ -3,10 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +17,7 @@ import (
 	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/policy"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/web"
 )
@@ -131,6 +135,72 @@ func TestWebServesTheStoredStateUntilStopped(t *testing.T) {
 	denied.Body.Close()
 	if denied.StatusCode != http.StatusUnauthorized {
 		t.Errorf("GET /tasks без входа = %d; want 401", denied.StatusCode)
+	}
+	if code := service.stop(t, cancel); code != 0 {
+		t.Errorf("web завершился с кодом %d; want 0 после отмены", code)
+	}
+}
+
+// The flag --user is the author of the journal of the changes of the settings (record 006,
+// section 5, point 10): a saving through the service writes the name of the owner of the login
+// into settings-changes.jsonl next to the database, and the model of the settings shows the
+// entry without it (Б3).
+func TestWebNamesTheAuthorOfTheJournalOfTheSettings(t *testing.T) {
+	db, _ := reservedTask(t)
+	password := webPassword(t, "secret\n")
+	address := freeAddress(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	service := startService(func(stderr *syncBuffer) int {
+		return serveWeb(ctx, []string{"--db", db, "--listen", address, "--user", "owner",
+			"--password-file", password}, io.Discard, stderr)
+	})
+	awaitText(t, service.stderr, "Панель слушает")
+	awaitPanel(t, address, "/settings.json", true).Body.Close()
+	// Сохранение умолчаний запросом без Origin — как проверки стенда: файла умолчаний нет, форма
+	// несёт версию {}.
+	sum := sha256.Sum256([]byte("{}"))
+	before := hex.EncodeToString(sum[:])
+	body := url.Values{"version": {before}, "label": {`"x"`}}
+	request, err := http.NewRequest(http.MethodPost, "http://"+address+"/settings", strings.NewReader(body.Encode()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.SetBasicAuth("owner", "secret")
+	client := &http.Client{Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusSeeOther || response.Header.Get("Location") != "/settings" {
+		t.Errorf("POST /settings = %d, Location %q; want 303 на /settings", response.StatusCode, response.Header.Get("Location"))
+	}
+	defaults, err := os.ReadFile(policy.DefaultsPath(db))
+	if err != nil {
+		t.Fatalf("умолчания после сохранения: %v", err)
+	}
+	after := sha256.Sum256(defaults)
+	journal, err := os.ReadFile(filepath.Join(filepath.Dir(db), "settings-changes.jsonl"))
+	if err != nil {
+		t.Fatalf("журнал после сохранения: %v", err)
+	}
+	for _, text := range []string{`"User":"owner"`, `"Project":""`, `"Path":"` + policy.DefaultsPath(db) + `"`,
+		`"Before":"` + before + `"`, `"After":"` + hex.EncodeToString(after[:]) + `"`,
+		`{"Name":"label","Before":null,"After":"x"}`} {
+		if !strings.Contains(string(journal), text) {
+			t.Errorf("журнал не несёт %s:\n%s", text, journal)
+		}
+	}
+	// Модель показывает запись без имени автора.
+	model := awaitPanel(t, address, "/settings.json", true)
+	shown, err := io.ReadAll(model.Body)
+	model.Body.Close()
+	if err != nil || model.StatusCode != http.StatusOK || !strings.Contains(string(shown), `"ChangedOutside":false`) ||
+		!strings.Contains(string(shown), `"Path":"`+policy.DefaultsPath(db)+`"`) || strings.Contains(string(shown), `"User"`) {
+		t.Errorf("GET /settings.json = %d, %s, %v; want запись журнала без имени автора и файл после неё",
+			model.StatusCode, shown, err)
 	}
 	if code := service.stop(t, cancel); code != 0 {
 		t.Errorf("web завершился с кодом %d; want 0 после отмены", code)

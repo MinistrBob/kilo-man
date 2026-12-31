@@ -80,6 +80,14 @@ type ProjectSettings struct {
 	Keys []PolicyKey
 	// Unread are the keys whose value could not be read from the file, in the order of the code.
 	Unread []UnreadKey
+	// Changes are the last 20 entries of the journal of the changes of the settings of this project
+	// (record 006, section 5, point 10) — settings-changes.jsonl in the directory of the data —,
+	// the newest last, without the author, who stands in the file of the journal alone (Б3).
+	// ChangedOutside says the version of the file is not the one after the last entry, or that
+	// there is no entry: the file was changed outside the panel or the panel has not written it
+	// yet (point 11).
+	Changes        []Change
+	ChangedOutside bool
 }
 
 // PolicyKey is one key of the policy of the project as the page of its settings shows it.
@@ -142,6 +150,10 @@ type DefaultsSettings struct {
 	Keys []DefaultsKey
 	// Unread are the keys whose value could not be read from the file, in the order of the code.
 	Unread []UnreadKey
+	// Changes and ChangedOutside are the journal of the changes of the defaults, as
+	// ProjectSettings.Changes and ChangedOutside are for a project.
+	Changes        []Change
+	ChangedOutside bool
 	// Stand is the block «Окружение стенда».
 	Stand Stand
 }
@@ -241,6 +253,8 @@ func policySettings(db string, project store.Project) ProjectSettings {
 	file := readSettingsFile(project.PolicyPath)
 	model := ProjectSettings{Project: project.Name, RepoID: project.RepoID, Path: project.PolicyPath,
 		Version: file.version, Broken: file.object == nil, Keys: []PolicyKey{}, Unread: []UnreadKey{}}
+	// The journal of the project says whether the file on the disk is the one the panel wrote last.
+	model.Changes, model.ChangedOutside = changesOf(db, project.Name, file.version)
 	var effective map[string]policy.Setting
 	if loaded, err := policy.LoadRegistered(db, project.PolicyPath, project.Name); err != nil {
 		model.State = err.Error()
@@ -275,6 +289,8 @@ func defaultsSettings(db string, projects []store.Project, env string) DefaultsS
 	file := readDefaultsFile(policy.DefaultsPath(db))
 	model := DefaultsSettings{Path: file.path, Absent: file.absent, Keys: []DefaultsKey{}, Unread: []UnreadKey{}}
 	model.Version, model.Broken = file.version, file.object == nil
+	// The defaults are the object of the journal with no project.
+	model.Changes, model.ChangedOutside = changesOf(db, "", file.version)
 	// A project takes a key from the defaults when its policy is read with them and the source of
 	// the key is the defaults; the file of the defaults that cannot be read gives no project a
 	// value, and a policy that cannot be read takes none.
