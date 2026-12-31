@@ -91,7 +91,11 @@ type Reservation struct {
 // reading, so that the attempt keeps exactly the body that was confirmed; with Checked.Reissue
 // the attempt that ended without success gives the task away to a new attempt instead of a
 // repeated answer. A refusal names its cause and reserves nothing, and a busy slot leaves no
-// partial reservation. When the task has an active attempt already — a repeated command or a
+// partial reservation. A path or a shared resource of the section "Затрагивает" of the issue
+// that an active attempt of another task holds — the very key, or a file inside a declared
+// directory — refuses the reserve with store.ErrResourceHeld naming the holder: crossing tasks
+// go one after another, while an independent task takes the free slot. When the task has an
+// active attempt already — a repeated command or a
 // race with the background poll —, the identifiers of that attempt are returned: no second
 // attempt is created, and the slot is reported as absent when the attempt released it for a
 // wait.
