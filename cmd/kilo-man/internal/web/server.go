@@ -14,15 +14,12 @@ import (
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
 
-//go:embed static/panel.css
-var styleSheet []byte
-
 // bundleScript, bundleStyle and indexHTML are the bundle of the panel — the application the
 // owner's browser runs, built from ui/ (record 008): the one module, its style sheet and the
 // embedded document that connects them. They are committed next to the sources of the panel, so
-// the build and the tests need no Node. The document is not a file under /assets: the addresses
-// of the pages serve it (document), and the application draws the page by the model at the
-// address of its JSON.
+// the build and the tests need no Node. The document is not a file under /assets: the addresses of
+// the pages serve it (document), and the application draws the page by the model at the address of
+// its JSON. They are the whole of what /assets answers (assets).
 //
 //go:embed static/main.js
 var bundleScript []byte
@@ -82,22 +79,28 @@ const (
 //	                                   the model of the settings of the project as JSON — its
 //	                                   policy (record 006); a project that is not registered is
 //	                                   404 by its text
+//	GET /projects/{owner}/{name}/settings
+//	                                   the document; the application draws the settings of the
+//	                                   project by …/settings.json (record 008-5)
 //	GET /settings.json                 the model of the settings of the program as JSON — the
 //	                                   defaults of the installation and «Окружение стенда»
+//	GET /settings                      the document; the application draws the settings of the
+//	                                   program by /settings.json
 //	POST /projects/{owner}/{name}/settings
 //	POST /settings                     the form of the settings: the panel replaces the policy of
 //	                                   the project — by the path of its registration — or
 //	                                   defaults.json next to the database with the content checked
 //	                                   by the code of policy (record 006, section 5); 303 — done,
 //	                                   400, 409 and 200 — JSON for the application (saving.go)
-//	GET /assets/panel.css              the style sheet of the pages of the settings (record 008-5)
 //	GET /assets/main.js, /assets/main.css
 //	                                   the bundle of the panel — the application built from ui/
 //	                                   (record 008); another file under /assets is 404
 //
-// The pages of the settings — /projects/{owner}/{name}/settings and /settings — are not served
-// until the record 008-5 draws them by the models above: GET answers 404 by settingsPage, beside
-// the POST of the saving, so that the address stays 404 and not 405 and the other methods get 405.
+// The pages of the settings read their model first, as the list and the card do (record 008,
+// section 3, point 3): a project that is not registered is 404 by its text and a database that
+// cannot be read is 503 with the cause — text, without the document —, so the application does
+// not load over a model it could not read; otherwise the document is the same whatever the files
+// hold.
 //
 // The lists are filtered by the query parameters milestone and stage and ordered by sort:
 // number is the order by the number of the issue, anything else — the newest first. The
@@ -110,7 +113,7 @@ func Handler(reader *Reader, auth *Auth) http.Handler {
 	mux.HandleFunc("GET /projects/{owner}/{name}/tasks", p.listPage)
 	mux.HandleFunc("GET /projects/{owner}/{name}/state.json", p.stateJSON)
 	mux.HandleFunc("GET /projects/{owner}/{name}/settings.json", p.projectSettingsJSON)
-	mux.HandleFunc("GET /projects/{owner}/{name}/settings", p.settingsPage)
+	mux.HandleFunc("GET /projects/{owner}/{name}/settings", p.projectSettingsPage)
 	mux.HandleFunc("POST /projects/{owner}/{name}/settings", p.saveProjectSettings)
 	mux.HandleFunc("GET /projects/new", p.newProjectPage)
 	mux.HandleFunc("GET /tasks", p.listPage)
@@ -119,7 +122,7 @@ func Handler(reader *Reader, auth *Auth) http.Handler {
 	mux.HandleFunc("GET /tasks/{id}/state.json", p.cardJSON)
 	mux.HandleFunc("GET /api/tree.json", p.treeJSON)
 	mux.HandleFunc("GET /settings.json", p.programSettingsJSON)
-	mux.HandleFunc("GET /settings", p.settingsPage)
+	mux.HandleFunc("GET /settings", p.programSettingsPage)
 	mux.HandleFunc("POST /settings", p.saveProgramSettings)
 	mux.HandleFunc("GET /assets/{file}", p.asset)
 	return auth.wrap(mux)
@@ -234,8 +237,7 @@ func (p *panel) treeJSON(w http.ResponseWriter, r *http.Request) {
 
 // projectSettingsJSON answers the model of the settings of the project of the address — its
 // policy — as JSON (record 006, section 4). The project is looked up as at the model of its
-// tasks: a project that is not registered is 404 by its text. The page at the address without
-// the suffix — the application draws it by this model — comes with the record 008-5.
+// tasks: a project that is not registered is 404 by its text.
 func (p *panel) projectSettingsJSON(w http.ResponseWriter, r *http.Request) {
 	settings, err := p.reader.ProjectSettings(r.Context(), scopeOf(r).Project)
 	if err != nil {
@@ -258,12 +260,29 @@ func (p *panel) programSettingsJSON(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, settings)
 }
 
-// settingsPage answers the addresses of the pages of the settings behind the credentials until the
-// record 008-5 serves the embedded document here: 404, as the addresses answered before the POST
-// of the saving stood beside them — the application does not load. The pattern of GET keeps GET at
-// 404 and not at 405, and the mux answers 405 to every other method.
-func (p *panel) settingsPage(w http.ResponseWriter, r *http.Request) {
-	http.NotFound(w, r)
+// projectSettingsPage answers the document at the address of the page of the settings of the
+// project (record 008-5): the application draws the page by the model at …/settings.json and
+// sends the form of the settings to this address. The model is read first, as the list reads
+// its own: a project that is not registered is 404 by its text, as its model is, and the
+// application does not load; otherwise the document is the same whatever the files hold.
+func (p *panel) projectSettingsPage(w http.ResponseWriter, r *http.Request) {
+	if _, err := p.reader.ProjectSettings(r.Context(), scopeOf(r).Project); err != nil {
+		failed(w, err, "Проект не зарегистрирован")
+		return
+	}
+	document(w)
+}
+
+// programSettingsPage answers the document at the address of the page of the settings of the
+// program: the application draws the page by /settings.json and sends the form of the settings
+// to this address. The model is read first, as the project page reads its own: a database that
+// cannot be read is 503 with the cause.
+func (p *panel) programSettingsPage(w http.ResponseWriter, r *http.Request) {
+	if _, err := p.reader.DefaultsSettings(r.Context()); err != nil {
+		failed(w, err, "Проект отсутствует")
+		return
+	}
+	document(w)
 }
 
 // saveProjectSettings handles the POST of the form of the settings of the project: the saving
@@ -301,19 +320,20 @@ func (p *panel) saveProgramSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 // assets are the files the panel answers under /assets, by name: the type of the content and
-// the embedded bytes. Another name is 404, as any unknown path. The embedded document of the
-// bundle is not among them: the addresses of the pages serve it.
+// the embedded bytes — the bundle of the panel alone (record 008, section 2): the former style
+// sheet of the pages of the settings, panel.css, left with the templates (008-4, 008-5). Another
+// name is 404, as any unknown path. The embedded document of the bundle is not among them: the
+// addresses of the pages serve it.
 var assets = map[string]struct {
 	contentType string
 	content     []byte
 }{
-	"panel.css": {contentType: "text/css; charset=utf-8", content: styleSheet},
-	"main.js":   {contentType: "text/javascript; charset=utf-8", content: bundleScript},
-	"main.css":  {contentType: "text/css; charset=utf-8", content: bundleStyle},
+	"main.js":  {contentType: "text/javascript; charset=utf-8", content: bundleScript},
+	"main.css": {contentType: "text/css; charset=utf-8", content: bundleStyle},
 }
 
-// asset answers the static files of the panel — the bundle of the application and the style
-// sheet of the pages of the settings — from what is embedded in the binary; another name is 404.
+// asset answers the static files of the panel — the bundle of the application — from what is
+// embedded in the binary; another name is 404.
 func (p *panel) asset(w http.ResponseWriter, r *http.Request) {
 	file, known := assets[r.PathValue("file")]
 	if !known {

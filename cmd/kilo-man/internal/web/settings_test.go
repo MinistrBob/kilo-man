@@ -204,10 +204,12 @@ func settingsModel(t *testing.T, handler http.Handler, address string, into any)
 // answer 200 application/json with the headers of the pages and the names of the fields of Go;
 // without the credentials — and with wrong ones — 401 with the request of the login; a project that
 // is not registered is 404 with its text, as the model of its tasks is, and the project is looked up
-// ignoring the case. The pages of the settings answer 404 behind the credentials until the record
-// 008-5 draws them — no template is written for them —, and 401 without the credentials. A
-// storage that cannot be opened is 503 with the cause, as at every model; the database is the same
-// after the answers — the panel opens it for reading only —, and no secret reaches the owner.
+// ignoring the case. The pages of the settings (record 008-5) answer the embedded document behind
+// the credentials — the application draws them by these models —, and 401 without the credentials;
+// the page of a project that is not registered is 404 by its text, as its model. A storage that
+// cannot be opened is 503 with the cause, as at every model — at the page too: the document is not
+// served —; the database is the same after the answers — the panel opens it for reading only —,
+// and no secret reaches the owner.
 func TestTheSettingsModelsAreJSONBehindTheCredentials(t *testing.T) {
 	handler, path, _ := settingsFixture(t)
 	before, err := os.ReadFile(path)
@@ -252,11 +254,16 @@ func TestTheSettingsModelsAreJSONBehindTheCredentials(t *testing.T) {
 	if plain := get(handler, tpSettings, owner, password).Body.String(); other != plain {
 		t.Errorf("GET /projects/EXAMPLE/TP/settings.json = %s; want модель проекта example/tp, как у %s", other, tpSettings)
 	}
-	// Незарегистрированный проект — 404 своим текстом, как у модели задач; страницы настроек — 404
-	// за входом до записи 008-5. Без входа всё — 401.
+	// Незарегистрированный проект — 404 своим текстом, как у модели задач; страница — тем же текстом.
 	assertText(t, get(handler, "/projects/example/unknown/settings.json", owner, password), http.StatusNotFound, "Проект не зарегистрирован")
-	for _, address := range []string{"/projects/example/tp/settings", "/settings", "/projects/example/unknown/settings"} {
-		assertText(t, get(handler, address, owner, password), http.StatusNotFound, "")
+	assertText(t, get(handler, "/projects/example/unknown/settings", owner, password), http.StatusNotFound, "Проект не зарегистрирован")
+	// Страницы настроек за входом — встроенный документ без данных страниц (запись 008-5): то же
+	// тело, что у списка и карточки, ни значения ключей, ни строки окружения в нём нет.
+	for _, address := range []string{tpPage, settingsAddress, "/projects/EXAMPLE/TP/settings"} {
+		page := get(handler, address, owner, password)
+		assertDocument(t, page)
+		assertNoDataOfPages(t, page.Body.String())
+		assertNoSecrets(t, page.Body.String())
 		if got := get(handler, address); got.Code != http.StatusUnauthorized {
 			t.Errorf("GET %s без входа = %d; want 401", address, got.Code)
 		}
@@ -268,9 +275,9 @@ func TestTheSettingsModelsAreJSONBehindTheCredentials(t *testing.T) {
 		t.Errorf("база после ответов изменилась: %v", err)
 	}
 
-	// Базы нет: 503 с причиной и следующим шагом — текстом, без документа.
+	// Базы нет: 503 с причиной и следующим шагом — текстом, без документа; страница — тем же.
 	absent := panelOver(t, filepath.Join(t.TempDir(), "later", "km.sqlite"))
-	for _, address := range []string{tpSettings, "/settings.json"} {
+	for _, address := range []string{tpSettings, "/settings.json", tpPage, settingsAddress} {
 		if got := get(absent, address, owner, password); got.Code != http.StatusServiceUnavailable ||
 			!strings.Contains(got.Body.String(), "База недоступна") || !strings.Contains(got.Body.String(), "запустите его") ||
 			strings.Contains(got.Body.String(), "<!DOCTYPE") {
