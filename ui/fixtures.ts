@@ -29,6 +29,20 @@ export const tree: Tree = {
 	Project: '',
 }
 
+/** Дерево фикстуры одного проекта (panelFixture Go): проекта без задач без проекта в дереве нет. */
+export const singleTree: Tree = {
+	Projects: [{ Name: 'example/tp', RepoID: 'R', Tasks: 5 }],
+	Loose: 0,
+	Project: '',
+}
+
+/** Дерево пустой базы (emptyFixture Go): ни проектов, ни задач без проекта. */
+export const emptyTree: Tree = {
+	Projects: [],
+	Loose: 0,
+	Project: '',
+}
+
 /** Обзор проекта example/tp по номеру — /projects/example/tp/state.json?sort=number. */
 export const overview: Overview = {
 	Sync: sync,

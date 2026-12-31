@@ -13,6 +13,7 @@
     "test": "vitest run"
   },
   "devDependencies": {
+    "@lucide/svelte": "1.96.0",
     "@sveltejs/vite-plugin-svelte": "7.4.0",
     "@testing-library/svelte": "5.4.2",
     "jsdom": "31.3.0",
