@@ -327,7 +327,9 @@ func (s *Store) Slot(ctx context.Context, attemptID int64) (Slot, error) {
 
 // Reserve saves the task, creates its active attempt and reserves the lowest free slot
 // of the slotLimit in one transaction. When the task already has an active attempt or
-// every slot is busy, it returns ErrAttemptActive or ErrSlotBusy and changes nothing.
+// every slot is busy, it returns ErrAttemptActive or ErrSlotBusy and changes nothing; nor
+// does it change anything when an active attempt of another task holds a path or a shared
+// resource the issue declares (ErrResourceHeld).
 func (s *Store) Reserve(ctx context.Context, issue github.Issue, slotLimit int) (Reservation, error) {
 	if slotLimit < 1 {
 		return Reservation{}, fmt.Errorf("%w: предел слотов должен быть положительным, получен %d", ErrInvalid, slotLimit)
@@ -406,9 +408,16 @@ func (s *Store) Reissue(ctx context.Context, issue github.Issue, slotLimit int, 
 }
 
 // startAttempt inserts the active attempt of the task with the body of the issue, reserves the
-// lowest free slot of the slotLimit for it and commits, inside tx. A busy slot inserts nothing
-// and leaves the transaction to the rollback of the caller.
+// lowest free slot of the slotLimit for it and commits, inside tx. Before that the task takes
+// what the body declares — the paths and the shared resources of its section "Затрагивает" —,
+// and an attempt of another task holding a crossing one refuses the reserve with
+// ErrResourceHeld: the check and the insert are one transaction, as the check of the active
+// attempt is. A busy slot inserts nothing and leaves the transaction to the rollback of the
+// caller.
 func startAttempt(ctx context.Context, tx *sql.Tx, task Task, now time.Time, slotLimit int) (Reservation, error) {
+	if err := heldIn(ctx, tx, task); err != nil {
+		return Reservation{}, err
+	}
 	attempt, err := tx.ExecContext(ctx, `INSERT INTO attempts (task_id, state, created_at, stage, issue_body)
 		VALUES (?, ?, ?, ?, ?)`, task.ID, StateActive, formatTime(now), StageDeveloping, task.Body)
 	if err != nil {
@@ -881,6 +890,7 @@ func insertSlot(ctx context.Context, tx *sql.Tx, attemptID int64, slotLimit int,
 // querier is what a connection and a transaction have in common for a query.
 type querier interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
 // freeSlot returns the lowest free slot of the slotLimit inside q, 0 when every slot is busy.

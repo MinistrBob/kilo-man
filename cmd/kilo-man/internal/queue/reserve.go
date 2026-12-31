@@ -312,14 +312,22 @@ func listOf(blockers []github.Issue) string {
 }
 
 // predecessorStands reports why a predecessor of the issue still stands in the way, or empty
-// when it does not: an open predecessor, one whose state GitHub does not name, or a closed one
-// whose result the coordinator has not confirmed — its attempt is active and has not reached
-// the stage done with the commit of the merge.
+// when it does not: an open predecessor, one whose state GitHub does not name, or one closed
+// as cancelled — not planned —, whose result nobody accepts and whose descendants wait for the
+// analysis. A closed predecessor is confirmed by the coordinator when its attempt reached done
+// with the commit of the merge; one done outside the coordinator has no such record, and the
+// evidence of the acceptance of its result is the closing by GitHub as completed. A closing
+// without a reason named is no evidence: the issue waits for an explicit trusted decision on
+// the dependency.
 func predecessorStands(ctx context.Context, st *store.Store, blocker github.Issue) string {
 	switch blocker.State {
 	case "open":
 		return fmt.Sprintf("активный предшественник #%d", blocker.Number)
 	case "closed":
+		if blocker.StateReason == github.IssueNotPlanned {
+			return fmt.Sprintf("предшественник #%d закрыт как отменённый (%s): отменённый результат не принят, "+
+				"потомки ждут разбора", blocker.Number, github.IssueNotPlanned)
+		}
 	default:
 		return fmt.Sprintf("состояние предшественника #%d не названо", blocker.Number)
 	}
@@ -327,6 +335,16 @@ func predecessorStands(ctx context.Context, st *store.Store, blocker github.Issu
 		return ""
 	}
 	task, err := st.Task(ctx, blocker.RepoID, blocker.IssueID)
+	if errors.Is(err, store.ErrNotFound) {
+		// The predecessor was done outside the coordinator: its closing as completed is the
+		// evidence GitHub keeps; anything else keeps the issue waiting.
+		if blocker.StateReason == github.IssueCompleted {
+			return ""
+		}
+		return fmt.Sprintf("предшественник #%d закрыт вне КМ, а причина закрытия не названа (%q): нет проверяемого "+
+			"свидетельства принятия результата — нужно явное доверенное решение о зависимости", blocker.Number,
+			blocker.StateReason)
+	}
 	if err != nil {
 		return ""
 	}
