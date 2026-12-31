@@ -40,6 +40,7 @@ Developer указывает новую заметку в описании св�
 - [notice-keeps-defaults-and-flags.md](notice-keeps-defaults-and-flags.md) — обращение и решение хранят версию умолчаний и свёртку действующих флагов (миграция 8): правка умолчаний заменяет вопрос только при изменении флагов, пустая свёртка — запись прежней программы.
 - [panel-entry-and-readonly-store.md](panel-entry-and-readonly-store.md) — панель открывает базу на каждый запрос.
 - [panel-project-fixtures.md](panel-project-fixtures.md) — фикстуры панели содержат «kilo-man» (проект `MinistrBob/kilo-man`) и `owner` (ветка задачи 15) в данных: проверка отсутствия названия программы — на фикстуре одного проекта, имени владельца — со своим именем `NewAuth`; пункты дерева идут с новой строки.
+- [panel-saving-form-and-content-check.md](panel-saving-form-and-content-check.md) — сохранение настроек: `curl -F` шлёт multipart, а файл до записи проверяет `policy` по содержимому (`CheckPolicy`, `CheckDefaults`); 303 — не `moved`; шаблон `GET` рядом с `POST` адреса настроек.
 - [reissue-by-label-after-unsuccessful.md](reissue-by-label-after-unsuccessful.md) — метка `status:ready`, поставленная снова после конца попытки без успеха, выдаёт задачу снова: `store.Reissue`, `queue.putAgain`.
 - [readonly-command-leaves-wal-files.md](readonly-command-leaves-wal-files.md) — команда только чтения оставляет у базы файлы `-wal` и `-shm`: «база не изменилась» — главный файл, а не снимок каталога.
 - [ready-label-poll.md](ready-label-poll.md) — правка тела issue после метки и сверка чтения перед резервом.

@@ -281,11 +281,20 @@ func LoadRegistered(db, path, name string) (Policy, error) {
 	if err != nil {
 		return Policy{}, err
 	}
-	if !strings.EqualFold(loaded.Repo, name) {
-		return Policy{}, fmt.Errorf("политика %s относится к ТП %s, а в базе зарегистрирован %s",
-			loaded.Path, loaded.Repo, name)
+	if err := namesRepository(loaded, name); err != nil {
+		return Policy{}, err
 	}
 	return loaded, nil
+}
+
+// namesRepository refuses a policy that names another repository than the one registered under
+// the name.
+func namesRepository(loaded Policy, name string) error {
+	if !strings.EqualFold(loaded.Repo, name) {
+		return fmt.Errorf("политика %s относится к ТП %s, а в базе зарегистрирован %s",
+			loaded.Path, loaded.Repo, name)
+	}
+	return nil
 }
 
 // LoadDefaults reads the file of the defaults of the installation next to the database at db
