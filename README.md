@@ -16,6 +16,33 @@ make check
 
 Команды диспетчера, веб-панели и восстановления стенда описаны в [инструкции по выкладке](docs/deploy.md).
 
+## Запуск и мягкая остановка стенда
+
+Стенд — служба `leader`, которая сама берёт задачи с меткой `status:ready`. Команды выполняются в каталоге стенда (репозиторий с заполненным `.env`).
+
+**Запустить:**
+
+```bash
+docker compose up -d
+docker compose --profile lead up -d leader
+```
+
+**Мягко остановить** (дождаться конца работающих ролей, ничего не обрывая):
+
+```bash
+# 1. Убедиться, что роли не работают: вывод пустой
+docker ps --format '{{.Names}}' | grep kilo-man-call
+
+# 2. Если контейнер есть — подождать, пока он исчезнет (задача может идти до 30 минут), затем:
+docker compose stop
+docker compose --profile lead stop leader
+
+# 3. Проверить: все контейнеры kilo-man-* в состоянии Exited
+docker ps -a --format '{{.Names}} {{.Status}}' | grep kilo-man
+```
+
+Задачи с меткой `status:ready` при остановке не снимаются: после запуска служба возьмёт их снова.
+
 ## Как воспроизвести ручной цикл M1
 
 1. **Обновить роли конвейера.** Если dev-pipeline лежит рядом с kilo-man, из корня kilo-man выполни `git -C ../dev-pipeline fetch origin`. Агент Codex `spec-reviewer` читает роль из локальной `origin/main` этой копии. Если репозиторий лежит в другом месте, укажи его полный путь в задании. Для Kilo установи роли из рабочей копии dev-pipeline, переключённой на актуальную `main`. [Ручной цикл](https://github.com/MinistrBob/dev-pipeline/blob/main/docs/process.md)
