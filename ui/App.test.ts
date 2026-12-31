@@ -5,7 +5,8 @@ import * as models from './fixtures'
 
 // Каркас (запись 008, разделы 3 и 5; задача M2-53) и страницы (задача M2-54): <header> первым элементом тела,
 // дерево по tree.json, <main> с крошками первой строкой; History API — путь и параметры читаются при старте
-// и при переходе, адрес меняется без перезагрузки; модель с ошибкой — текст причины состоянием страницы,
+// и при переходе, адрес меняется без перезагрузки, а параметры списка (milestone, stage, sort) уходят в адрес
+// модели state.json — как их читает filterOf сервиса; модель с ошибкой — текст причины состоянием страницы,
 // макет на месте; каждая кнопка с type, каждый значок aria-hidden="true", каждое поле с label (полей пока
 // нет — проверка на будущее). Страницы задач, карточки и заглушек — компоненты по моделям state.json;
 // модель открытой страницы перечитывается не реже раза в 20 секунд, пока вкладка видима, и сразу при
@@ -15,6 +16,15 @@ import * as models from './fixtures'
 type Route = { status?: number; body: string }
 
 const json = (model: unknown): Route => ({ body: JSON.stringify(model) })
+
+/** filtered — модель обзора, какую отвечает сервис по параметрам адреса модели (filterOf в server.go, matches
+ * в reader.go): Filter — как в запросе, список — строки фикстуры выбранной вехи и стадии (queue — задачи без
+ * попытки, Stage пуст); порядок фикстуры — по номеру. */
+function filtered(milestone: string, stage: string): Route {
+	return json({ ...models.overview, Filter: { Milestone: milestone, Stage: stage, Sort: 'number' },
+		Tasks: models.overview.Tasks.filter((task) => (milestone === '' || task.Milestone === milestone) &&
+			(stage === '' || (stage === 'queue' ? '' : stage) === task.Stage)) })
+}
 
 /** serving подменяет fetch, как отвечал бы сервис web (api.test.ts); возвращает подмену — адреса и число
  * чтений. Ответ по адресу может зависеть от номера чтения — так тесты меняют модель между перечитываниями. */
@@ -48,6 +58,10 @@ const text = (element: Element | null | undefined) => element?.textContent?.repl
 const marked = (container: HTMLElement) => [...container.querySelectorAll('[aria-current="page"]')].map((e) => e.getAttribute('href'))
 /** taskRows — строки таблицы задач: последняя таблица страницы (первая — «Текущие запуски»). */
 const taskRows = (container: HTMLElement) => [...container.querySelectorAll('main table')].at(-1)?.querySelectorAll('tbody tr').length ?? 0
+/** taskLinks — адреса задач из первых ячеек строк таблицы задач (последняя таблица страницы). */
+const taskLinks = (container: HTMLElement) => [...[...container.querySelectorAll('main table')].at(-1)?.querySelectorAll('tbody tr td:first-child a') ?? []].map((a) => a.getAttribute('href'))
+/** activeTab — текст активной вкладки ряда (aria-current="true"). */
+const activeTab = (container: HTMLElement, label: string) => text(container.querySelector(`[aria-label="${label}"] [aria-current="true"]`))
 
 /** onlyIntervals — поддельные часы для перечитывания: интервалы идут вперёд, таймауты waitFor — настоящие. */
 function onlyIntervals() {
@@ -97,21 +111,58 @@ it('прямая ссылка на карточку: адрес читается
 	expect(main.querySelector('#history .timeline li')).toBeTruthy()
 })
 
-it('закладка после 308 открывает задачи первого проекта с параметрами: крошек нет, открыты «Задачи» проекта, список по модели', async () => {
+it('закладка после 308 открывает задачи первого проекта с параметрами: модель прочитана с ними, крошек нет, открыты «Задачи» проекта, список по модели', async () => {
 	at('/projects/MinistrBob/kilo-man/tasks?milestone=M1&stage=queue&sort=number')
-	const filtered = { ...models.overview, Filter: { Milestone: 'M1', Stage: 'queue', Sort: 'number' } }
-	const fetchMock = serving({ '/api/tree.json': tree, '/projects/MinistrBob/kilo-man/state.json': json(filtered) })
+	const kmState = '/projects/MinistrBob/kilo-man/state.json'
+	const fetchMock = serving({ '/api/tree.json': tree, [kmState]: json(models.overview),
+		[kmState + '?milestone=M1&stage=queue&sort=number']: filtered('M1', 'queue') })
 	const { container } = render(App)
 	await waitFor(() => expect(marked(container)).toEqual(['/projects/MinistrBob/kilo-man/tasks']))
-	expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual(['/api/tree.json', '/projects/MinistrBob/kilo-man/state.json'])
+	// Модель — по адресу с параметрами адреса страницы, как её читает filterOf сервиса; без параметров её не спрашивают.
+	expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual(['/api/tree.json', kmState + '?milestone=M1&stage=queue&sort=number'])
 	expect(container.querySelector('main nav')).toBeNull()
 	// Заголовок — по имени проекта из базы (имя в адресе могло быть в другом регистре).
 	expect(container.querySelector('main h1')?.textContent).toBe('Задачи — MinistrBob/kilo-man')
-	// Фильтры — как в модели: активны «M1», «Очередь» и «По номеру».
+	// Фильтры — как в модели: активны «M1», «Очередь» и «По номеру»; по фильтру задач нет — пустое состояние.
 	for (const [label, active] of [['Веха', 'M1'], ['Стадия', 'Очередь'], ['Порядок', 'По номеру']] as const) {
-		const group = container.querySelector(`[aria-label="${label}"]`) as HTMLElement
-		expect(text(group.querySelector('[aria-current="true"]')), label).toBe(active)
+		expect(activeTab(container, label), label).toBe(active)
 	}
+	expect(text(container.querySelector('main .empty'))).toBe('По фильтру задач нет.')
+})
+
+it('клик по вкладке вехи и стадии применяет фильтр: адрес получает параметр, модель читается с ним, в списке — задачи выбора, вкладка подсвечена', async () => {
+	at('/projects/example/tp/tasks')
+	const tpTasks = '/projects/example/tp/tasks'
+	const fetchMock = serving({ '/api/tree.json': tree, [tpState]: json(models.overview),
+		[tpState + '?milestone=M1&sort=number']: filtered('M1', ''),
+		[tpState + '?milestone=M1&stage=target-ci&sort=number']: filtered('M1', 'target-ci'),
+		[tpState + '?stage=target-ci&sort=number']: filtered('', 'target-ci') })
+	const { container } = render(App)
+	await waitFor(() => expect(taskRows(container)).toBe(5))
+	expect(activeTab(container, 'Веха')).toBe('Все вехи')
+	expect(activeTab(container, 'Стадия')).toBe('Все стадии')
+	// Вкладка «M1» — ссылка на ту же страницу с параметром вехи: адрес изменился, модель прочитана с параметром.
+	await fireEvent.click(container.querySelector(`[aria-label="Веха"] a[href="${tpTasks}?milestone=M1&sort=number"]`) as HTMLElement)
+	expect(where()).toBe(tpTasks + '?milestone=M1&sort=number')
+	await waitFor(() => expect(activeTab(container, 'Веха')).toBe('M1'))
+	expect(fetchMock.reads(tpState + '?milestone=M1&sort=number')).toBe(1)
+	expect(taskLinks(container)).toEqual(['/tasks/1', '/tasks/2'])
+	// Вкладка стадии при выбранной вехе: параметр стадии добавляется, веха сохраняется.
+	await fireEvent.click(container.querySelector(`[aria-label="Стадия"] a[href="${tpTasks}?milestone=M1&stage=target-ci&sort=number"]`) as HTMLElement)
+	expect(where()).toBe(tpTasks + '?milestone=M1&stage=target-ci&sort=number')
+	await waitFor(() => expect(activeTab(container, 'Стадия')).toBe('Ожидание CI в целевой ветке'))
+	expect(activeTab(container, 'Веха')).toBe('M1')
+	expect(fetchMock.reads(tpState + '?milestone=M1&stage=target-ci&sort=number')).toBe(1)
+	expect(taskLinks(container)).toEqual(['/tasks/2'])
+	// «Все вехи» снимает веху, стадию сохраняет.
+	await fireEvent.click(container.querySelector(`[aria-label="Веха"] a[href="${tpTasks}?stage=target-ci&sort=number"]`) as HTMLElement)
+	expect(where()).toBe(tpTasks + '?stage=target-ci&sort=number')
+	await waitFor(() => expect(activeTab(container, 'Веха')).toBe('Все вехи'))
+	expect(activeTab(container, 'Стадия')).toBe('Ожидание CI в целевой ветке')
+	expect(fetchMock.reads(tpState + '?stage=target-ci&sort=number')).toBe(1)
+	expect(taskLinks(container)).toEqual(['/tasks/2'])
+	// Модель без параметров прочитана один раз — при старте.
+	expect(fetchMock.reads(tpState)).toBe(1)
 })
 
 it('задачи без проекта: /tasks читает /tasks/state.json, заголовок «Задачи без проекта», открыт пункт «Без проекта»', async () => {
@@ -129,11 +180,17 @@ it('задачи без проекта: /tasks читает /tasks/state.json, �
 it('корень с параметрами открывается на задачах первого проекта с теми же параметрами — как 308 сервера', async () => {
 	at('/?milestone=M1&stage=queue&sort=number')
 	const replaceState = vi.spyOn(window.history, 'replaceState')
-	serving({ '/api/tree.json': tree, '/projects/MinistrBob/kilo-man/state.json': json(models.overview) })
+	const kmState = '/projects/MinistrBob/kilo-man/state.json'
+	const fetchMock = serving({ '/api/tree.json': tree, [kmState]: json(models.overview),
+		[kmState + '?milestone=M1&stage=queue&sort=number']: filtered('M1', 'queue') })
 	const { container } = render(App)
 	await waitFor(() => expect(where()).toBe('/projects/MinistrBob/kilo-man/tasks?milestone=M1&stage=queue&sort=number'))
 	expect(replaceState).toHaveBeenCalledWith({}, '', '/projects/MinistrBob/kilo-man/tasks?milestone=M1&stage=queue&sort=number')
 	expect(container.querySelector('main nav')).toBeNull()
+	// Модель — с теми же параметрами, как 308 сервера для /state.json; без параметров её не спрашивают.
+	await waitFor(() => expect(activeTab(container, 'Веха')).toBe('M1'))
+	expect(fetchMock.reads(kmState + '?milestone=M1&stage=queue&sort=number')).toBe(1)
+	expect(fetchMock.reads(kmState)).toBe(0)
 })
 
 it('корень без проектов и задач остаётся корнем: страница «Проекты не зарегистрированы» по tree.json, открытого пункта нет', async () => {
@@ -185,7 +242,8 @@ it('переход по ссылке — History API: адрес меняетс�
 
 it('возврат по истории: popstate перечитывает адрес и параметры', async () => {
 	at('/projects/example/tp/settings?milestone=M1')
-	serving({ '/api/tree.json': tree, [tpState]: json(models.overview), '/projects/MinistrBob/kilo-man/state.json': json(models.overview) })
+	serving({ '/api/tree.json': tree, [tpState]: json(models.overview), [tpState + '?milestone=M1&sort=number']: filtered('M1', ''),
+		'/projects/MinistrBob/kilo-man/state.json': json(models.overview), '/projects/MinistrBob/kilo-man/state.json?milestone=M1': filtered('M1', '') })
 	const { container } = render(App)
 	await waitFor(() => expect(marked(container)).toEqual(['/projects/example/tp/settings']))
 	at('/projects/example/tp/tasks?milestone=M1&sort=number')
