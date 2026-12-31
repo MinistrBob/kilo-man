@@ -62,7 +62,9 @@
 	}
 
 	// Обзор — модель страницы задач набора адреса; адрес модели строится по имени из адреса — сервис
-	// находит проект, игнорируя регистр, как и страницу.
+	// находит проект, игнорируя регистр, как и страницу — и несёт параметры вехи, стадии и порядка
+	// адреса страницы, как их читает filterOf сервиса: модель отвечает списком выбранной вехи и стадии,
+	// подсветка вкладок — по её Filter. Без параметров сервис ответил бы списком без фильтра.
 	let overviewModel = $state<Overview | null>(null)
 	let overviewError = $state('')
 	let overviewRequest = 0
@@ -74,7 +76,7 @@
 			return
 		}
 		const request = ++overviewRequest
-		const at = stateAddress(route.page.project)
+		const at = filterLinkOf(stateAddress(route.page.project), route.filter)
 		return poll(() => loadOverview(at, request))
 	})
 	async function loadOverview(at: string, request: number) {
