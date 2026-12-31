@@ -1,9 +1,11 @@
 // Адреса панели (записи 005 и 006, раздел 7; переносятся из server.go: filterLink, projectAddress,
 // tasksAddress, stateAddress) и чтение адреса страницы приложением (запись 008, раздел 3, пункт 7):
 // путь и параметры читаются при старте и при переходе, прямая ссылка и закладка открывают ту же
-// страницу.
+// страницу. Крошки, оглавление и пункты фильтров — производные модели (запись 008, раздел 3, пункт 4):
+// их строит приложение из тех же данных, адреса — те же.
 
-import type { Card, Filter, Tree } from './api'
+import type { Card, Filter, StageCount, Tree } from './api'
+import { StageLabel } from './labels'
 
 /** Значения фильтра списка, как их хранит диспетчер и читает сервис (Queue, SortNumber, SortNewest). */
 export const QUEUE = 'queue'
@@ -60,6 +62,71 @@ export function filterLink(base: string, milestone: string, stage: string, sort:
 /** filterLinkOf — адрес списка набора с фильтром целиком. */
 export function filterLinkOf(base: string, filter: Filter): string {
 	return filterLink(base, filter.Milestone, filter.Stage, filter.Sort)
+}
+
+/** Tab — вкладка: текст, адрес и отмечена ли она как активная (aria-current="true", текст без адреса). */
+export interface Tab {
+	label: string
+	href: string
+	active: boolean
+}
+
+/** orderTabs — переключатель порядка: две вкладки — «По номеру» и «Сначала новые»; каждая стоит на адресе
+ * списка и несёт прежние фильтры вехи и стадии (как прежняя единственная ссылка переключателя). */
+export function orderTabs(base: string, filter: Filter): Tab[] {
+	return [
+		{ label: 'По номеру', href: filterLink(base, filter.Milestone, filter.Stage, SORT_NUMBER), active: filter.Sort === SORT_NUMBER },
+		{ label: 'Сначала новые', href: filterLink(base, filter.Milestone, filter.Stage, ''), active: filter.Sort !== SORT_NUMBER },
+	]
+}
+
+/** milestoneTabs — вкладки фильтра по вехе: «Все вехи» и каждая веха набора; связка «Все вехи» снимает веху,
+ * каждая вкладка сохраняет стадию и порядок. */
+export function milestoneTabs(base: string, filter: Filter, milestones: readonly string[]): Tab[] {
+	return [
+		{ label: 'Все вехи', href: filterLink(base, '', filter.Stage, filter.Sort), active: filter.Milestone === '' },
+		...milestones.map((milestone) => ({
+			label: milestone,
+			href: filterLink(base, milestone, filter.Stage, filter.Sort),
+			active: milestone === filter.Milestone,
+		})),
+	]
+}
+
+/** stageTabs — вкладки фильтра по стадии: «Все стадии» и каждый пункт стадии в порядке модели (Nav.Stages —
+ * счётчики пунктов в порядке сервиса); связка «Все стадии» снимает стадию, каждая вкладка сохраняет веху и
+ * порядок. Пункт очереди подписан как пустая стадия задачи — «Очередь». */
+export function stageTabs(base: string, filter: Filter, counters: readonly StageCount[]): Tab[] {
+	const label = (stage: string) => StageLabel(stage === QUEUE ? '' : stage)
+	return [
+		{ label: 'Все стадии', href: filterLink(base, filter.Milestone, '', filter.Sort), active: filter.Stage === '' },
+		...counters.map(({ Stage }) => ({
+			label: label(Stage),
+			href: filterLink(base, filter.Milestone, Stage, filter.Sort),
+			active: Stage === filter.Stage,
+		})),
+	]
+}
+
+/** Section — раздел карточки: якорь на странице — адрес оглавления — и заголовок. */
+export interface Section {
+	id: string
+	title: string
+}
+
+/** sectionsOf — разделы карточки в порядке оглавления: «Вопрос владельцу» — когда есть обращение,
+ * «Решение по исключению» — когда есть источник решения или счёт повторов, CI, «Запуски ролей» и «История» —
+ * всегда. Оглавление перечисляет только существующие разделы, у отдельных адресов их нет. */
+export function sectionsOf(card: Card): Section[] {
+	const sections: Section[] = []
+	if (card.Question) {
+		sections.push({ id: 'question', title: 'Вопрос владельцу' })
+	}
+	if (card.Resolution || card.Attempts) {
+		sections.push({ id: 'resolution', title: 'Решение по исключению' })
+	}
+	return [...sections, { id: 'ci', title: 'CI' }, { id: 'calls', title: 'Запуски ролей' },
+		{ id: 'history', title: 'История' }]
 }
 
 /** Страница, которую показывает адрес: задачи набора, карточка, настройки, заглушка нового проекта,

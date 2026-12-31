@@ -211,6 +211,7 @@ code {
 .menu-button,
 .submenu a,
 .nav-link,
+.tab,
 .theme-switch button {
   transition:
     background-color 120ms,
@@ -479,6 +480,330 @@ nav[aria-label="Хлебные крошки"] .current {
   font-weight: var(--weight-medium);
 }
 
+/* Шапка страницы: заголовок и строка сведений под ним — первой в рабочей области после крошек. */
+
+.page-header {
+  margin: 0 0 var(--space-4);
+}
+
+.page-header h1 {
+  margin: 0 0 var(--space-2);
+  overflow-wrap: anywhere;
+}
+
+.facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  color: var(--text-muted);
+}
+
+.facts .tabs {
+  margin-bottom: 0;
+}
+
+/* Полоса свежести: «пилюля» состояния сверки с GitHub и текст времени. */
+
+.sync {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  margin: 0 0 var(--space-4);
+  color: var(--text-muted);
+}
+
+/* Карточка: поверхность с рамкой, скруглением и заголовком h2 внутри. */
+
+.card {
+  margin: 0 0 var(--space-4);
+  padding: var(--space-4);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+}
+
+.card > h2 {
+  margin: 0 0 var(--space-3);
+}
+
+.card > :last-child,
+.facts > :last-child {
+  margin-bottom: 0;
+}
+
+.notice p + p {
+  margin-top: var(--space-3);
+}
+
+/* Заметная панель: карточка с полосой 4px слева цветом тона. */
+
+.notice {
+  --stripe: var(--neutral);
+  border-left: 4px solid var(--stripe);
+}
+
+.notice--info {
+  --stripe: var(--info);
+}
+
+.notice--success {
+  --stripe: var(--success);
+}
+
+.notice--warning {
+  --stripe: var(--warning);
+}
+
+.notice--danger {
+  --stripe: var(--danger);
+}
+
+/* Список свойств: сетка «метка — значение», метка вторичным цветом; в узком окне — одна колонка. */
+
+.props {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: var(--space-1) var(--space-4);
+  margin: 0;
+}
+
+.props dt {
+  color: var(--text-muted);
+}
+
+.props dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* SHA и версии — моноширинным с переносом; образец строки ответа и команда — блок code на фоне страницы,
+   длинная строка переносится. */
+
+.sha {
+  overflow-wrap: anywhere;
+}
+
+.sample {
+  display: inline-block;
+  padding: var(--space-1) var(--space-2);
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  overflow-wrap: anywhere;
+}
+
+.sample .icon {
+  margin-right: var(--space-1);
+  vertical-align: text-bottom;
+}
+
+/* Таблица: заголовок на поверхности страницы, строки с рамкой снизу; широкая таблица прокручивается в
+   своём блоке; наведение на строку — фон акцента. Линия состояния — 3px слева цветом тона строки. */
+
+.scroll {
+  overflow-x: auto;
+  margin: 0 0 var(--space-4);
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+th,
+td {
+  padding: var(--space-2) var(--space-3);
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border);
+}
+
+th {
+  color: var(--text-muted);
+  font-size: var(--fs-14);
+  font-weight: var(--weight-medium);
+}
+
+td {
+  overflow-wrap: anywhere;
+}
+
+tbody tr:hover {
+  background: var(--accent-soft);
+}
+
+.line {
+  --line: var(--neutral);
+  border-left: 3px solid var(--line);
+}
+
+.line--info {
+  --line: var(--info);
+}
+
+.line--success {
+  --line: var(--success);
+}
+
+.line--warning {
+  --line: var(--warning);
+}
+
+.line--danger {
+  --line: var(--danger);
+}
+
+/* Вкладки: ряд ссылок; активная — на поверхности с рамкой акцента, текст без адреса. */
+
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0 0 var(--space-4);
+}
+
+.tabs-name {
+  color: var(--text-muted);
+}
+
+.tab-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.tab {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-m);
+  color: var(--text-muted);
+  font-size: var(--fs-14);
+  text-decoration: none;
+}
+
+.tab[aria-current="true"] {
+  background: var(--surface);
+  border-color: var(--accent);
+  color: var(--text);
+  font-weight: var(--weight-bold);
+}
+
+a.tab:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+nav[aria-label="Оглавление"] {
+  margin: 0 0 var(--space-4);
+}
+
+nav[aria-label="Оглавление"] .tab-list {
+  gap: var(--space-2);
+}
+
+/* Пустое состояние: блок с текстом вместо таблицы или списка без строк. */
+
+.empty {
+  margin: 0;
+  padding: var(--space-4);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-l);
+  color: var(--text-muted);
+}
+
+/* Линия времени: записи — элементы <ol> у вертикальной линии; у записи — время, «пилюли» стадии и вида
+   записи, причина, SHA моноширинным и роль. */
+
+.timeline {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.timeline li {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-3);
+  padding: var(--space-2) 0 var(--space-2) var(--space-4);
+  border-left: 2px solid var(--border);
+}
+
+.timeline li::before {
+  content: "";
+  position: absolute;
+  top: var(--space-3);
+  left: calc(-1 * var(--space-1) - 1px);
+  width: var(--space-2);
+  height: var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--border-strong);
+}
+
+.timeline-time,
+.timeline-meta {
+  color: var(--text-muted);
+  font-size: var(--fs-14);
+}
+
+.timeline-state {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.timeline-reason {
+  flex: 1 1 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Ссылки наружу — на GitHub: цветом ссылок наружу; открываются в новом окне. */
+
+.external {
+  color: var(--link-external);
+}
+
+.external .icon {
+  vertical-align: text-bottom;
+}
+
+/* Наблюдения CI и заметка страницы. */
+
+.observation {
+  margin: 0 0 var(--space-2);
+  overflow-wrap: anywhere;
+}
+
+.observation .pill,
+.props .pill {
+  vertical-align: text-bottom;
+}
+
+.checks {
+  margin: 0 0 var(--space-3);
+  padding-left: var(--space-6);
+  list-style: disc;
+}
+
+.checks li {
+  margin-bottom: var(--space-1);
+  overflow-wrap: anywhere;
+}
+
+.note {
+  color: var(--text-muted);
+  font-size: var(--fs-14);
+}
+
 /* «Пилюля»: тон задаёт смысл (--tone, --tone-soft, --on-tone-soft), форма — по тону: заполненная,
    требующая действия (рамка и жирный текст) или контурная; фон и рамка — через color-mix() с токенами. */
 
@@ -593,6 +918,15 @@ nav[aria-label="Хлебные крошки"] .current {
 
   .layout > main {
     padding: var(--space-4);
+  }
+
+  /* Список свойств — одной колонкой: метка над значением. */
+  .props {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .props dd {
+    margin-bottom: var(--space-2);
   }
 }
 
