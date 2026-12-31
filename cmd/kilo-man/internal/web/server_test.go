@@ -33,6 +33,9 @@ const (
 	tpState    = "/projects/example/tp/state.json"
 	kmTasks    = "/projects/MinistrBob/kilo-man/tasks"
 	looseTasks = "/tasks"
+	// tpSettings is the model of the settings of the project; the page at the address without the
+	// suffix is not served until the record 008-5.
+	tpSettings = "/projects/example/tp/settings.json"
 )
 
 // owner is the name of the owner and password the content of the file with the password.
@@ -112,11 +115,17 @@ func emptyFixture(t *testing.T) (http.Handler, string) {
 // panelOver returns the handler over the database at path read through the source.
 func panelOver(t *testing.T, path string) http.Handler {
 	t.Helper()
+	return handlerOver(t, readerOf(path))
+}
+
+// handlerOver returns the handler over the reader with the owner of the fixtures.
+func handlerOver(t *testing.T, reader *Reader) http.Handler {
+	t.Helper()
 	auth, err := NewAuth(owner, writePassword(t, password+"\n"))
 	if err != nil {
 		t.Fatalf("NewAuth() error = %v", err)
 	}
-	return Handler(readerOf(path), auth)
+	return Handler(reader, auth)
 }
 
 // panelPage is the database of a fixture of the panel with one page it serves: the name of
@@ -264,7 +273,10 @@ func sorted(numbers []int) []int {
 // TestEveryRouteAsksForTheCredentials covers every route of the panel: without the credentials
 // of the owner — and with wrong ones — the answer is 401 with the request of the login and no
 // content; with them the former address of the list answers 308, a project that is not
-// registered — 404, and the rest — 200, the stub of the new project included.
+// registered — 404, and the rest — 200, the stub of the new project included. The pages of the
+// settings — /settings and /projects/<owner>/<name>/settings — are not served until the record
+// 008-5 draws them: behind the credentials they answer 404, as before the credentials they answer
+// 401 — the login is asked on every route, the ones that do not exist included.
 func TestEveryRouteAsksForTheCredentials(t *testing.T) {
 	handler, _ := projectsFixture(t)
 	for _, tc := range []struct {
@@ -275,17 +287,22 @@ func TestEveryRouteAsksForTheCredentials(t *testing.T) {
 		{target: "/state.json", code: http.StatusPermanentRedirect},
 		{target: tpTasks, code: http.StatusOK},
 		{target: tpState, code: http.StatusOK},
+		{target: tpSettings, code: http.StatusOK},
 		{target: "/projects/new", code: http.StatusOK},
 		{target: looseTasks, code: http.StatusOK},
 		{target: looseTasks + "/state.json", code: http.StatusOK},
 		{target: "/tasks/1", code: http.StatusOK},
 		{target: "/tasks/1/state.json", code: http.StatusOK},
 		{target: "/api/tree.json", code: http.StatusOK},
+		{target: "/settings.json", code: http.StatusOK},
+		{target: "/settings", code: http.StatusNotFound},
+		{target: "/projects/example/tp/settings", code: http.StatusNotFound},
 		{target: "/assets/panel.css", code: http.StatusOK},
 		{target: "/assets/main.js", code: http.StatusOK},
 		{target: "/assets/main.css", code: http.StatusOK},
 		{target: "/projects/example/unknown/tasks", code: http.StatusNotFound},
 		{target: "/projects/example/unknown/state.json", code: http.StatusNotFound},
+		{target: "/projects/example/unknown/settings.json", code: http.StatusNotFound},
 	} {
 		anonymous := get(handler, tc.target)
 		if anonymous.Code != http.StatusUnauthorized ||
@@ -805,7 +822,8 @@ func TestTheCardCarriesTheQuestionAndTheDiscussionLink(t *testing.T) {
 func TestFormerSchemaAnswers503WithTheCause(t *testing.T) {
 	handler, path := panelFixture(t)
 	stripColumns(t, path)
-	for _, target := range []string{"/", "/tasks/1", "/state.json", "/tasks/1/state.json", tpTasks, looseTasks} {
+	for _, target := range []string{"/", "/tasks/1", "/state.json", "/tasks/1/state.json", tpTasks, looseTasks,
+		tpSettings, "/settings.json"} {
 		got := get(handler, target, owner, password)
 		body := got.Body.String()
 		if got.Code != http.StatusServiceUnavailable || !strings.Contains(body, "прежней схемой") ||
@@ -1103,8 +1121,9 @@ func TestEveryAnswerCarriesTheContentSecurityPolicy(t *testing.T) {
 	handler, _ := panelFixture(t)
 	const policy = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 	for _, target := range []string{"/", tpTasks, looseTasks, "/tasks/1", "/state.json", "/tasks/1/state.json",
-		"/projects/new", "/api/tree.json", "/assets/panel.css", "/assets/main.js", "/assets/main.css",
-		"/assets/other.css", "/tasks/999", "/projects/example/unknown/tasks"} {
+		"/projects/new", "/api/tree.json", tpSettings, "/settings.json", "/settings",
+		"/assets/panel.css", "/assets/main.js", "/assets/main.css",
+		"/assets/other.css", "/tasks/999", "/projects/example/unknown/tasks", "/projects/example/unknown/settings.json"} {
 		for _, got := range []*httptest.ResponseRecorder{get(handler, target), get(handler, target, owner, password)} {
 			if got.Header().Get("Content-Security-Policy") != policy {
 				t.Errorf("GET %s: CSP = %q; want %q", target, got.Header().Get("Content-Security-Policy"), policy)
@@ -1152,12 +1171,13 @@ func TestStateJSONCarriesTheCountersOfTheNavigation(t *testing.T) {
 // its own address (record 008, section 3, point 2): the application of the panel draws the tree
 // and the top menu on every page by it, so the address answers 200 application/json behind the
 // credentials with the model Tree as every page reads it — the registered projects by name with
-// the number of their tasks and the number of the tasks without a project, under the names of
-// the fields of Go — and with no project of a page: the address shows no set of tasks. The
-// composition is the one the tree of the navigation is built of, so the counters of the two do
-// not diverge. The reading is the one of Reader.Tree — no new query of the store, one
-// connection for reading only: the database is the same after the answer —, and the panel
-// reaches no GitHub. A storage that cannot be opened is 503 with the cause, as on every page.
+// the number of their tasks, the mark of a policy that cannot be read and the number of the tasks
+// without a project, under the names of the fields of Go — and with no project of a page: the
+// address shows no set of tasks. The composition is the one the tree of the navigation is built
+// of, so the counters of the two do not diverge. The reading is the one of Reader.Tree — no new
+// query of the store, one connection for reading only: the database is the same after the answer
+// —, and the panel reaches no GitHub. A storage that cannot be opened is 503 with the cause, as
+// on every page.
 func TestTreeJSONCarriesTheTreeOfTheNavigation(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -1165,7 +1185,11 @@ func TestTreeJSONCarriesTheTreeOfTheNavigation(t *testing.T) {
 		want    string
 	}{
 		{name: "two projects and a task without a project", fixture: projectsFixture, want: `{"Projects":[` +
-			`{"Name":"MinistrBob/kilo-man","RepoID":"R2","Tasks":1},{"Name":"example/tp","RepoID":"R","Tasks":5}],"Loose":1,"Project":""}`},
+			`{"Name":"MinistrBob/kilo-man","RepoID":"R2","Tasks":1,"PolicyInvalid":false},` +
+			`{"Name":"example/tp","RepoID":"R","Tasks":5,"PolicyInvalid":false}],"Loose":1,"Project":""}`},
+		{name: "a project whose policy is invalid", fixture: brokenPolicyFixture, want: `{"Projects":[` +
+			`{"Name":"MinistrBob/kilo-man","RepoID":"R2","Tasks":1,"PolicyInvalid":true},` +
+			`{"Name":"example/tp","RepoID":"R","Tasks":5,"PolicyInvalid":false}],"Loose":1,"Project":""}`},
 		{name: "no project registered", fixture: looseFixture, want: `{"Projects":[],"Loose":4,"Project":""}`},
 		{name: "neither project nor task", fixture: emptyFixture, want: `{"Projects":[],"Loose":0,"Project":""}`},
 	} {
