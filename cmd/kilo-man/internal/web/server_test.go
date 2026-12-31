@@ -34,7 +34,7 @@ const (
 	kmTasks    = "/projects/MinistrBob/kilo-man/tasks"
 	looseTasks = "/tasks"
 	// tpSettings is the model of the settings of the project; the page at the address without the
-	// suffix is not served until the record 008-5.
+	// suffix — tpPage, saving_test.go — is the document the application draws by it (record 008-5).
 	tpSettings = "/projects/example/tp/settings.json"
 )
 
@@ -137,11 +137,11 @@ type panelPage struct {
 }
 
 // panelPages returns every page of the panel over the databases of the fixtures: the fixture
-// of two projects with a task without a project — the list of the first project, the card of
-// the task 1 and the stub of the new project —, the installation of the mode M1 — the list of
-// the tasks without a project — and the database without a project and without a task — the
-// page «Проекты не зарегистрированы». A test builds the handler over the path by its own:
-// panelOver serves the owner of the fixtures.
+// of two projects with a task without a project — the list of the first project, the card of the
+// task 1, the stub of the new project and the two pages of the settings —, the installation of
+// the mode M1 — the list of the tasks without a project — and the database without a project and
+// without a task — the page «Проекты не зарегистрированы». A test builds the handler over the
+// path by its own: panelOver serves the owner of the fixtures.
 func panelPages(t *testing.T) []panelPage {
 	t.Helper()
 	_, projects := projectsFixture(t)
@@ -153,6 +153,8 @@ func panelPages(t *testing.T) []panelPage {
 		{name: "tasks without a project", path: loose, target: looseTasks},
 		{name: "no project registered", path: empty, target: "/"},
 		{name: "new project", path: projects, target: newProjectAddress},
+		{name: "project settings", path: projects, target: tpPage},
+		{name: "program settings", path: projects, target: settingsAddress},
 	}
 }
 
@@ -273,10 +275,12 @@ func sorted(numbers []int) []int {
 // TestEveryRouteAsksForTheCredentials covers every route of the panel: without the credentials
 // of the owner — and with wrong ones — the answer is 401 with the request of the login and no
 // content; with them the former address of the list answers 308, a project that is not
-// registered — 404, and the rest — 200, the stub of the new project included. The pages of the
-// settings — /settings and /projects/<owner>/<name>/settings — are not served until the record
-// 008-5 draws them: behind the credentials they answer 404, as before the credentials they answer
-// 401 — the login is asked on every route, the ones that do not exist included.
+// registered — 404, and the rest — 200, the stub of the new project and the two pages of the
+// settings included (record 008-5): they answer the document the application draws by the models
+// of the settings. The assets are the bundle alone (record 008, section 2): main.js and main.css
+// are 200, the former style sheet of the pages of the settings and any other name are 404 —
+// behind the credentials, as the login is asked on every route, the ones that do not exist
+// included.
 func TestEveryRouteAsksForTheCredentials(t *testing.T) {
 	handler, _ := projectsFixture(t)
 	for _, tc := range []struct {
@@ -288,6 +292,7 @@ func TestEveryRouteAsksForTheCredentials(t *testing.T) {
 		{target: tpTasks, code: http.StatusOK},
 		{target: tpState, code: http.StatusOK},
 		{target: tpSettings, code: http.StatusOK},
+		{target: tpPage, code: http.StatusOK},
 		{target: "/projects/new", code: http.StatusOK},
 		{target: looseTasks, code: http.StatusOK},
 		{target: looseTasks + "/state.json", code: http.StatusOK},
@@ -295,14 +300,14 @@ func TestEveryRouteAsksForTheCredentials(t *testing.T) {
 		{target: "/tasks/1/state.json", code: http.StatusOK},
 		{target: "/api/tree.json", code: http.StatusOK},
 		{target: "/settings.json", code: http.StatusOK},
-		{target: "/settings", code: http.StatusNotFound},
-		{target: "/projects/example/tp/settings", code: http.StatusNotFound},
-		{target: "/assets/panel.css", code: http.StatusOK},
+		{target: settingsAddress, code: http.StatusOK},
+		{target: "/assets/panel.css", code: http.StatusNotFound},
 		{target: "/assets/main.js", code: http.StatusOK},
 		{target: "/assets/main.css", code: http.StatusOK},
 		{target: "/projects/example/unknown/tasks", code: http.StatusNotFound},
 		{target: "/projects/example/unknown/state.json", code: http.StatusNotFound},
 		{target: "/projects/example/unknown/settings.json", code: http.StatusNotFound},
+		{target: "/projects/example/unknown/settings", code: http.StatusNotFound},
 	} {
 		anonymous := get(handler, tc.target)
 		if anonymous.Code != http.StatusUnauthorized ||
@@ -649,15 +654,26 @@ func TestTheProjectsAreKeptApartOnTheirPages(t *testing.T) {
 // carries /assets/main.js and /assets/main.css and no data of the pages: no number of a task,
 // no name of a project, no text «Активная веха» —. The layout, the tree and the pages are drawn
 // by the application from the models (App.test.ts, NavTree.test.ts, Tasks.test.ts,
-// TaskCard.test.ts, NewProject.test.ts and NoProjects.test.ts of ui/); without the credentials
-// the document is not served — 401 —, as TestEveryRouteAsksForTheCredentials checks.
+// TaskCard.test.ts, NewProject.test.ts, NoProjects.test.ts and Settings.test.ts of ui/); without
+// the credentials the document is not served — 401 —, as TestEveryRouteAsksForTheCredentials
+// checks. The pages of the settings (record 008-5) read their model first, as the list and the
+// card do: a project that is not registered is 404 by its text and a database that cannot be
+// read is 503 with the cause — text, without the document; the application does not load.
 func TestEveryPageAddressIsTheDocument(t *testing.T) {
 	handler, _ := projectsFixture(t)
 	for _, target := range []string{tpTasks, tpTasks + "?milestone=M1&stage=queue&sort=number", kmTasks, looseTasks,
-		"/tasks/1", "/projects/new"} {
+		"/tasks/1", "/projects/new", tpPage, settingsAddress} {
 		page := get(handler, target, owner, password)
 		assertDocument(t, page)
 		assertNoDataOfPages(t, page.Body.String())
+	}
+	// Страница настроек проекта, которого нет, — 404 текстом, как его модель: документ не отдаётся.
+	assertText(t, get(handler, "/projects/example/unknown/settings", owner, password), http.StatusNotFound, "Проект не зарегистрирован")
+	// Базы нет — 503 с причиной, как у модели: документ не отдаётся.
+	absent := panelOver(t, filepath.Join(t.TempDir(), "later", "km.sqlite"))
+	for _, target := range []string{tpPage, settingsAddress} {
+		got := get(absent, target, owner, password)
+		assertText(t, got, http.StatusServiceUnavailable, "База недоступна")
 	}
 	empty, _ := emptyFixture(t)
 	assertDocument(t, get(empty, "/", owner, password))
@@ -943,34 +959,19 @@ func TestTheNewProjectIsAStubThatNamesTheConnectCommand(t *testing.T) {
 	}
 }
 
-// TestTheStyleSheetIsServedByThePanelBehindTheCredentials covers the one style sheet of the pages
-// of the settings (record 008-5): it is answered by the panel with the headers of the pages and
-// carries the states of the links and the items of the navigation, the scale of the values and
-// the rule for a narrow window; another name under /assets is 404. The document of the pages
-// carries no style of its own and no external resource; its one script is the bundle.
-func TestStyleSheetIsServedByThePanelBehindTheCredentials(t *testing.T) {
+// TestTheAssetsAreTheBundleAlone covers the white list of /assets (record 008, section 9 — the
+// row of 005, 5.1; the record 008-5): the panel answers main.js and main.css of the bundle alone;
+// the former style sheet of the pages of the settings, panel.css, is gone — 404, as any other
+// name —. The document of every page carries no style of its own and no external resource; its
+// one script is the bundle.
+func TestTheAssetsAreTheBundleAlone(t *testing.T) {
 	handler, _ := panelFixture(t)
-	got := get(handler, "/assets/panel.css", owner, password)
-	css := got.Body.String()
-	if got.Code != http.StatusOK || got.Header().Get("Content-Type") != "text/css; charset=utf-8" ||
-		got.Header().Get("Cache-Control") != "no-store" || css != string(styleSheet) {
-		t.Fatalf("GET /assets/panel.css = %d, %q; want 200 text/css с заголовками страниц и таблицей из образа",
-			got.Code, got.Header().Get("Content-Type"))
-	}
-	for _, want := range []string{":hover", ":focus-visible", "@media", ":root", "--"} {
-		if !strings.Contains(css, want) {
-			t.Errorf("таблица стилей не содержит %q", want)
+	for _, other := range []string{"/assets/panel.css", "/assets/other.css", "/assets/index.html"} {
+		if got := get(handler, other, owner, password); got.Code != http.StatusNotFound {
+			t.Errorf("GET %s = %d; want 404 — под /assets только бандл", other, got.Code)
 		}
 	}
-	for _, unwanted := range []string{"@import", "url(http", "url('http", `url("http`} {
-		if strings.Contains(css, unwanted) {
-			t.Errorf("таблица стилей содержит %q; want без внешних ресурсов", unwanted)
-		}
-	}
-	if other := get(handler, "/assets/other.css", owner, password); other.Code != http.StatusNotFound {
-		t.Errorf("GET /assets/other.css = %d; want 404", other.Code)
-	}
-	for _, target := range []string{tpTasks, "/tasks", "/tasks/1", "/projects/new"} {
+	for _, target := range []string{tpTasks, "/tasks", "/tasks/1", "/projects/new", tpPage, settingsAddress} {
 		body := get(handler, target, owner, password).Body.String()
 		for _, unwanted := range []string{"<style", "style=", "src=\"http", `url(`, "<script src=\"http"} {
 			if strings.Contains(body, unwanted) {
@@ -1133,9 +1134,9 @@ func TestEveryAnswerCarriesTheContentSecurityPolicy(t *testing.T) {
 	handler, _ := panelFixture(t)
 	const policy = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 	for _, target := range []string{"/", tpTasks, looseTasks, "/tasks/1", "/state.json", "/tasks/1/state.json",
-		"/projects/new", "/api/tree.json", tpSettings, "/settings.json", "/settings",
-		"/assets/panel.css", "/assets/main.js", "/assets/main.css",
-		"/assets/other.css", "/tasks/999", "/projects/example/unknown/tasks", "/projects/example/unknown/settings.json"} {
+		"/projects/new", "/api/tree.json", tpSettings, "/settings.json", tpPage, settingsAddress,
+		"/assets/main.js", "/assets/main.css", "/assets/panel.css", "/assets/other.css", "/tasks/999",
+		"/projects/example/unknown/tasks", "/projects/example/unknown/settings.json", "/projects/example/unknown/settings"} {
 		for _, got := range []*httptest.ResponseRecorder{get(handler, target), get(handler, target, owner, password)} {
 			if got.Header().Get("Content-Security-Policy") != policy {
 				t.Errorf("GET %s: CSP = %q; want %q", target, got.Header().Get("Content-Security-Policy"), policy)

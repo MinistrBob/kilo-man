@@ -116,10 +116,16 @@ func TestTheNameOfTheOwnerIsNotPrintedAndLoginIsAStub(t *testing.T) {
 }
 
 // modelsOf returns the bodies of the models of the page at its address: the tree of the
-// navigation and the model of the page itself when its address has one.
+// navigation and the model of the page itself when its address has one — the overview of the
+// set for the list and the card, the settings of the project or of the program for the pages of
+// the settings (record 008-5).
 func modelsOf(handler http.Handler, target, named string) []string {
 	tree := get(handler, "/api/tree.json", named, password).Body.String()
-	model := get(handler, strings.TrimSuffix(target, "/tasks")+"/state.json", named, password)
+	address := strings.TrimSuffix(target, "/tasks") + "/state.json"
+	if strings.HasSuffix(target, "/settings") {
+		address = target + ".json"
+	}
+	model := get(handler, address, named, password)
 	if model.Code != http.StatusOK {
 		return []string{tree}
 	}

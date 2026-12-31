@@ -9,8 +9,8 @@
 	// не реже раза в 20 секунд, пока вкладка видима, и сразу при возврате на неё (poll). Ответ более раннего
 	// чтения, пришедший позже последнего, отбрасывается. Перечитывание заменяет данные на месте: страница
 	// получает новую модель через props и не пересоздаётся — прокрутка и раскрытое подменю сохраняются.
-	import { card, overview, tree, ModelError, type Card, type Overview, type Tree } from './api'
-	import { cardCrumbs, filterLinkOf, openAddress, parseRoute, projectName, scopeFirst, stateAddress, tasksAddress } from './addresses'
+	import { card, overview, programSettings, projectSettings, tree, ModelError, type Card, type DefaultsSettings, type Overview, type ProjectSettings, type Tree } from './api'
+	import { cardCrumbs, filterLinkOf, openAddress, parseRoute, projectName, scopeFirst, stateAddress, tasksAddress, type Crumb } from './addresses'
 	import { followLink } from './router'
 	import { poll } from './poll'
 	import Header from './Header.svelte'
@@ -20,6 +20,7 @@
 	import TaskCard from './TaskCard.svelte'
 	import NewProject from './NewProject.svelte'
 	import NoProjects from './NoProjects.svelte'
+	import Settings from './Settings.svelte'
 
 	const empty: Tree = { Projects: [], Loose: 0, Project: '' }
 
@@ -136,6 +137,41 @@
 		document.getElementById(openedWith.slice(1))?.scrollIntoView()
 	})
 
+	// Настройки — модель страницы настроек проекта или программы по адресу страницы; перечитывается
+	// как список: пока в форму вводят, страница не заменяет поля — обновляются шапка и журнал (Settings).
+	let settingsModel = $state<ProjectSettings | DefaultsSettings | null>(null)
+	let settingsError = $state('')
+	let settingsRequest = 0
+	let settingsRead = 0
+	// reload — текущее чтение модели настроек: его вызывает страница после отправки формы (303, 409, 200).
+	const settingsReload = { current: () => {} }
+	$effect(() => {
+		settingsModel = null
+		settingsError = ''
+		if (route.page.kind !== 'settings') {
+			return
+		}
+		const request = ++settingsRequest
+		const project = route.page.project
+		const read = () => loadSettings(project, request)
+		settingsReload.current = read
+		return poll(read)
+	})
+	async function loadSettings(project: string, request: number) {
+		const read = ++settingsRead
+		try {
+			const model = await (project ? projectSettings(project) : programSettings())
+			if (request === settingsRequest && read === settingsRead) {
+				settingsModel = model
+				settingsError = ''
+			}
+		} catch (error) {
+			if (request === settingsRequest && read === settingsRead) {
+				settingsError = reason(error)
+			}
+		}
+	}
+
 	// Корень: сервер отвечает 308 на задачи первого набора с теми же параметрами — то же делает
 	// приложение, когда дерево прочитано; без проектов и задач без проекта остаётся страница «Проекты
 	// не зарегистрированы».
@@ -152,9 +188,20 @@
 	})
 
 	const open = $derived(openAddress(route, treeModel ?? empty, cardModel))
-	const crumbs = $derived(route.page.kind === 'card' && cardModel ? cardCrumbs(cardModel, treeModel ?? empty) : [])
-	const problem = $derived(treeError || overviewError || cardError)
+	const crumbs = $derived.by(() => {
+		if (route.page.kind === 'card' && cardModel) {
+			return cardCrumbs(cardModel, treeModel ?? empty)
+		}
+		// Настройки проекта — «<owner/name> › Настройки», первое звено — на задачи проекта (запись 006, 7.7).
+		if (route.page.kind === 'settings' && route.page.project) {
+			const name = projectName(treeModel ?? empty, route.page.project)
+			return [{ label: name, href: tasksAddress(name) }, { label: 'Настройки' }] as Crumb[]
+		}
+		return []
+	})
+	const problem = $derived(treeError || overviewError || cardError || settingsError)
 	const heading = $derived(route.page.kind === 'tasks' ? projectName(treeModel ?? empty, route.page.project) : '')
+	const settingsName = $derived(route.page.kind === 'settings' ? projectName(treeModel ?? empty, route.page.project) : '')
 	const noProjects = $derived(route.page.kind === 'home' && treeModel !== null && !scopeFirst(treeModel).ok)
 
 	function onPopState() {
@@ -188,6 +235,8 @@
 			<TaskCard card={cardModel} />
 		{:else if route.page.kind === 'new-project'}
 			<NewProject />
+		{:else if route.page.kind === 'settings' && settingsModel}
+			<Settings settings={settingsModel} project={settingsName} reload={() => settingsReload.current()} />
 		{:else if noProjects}
 			<NoProjects />
 		{/if}

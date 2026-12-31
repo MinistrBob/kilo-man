@@ -1,4 +1,4 @@
-import type { Card, Overview, Question, Sync, Tree } from './api'
+import type { Card, Change, DefaultsSettings, Overview, PolicyKey, ProjectSettings, Question, Sync, Tree } from './api'
 
 // Фикстуры моделей — те же данные, что у фикстур Go (cmd/kilo-man/internal/web/reader_test.go:
 // fillStore, projectsStore, waitingStore): проект example/tp с задачами 7 и 15–18, второй проект
@@ -236,3 +236,65 @@ export const ended: Card = {
 		{ ID: 7, Stage: 'unsuccessful', Reason: stopped17, SHA: head, Role: '', Kind: '', CreatedAt: '2026-12-26T10:25:00Z' },
 	],
 }
+
+/** Действие ключа — как его несёт модель: служба читает каждый ключ перед раундом, стартовых ключей нет. */
+const acts = 'действует со следующего раунда службы'
+
+/** Ключ политики: строка таблицы с доступом и пометкой. */
+function policyKey(Name: string, InFile: string, rest: Partial<PolicyKey> = {}): PolicyKey {
+	const editable = rest.Editable ?? false
+	return { Name, InFile, Effective: null, Editable: editable, ReadOnly: editable ? '' : (rest.ReadOnly ?? 'ключ не отнесён к редактируемым'),
+		Action: acts, ...rest }
+}
+
+/** Версия файла фикстур — 64 знака, как SHA-256. */
+export const policyVersion = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90'
+export const defaultsVersion = '0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0'
+const oldVersion = '0000000000000000000000000000000000000000000000000000000000000000'
+
+/** Настройки проекта example/tp (settingsFixture Go): политика действительна, человек pr берётся из умолчаний. */
+export const projectSettings: ProjectSettings = {
+	Project: 'example/tp', RepoID: 'R', Path: '/data/km/tp.json', Version: policyVersion,
+	State: 'действительна', Valid: true, BecauseOfDefaults: false, Broken: false,
+	Keys: [
+		policyKey('repo', '"example/tp"', { ReadOnly: 'идентификатор ТП: смена означала бы другой проект, сверку LoadRegistered не проходит; задаёт connect' }),
+		policyKey('spec', 'не задано', { ReadOnly: 'принятая редакция: connect проверяет четыре параметра по локальному клону ТП' }),
+		policyKey('gates', 'не задано', { ReadOnly: 'гейт: список изменений гейтов, которые КМ пропускает без владельца' }),
+		policyKey('human.protected', 'не задано', { ReadOnly: 'гейт: с выключенным флагом изменения гейтов идут без одобрения владельца', Effective: { Value: true, Source: 'built-in' } }),
+		policyKey('human.plan', 'не задано', { ReadOnly: 'решение КМ по флагу не реализовано', Effective: { Value: true, Source: 'built-in' } }),
+		policyKey('automation', 'не задано', { ReadOnly: 'единственное допустимое значение — false; true файл отвергает' }),
+		policyKey('human.pr', 'не задано', { Editable: true, Effective: { Value: false, Source: 'defaults' } }),
+		policyKey('agent.automation', 'false', { Editable: true, Effective: { Value: false, Source: 'policy' } }),
+		policyKey('label', 'не задано', { Editable: true, Effective: { Value: 'kilo-man', Source: 'built-in' } }),
+		policyKey('model', 'не задано', { Editable: true, Effective: { Value: 'zai/glm', Source: 'defaults' } }),
+		policyKey('checks', '[{"source": "github-actions", "name": "ci"}]', { Editable: true }),
+		policyKey('branches.working', '"develop"', { Editable: true }),
+	],
+	Unread: [],
+	Changes: [{ At: '2026-12-30T12:00:00Z', Path: '/data/km/tp.json', Before: oldVersion, After: policyVersion,
+		Changed: [{ Name: 'agent.automation', Before: 'true', After: 'false' }] }],
+	ChangedOutside: false,
+}
+
+/** Настройки программы (settingsFixture Go): умолчания действительны, .env прочитан. */
+export const programSettings: DefaultsSettings = {
+	Path: '/data/km/defaults.json', Version: defaultsVersion, State: 'действительны', Absent: false, Valid: true, Broken: false,
+	Keys: [
+		{ Name: 'model', InFile: '"zai/glm"', BuiltIn: 'вшитого значения нет', Projects: ['MinistrBob/kilo-man', 'example/tp'], Editable: true, ReadOnly: '', Action: acts },
+		{ Name: 'interval', InFile: '"45s"', BuiltIn: '30s', Projects: ['example/tp'], Editable: true, ReadOnly: '', Action: acts },
+		{ Name: 'human.pr', InFile: 'false', BuiltIn: true, Projects: [], Editable: true, ReadOnly: '', Action: acts },
+		{ Name: 'label', InFile: 'не задано', BuiltIn: 'kilo-man', Projects: [], Editable: true, ReadOnly: '', Action: acts },
+		{ Name: 'human.protected', InFile: 'не задано', BuiltIn: true, Projects: [], Editable: false, ReadOnly: 'гейт: с выключенным флагом изменения гейтов идут без одобрения владельца', Action: acts },
+	],
+	Unread: [],
+	Changes: [],
+	ChangedOutside: true,
+	Stand: { State: '', Lines: [
+		{ Name: 'KILO_MAN_COORDINATOR_IMAGE', Value: 'kilo-man-coordinator@sha256:aaa', Mark: 'правит оператор на хосте; действует после пересоздания контейнеров', Note: '' },
+		{ Name: 'KILO_MAN_LEAD_MODEL', Value: 'some/model', Mark: 'правит оператор на хосте; действует после пересоздания контейнеров', Note: 'ушла из Compose с M2-20 — удалите строку из .env' },
+	] },
+}
+
+/** Журнал — три записи одного объекта, без имени автора (Б3). */
+export const changes: Change[] = [1, 2, 3].map((n) => ({ At: `2026-12-30T12:0${n}:00Z`, Path: '/data/km/tp.json',
+	Before: oldVersion, After: policyVersion, Changed: [{ Name: 'label', Before: null, After: `n${n}` }] }))

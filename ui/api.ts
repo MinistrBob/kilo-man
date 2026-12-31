@@ -213,6 +213,112 @@ export interface Overview {
 	Nav: Nav
 }
 
+/** Effective — действующее значение настройки приложения с источником: policy, defaults или built-in. */
+export interface Effective {
+	Value: unknown
+	Source: string
+}
+
+/** PolicyKey — ключ политики проекта: значение в файле текстом JSON («не задано», пусто у не прочитанного),
+ * действующее значение с источником (null у ключей проекта), доступ — редактируемый либо только чтение с
+ * причиной — и пометка действия. */
+export interface PolicyKey {
+	Name: string
+	InFile: string
+	Effective: Effective | null
+	Editable: boolean
+	ReadOnly: string
+	Action: string
+}
+
+/** UnreadKey — ключ, значение которого не удалось прочитать: сохранение его удалит. */
+export interface UnreadKey {
+	Name: string
+	Warning: string
+}
+
+/** ChangedKey — ключ записи журнала: значение до и после текстом JSON (null — ключа не было / нет). */
+export interface ChangedKey {
+	Name: string
+	Before: unknown
+	After: unknown
+}
+
+/** Change — запись журнала изменений настроек без имени автора. */
+export interface Change {
+	At: string
+	Path: string
+	Before: string
+	After: string
+	Changed: ChangedKey[]
+}
+
+/** ProjectSettings — модель настроек проекта по адресу /projects/<owner>/<name>/settings.json. */
+export interface ProjectSettings {
+	Project: string
+	RepoID: string
+	Path: string
+	Version: string
+	State: string
+	Valid: boolean
+	BecauseOfDefaults: boolean
+	Broken: boolean
+	Keys: PolicyKey[]
+	Unread: UnreadKey[]
+	Changes: Change[]
+	ChangedOutside: boolean
+}
+
+/** DefaultsKey — ключ файла умолчаний: значение в файле, вшитое значение и проекты, берущие ключ из умолчаний. */
+export interface DefaultsKey {
+	Name: string
+	InFile: string
+	BuiltIn: unknown
+	Projects: string[]
+	Editable: boolean
+	ReadOnly: string
+	Action: string
+}
+
+/** StandLine — строка блока «Окружение стенда». */
+export interface StandLine {
+	Name: string
+	Value: string
+	Mark: string
+	Note: string
+}
+
+/** Stand — блок «Окружение стенда»: State пусто, когда .env прочитан. */
+export interface Stand {
+	State: string
+	Lines: StandLine[]
+}
+
+/** DefaultsSettings — модель настроек программы по адресу /settings.json. */
+export interface DefaultsSettings {
+	Path: string
+	Version: string
+	State: string
+	Absent: boolean
+	Valid: boolean
+	Broken: boolean
+	Keys: DefaultsKey[]
+	Unread: UnreadKey[]
+	Changes: Change[]
+	ChangedOutside: boolean
+	Stand: Stand
+}
+
+/** SaveResult — исход отправки формы: saved — 303; refused — 400 с причиной policy; conflict — 409 с
+ * введёнными и текущими значениями; replaced — 200 (файл заменён, журнал не удался); failed — иной код
+ * (403, 503, сеть) с текстом. */
+export type SaveResult =
+	| { kind: 'saved' }
+	| { kind: 'refused'; Cause: string; Project: string; Path: string; Values: Record<string, string>; Version: string }
+	| { kind: 'conflict'; Message: string; Values: Record<string, string>; Current: Record<string, string>; Version: string }
+	| { kind: 'replaced'; Message: string; Values: Record<string, string>; Version: string }
+	| { kind: 'failed'; status: number; text: string }
+
 /** ModelError — модель недоступна: сервис ответил не 200. Код и текст причина — состоянием
  * страницы (запись 008, раздел 4, пункт 4): 404 «Задача отсутствует», 503 — причина базы и
  * следующий шаг. */
@@ -251,4 +357,50 @@ export function overview(address: string): Promise<Overview> {
 /** card — модель карточки задачи. */
 export function card(taskID: number): Promise<Card> {
 	return model(`/tasks/${taskID}/state.json`)
+}
+
+/** projectSettings — модель настроек проекта по имени из адреса (регистр не важен, как у сервиса). */
+export function projectSettings(project: string): Promise<ProjectSettings> {
+	return model(`/projects/${encodeURIComponent(project.split('/')[0])}/${encodeURIComponent(project.split('/')[1] ?? '')}/settings.json`)
+}
+
+/** programSettings — модель настроек программы. */
+export function programSettings(): Promise<DefaultsSettings> {
+	return model('/settings.json')
+}
+
+/** save отправляет форму настроек POST на адрес страницы с телом application/x-www-form-urlencoded —
+ * URLSearchParams браузер кодирует так сам; Origin браузер добавляет свой. Перенаправления не
+ * выполняются (redirect: 'manual'): 303 приходит ответом opaqueredirect со статусом 0 — успех.
+ * 400, 409 и 200 несут JSON; 403 и 503 — текст. */
+export async function save(address: string, fields: Record<string, string>): Promise<SaveResult> {
+	let response: Response
+	try {
+		response = await fetch(address, { method: 'POST', body: new URLSearchParams(fields), redirect: 'manual' })
+	} catch (error) {
+		return { kind: 'failed', status: 0, text: String(error) }
+	}
+	if (response.type === 'opaqueredirect' || response.status === 0 || response.status === 303) {
+		return { kind: 'saved' }
+	}
+	const body = await response.text()
+	if (response.status === 400 || response.status === 409 || response.status === 200) {
+		try {
+			const answer = JSON.parse(body)
+			if (response.status === 400 && typeof answer.Cause === 'string') {
+				return { kind: 'refused', Cause: answer.Cause, Project: answer.Project ?? '', Path: answer.Path ?? '',
+					Values: answer.Values ?? {}, Version: answer.Version ?? '' }
+			}
+			if (response.status === 409 && typeof answer.Current === 'object') {
+				return { kind: 'conflict', Message: answer.Message ?? '', Values: answer.Values ?? {},
+					Current: answer.Current ?? {}, Version: answer.Version ?? '' }
+			}
+			if (response.status === 200 && typeof answer.Message === 'string') {
+				return { kind: 'replaced', Message: answer.Message, Values: answer.Values ?? {}, Version: answer.Version ?? '' }
+			}
+		} catch {
+			// не JSON — текстом, как 503
+		}
+	}
+	return { kind: 'failed', status: response.status, text: body }
 }
