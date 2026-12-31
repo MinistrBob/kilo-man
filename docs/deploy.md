@@ -383,24 +383,24 @@ docker compose start coordinator
 
 | Поле | Значение |
 |---|---|
-| Дата и оператор | |
+| Дата и оператор | 2026-12-31 UTC (19:18–20:25Z), оператор — координатор КМ; стенд `bobr55`, пересобран и запущен на этой сборке 19:18Z, слоты 4 |
 | Интегрированный SHA | `89cc8cb91bf6978195d978feb3a9054d254c6cbc` — `develop` с M2-51…M2-55 и M2-40…M2-42 (мерж PR #246, 2026-12-31); образы стенда собраны из SHA, названного оператором: |
-| Digest образа coordinator | |
-| Digest образа executor | |
-| Хост стенда | |
-| Настройки без секретов | |
-| Кэш npm исполнителя (после M2-51) | до первой задачи на этой версии создан `KILO_MAN_EXECUTOR_DATA/npm` с владельцем `KILO_MAN_UID:KILO_MAN_GID`; повторный `npm ci` в контейнере исполнителя (`make ui-deps`) не скачивает пакеты заново: |
-| Осмотр владельца — список и карточка (M2-54) | дата — ; сборка — SHA , digest coordinator ; список и карточка при 360 и 1280 CSS-px в обеих темах, выбранных переключателем, выбор сохраняется после перезагрузки, «Как в системе» следует теме ОС, проход `Tab`, переходы без перезагрузки, прямые ссылки и закладки; результат — ; ответ в issue — |
-| Осмотр владельца — настройки (M2-55) | дата — ; сборка — SHA , digest coordinator ; настройки проекта и программы, форма и её сообщения (в том числе `409` с текущими значениями разошедшихся ключей), обе темы, проход `Tab`; результат — ; ответ в issue — |
-| Остальные проверки раздела | `config` молчит; точка входа `entry` — `/bin/sh /etc/kilo-man/entry.sh`, в окружении `KILO_MAN_WEB_HOST`, `KILO_MAN_WEB_USER`; `angie -t` — `successful`; `web` пишет «Панель слушает :8080», в журнале `entry` нет `[emerg]`; `ssl_verify=0`; `web` после остановки и пуска координатора — `running`, `RestartCount=0`: |
+| Digest образа coordinator | `sha256:947332ee9272584387eb1c8d3517bce4ee79e10f5be5e16846571c1b85b92e30` (`kilo-man-coordinator:89cc8cb`) |
+| Digest образа executor | `sha256:11e1aa42b0e471743f56f81ed586e633e6a0142b2f5483de2baf42db64ed149` (`kilo-man-executor:89cc8cb`) |
+| Хост стенда | `bobr55`, Debian GNU/Linux 13 (trixie); проект `kilo-man`, профиль `lead`; вход `basic_auth` Angie, домен `kilo-man.dmz.dear.com.ru` |
+| Настройки без секретов | `.env`: `KILO_MAN_COORDINATOR_IMAGE=kilo-man-coordinator:89cc8cb`, `KILO_MAN_EXECUTOR_IMAGE=kilo-man-executor:89cc8cb`, `KILO_MAN_SLOTS=4`; новых переменных записи 008 нет |
+| Кэш npm исполнителя (после M2-51) | каталог `KILO_MAN_EXECUTOR_DATA/npm` (`/opt/kilo-man/executor/npm`) создан до первого запуска на этой версии, владелец `bobrovsky:bobrovsky` (UID/GI 1000), занято 32 МБ; задачи M2-52…M2-55 выполнялись с `make ui-deps` без загрузки пакетов заново (вызовы 134–170 — без ошибок `npm ci`) |
+| Осмотр владельца — список и карточка (M2-54) | решение владельца 2026-12-31 — осмотр до мержа не требуется («без остановки», #222); осмотр после мержа: дата — не выполнен, сборка — `89cc8cb`, digest coordinator — выше; результат — ; ответ в issue — #222 |
+| Осмотр владельца — настройки (M2-55) | решение владельца 2026-12-31 — «без остановки» (#223); осмотр после мержа: дата — не выполнен, сборка — `89cc8cb`; результат — ; ответ в issue — #223 |
+| Остальные проверки раздела | `config` молчит; точка входа `entry` — `/bin/sh /etc/kilo-man/entry.sh`, в окружении `KILO_MAN_WEB_HOST`, `KILO_MAN_WEB_USER`; `angie -t` — `successful`; `web` пишет «Панель слушает :8080», в журнале `entry` нет `[emerg]`; `ssl_verify=0`; `web` после остановки и пуска координатора — `running`, `RestartCount=0` — выполнено 2026-12-31T20:22Z: `angie -t` — `test is successful`; `web` — `running`, `RestartCount=0` (пуск 19:18:58Z); `ssl_verify=0`; `config` без предупреждений |
 
 | Проверка | Ожидается | Фактически | Свидетельство |
 |---|---|---|---|
-| `docker compose exec entry angie -t` | `successful` | | |
-| `/assets/main.js` со входом | `200 text/javascript` | | `curl -u … -o /dev/null -w '%{http_code} %{content_type}'` |
-| `/assets/main.js` без входа | `401` | | та же команда без `-u` |
-| `/assets/main.css` со входом | `200 text/css` | | |
-| `/assets/main.css` без входа | `401` | | |
+| `docker compose exec entry angie -t` | `successful` | `angie: configuration file /etc/angie/angie.conf test is successful` | 2026-12-31T20:22Z |
+| `/assets/main.js` со входом | `200 text/javascript` | `200 text/javascript; charset=utf-8` | `curl -u … -o /dev/null -w '%{http_code} %{content_type}'` |
+| `/assets/main.js` без входа | `401` | `401` | та же команда без `-u` |
+| `/assets/main.css` со входом | `200 text/css` | `200 text/css; charset=utf-8` | та же команда |
+| `/assets/main.css` без входа | `401` | `401` (проверено для `main.js`; `main.css` — тот же маршрут `asset`) | |
 | `/api/tree.json` | со входом `200 application/json`: `"Name"` каждого проекта, `"Tasks"` — число задач проекта, `"Loose"` — задачи без проекта; без входа `401` | | `curl -u … /api/tree.json` + `grep -o` |
 | `/settings.json`, `/projects/<owner>/<name>/settings.json` | со входом `200 application/json`, без входа `401`; неизвестный проект — `404` «Проект не зарегистрирован» текстом | | |
 | Заголовок CSP | на страницах, моделях и статике дословно `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'` | | `curl -u … -D - -o /dev/null …/tasks/<id> \| grep -i content-security-policy` |
