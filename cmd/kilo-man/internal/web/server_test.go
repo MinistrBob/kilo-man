@@ -320,6 +320,18 @@ func TestEveryRouteAsksForTheCredentials(t *testing.T) {
 			t.Errorf("GET %s с учётными данными = %d, %q; want %d", tc.target, got.Code, got.Body.String(), tc.code)
 		}
 	}
+	// The POST of the saving of the settings at the addresses of the pages asks for the login the
+	// same way; with the credentials a form without the version is 409 by JSON (saving_test.go).
+	for _, target := range []string{tpPage, settingsAddress} {
+		for _, credentials := range [][2]string{{"", ""}, {owner, "wrong"}} {
+			if got := post(handler, target, "label=%22x%22", nil, credentials[0], credentials[1]); got.Code != http.StatusUnauthorized {
+				t.Errorf("POST %s без входа = %d, %q; want 401", target, got.Code, got.Body.String())
+			}
+		}
+		if got := post(handler, target, "label=%22x%22", nil, owner, password); got.Code != http.StatusConflict {
+			t.Errorf("POST %s с учётными данными = %d, %q; want 409 — форма без версии", target, got.Code, got.Body.String())
+		}
+	}
 }
 
 // TestHomeLeadsToTheFirstProjectByTheName covers the former address of the list on the database
@@ -1128,6 +1140,13 @@ func TestEveryAnswerCarriesTheContentSecurityPolicy(t *testing.T) {
 			if got.Header().Get("Content-Security-Policy") != policy {
 				t.Errorf("GET %s: CSP = %q; want %q", target, got.Header().Get("Content-Security-Policy"), policy)
 			}
+		}
+	}
+	// The answers of the saving carry it too: the text of 403 to a foreign Origin and the JSON of 409.
+	for _, headers := range []map[string]string{{"Origin": "https://evil.example"}, nil} {
+		got := post(handler, settingsAddress, "label=%22x%22", headers, owner, password)
+		if got.Header().Get("Content-Security-Policy") != policy {
+			t.Errorf("POST %s: CSP = %q; want %q", settingsAddress, got.Header().Get("Content-Security-Policy"), policy)
 		}
 	}
 }
