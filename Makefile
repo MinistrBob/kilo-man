@@ -1,6 +1,6 @@
 # Контракт с конвейером dev-pipeline: роли агентов знают только эти цели.
 
-.PHONY: deps build test lint secrets check ui-deps ui-build ui-lint ui-test ui-verify
+.PHONY: deps build test test-go lint secrets check ui-deps ui-build ui-lint ui-test ui-verify
 
 deps:
 	go mod download
@@ -11,6 +11,11 @@ build:
 
 test:
 	go test ./...
+
+# Точечный прогон одного пакета или теста: make test-go PKG=./cmd/kilo-man/internal/web [RUN=TestName]
+# В командах роли developer нет go в PATH — только цели make знают, где он лежит.
+test-go:
+	go test $$(if [ -n "$$(RUN)" ]; then printf -- '-run %s ' "$$(RUN)"; fi)$(PKG)
 
 lint:
 	@files=$$(gofmt -l ./cmd) && \
