@@ -148,8 +148,8 @@ func (d *Dispatcher) askApproval(ctx context.Context, attempt store.Attempt, pul
 	if kind == BaseMovedKind || kind == CriteriaEditedKind {
 		n = d.holdNotice(task, attempt, pull, kind, decision)
 	}
-	if err := d.github.AddLabels(ctx, d.config.Repo, task.Number, []string{store.LabelNeedsHuman}); err != nil {
-		return MergeResult{}, fmt.Errorf("переход к ожиданию человека не сохранён, задача %d: %w", task.ID, err)
+	if err := d.toHumanLabel(ctx, task); err != nil {
+		return MergeResult{}, err
 	}
 	if _, _, err := d.store.WaitForDecision(ctx, n); err != nil {
 		return MergeResult{}, err

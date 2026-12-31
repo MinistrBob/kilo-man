@@ -140,6 +140,10 @@ func awaitText(t *testing.T, written *syncBuffer, text string) string {
 // issue, read before anything else, since an issue closed outside the service ends the attempt.
 const issueState9 = "GET /repos/example/tp/issues/9"
 
+// labelsOf9 is the request that follows the label of the wait on issue 9: the labels of the
+// issue, read so that the other statuses — status:ready, status:review — leave it.
+const labelsOf9 = "GET /repos/example/tp/issues/9/labels?page=1&per_page=100"
+
 // reservedTask saves a task with its active attempt and slot and returns the database path.
 func reservedTask(t *testing.T) (string, store.Reservation) {
 	t.Helper()
@@ -515,9 +519,10 @@ func TestDispatchSendsTheFirstCallTheExecutorEndedBeforeItsProcessToTheHuman(t *
 		t.Errorf("dispatch = %d, %s, stderr = %q; want %s с причиной подготовки внутри исполнителя",
 			code, stdout.String(), stderr.String(), store.StageNeedsHuman)
 	}
-	// The state of the issue and the label are the only requests to GitHub: no pull request was looked for.
-	if want := issueState9 + "|POST /repos/example/tp/issues/9/labels"; strings.Join(requests, "|") != want {
-		t.Errorf("GitHub = %q; want чтение состояния issue и только постановку метки: %q", requests, want)
+	// The state of the issue, the label and the reading of the labels that follows it are the
+	// only requests to GitHub: no pull request was looked for.
+	if want := issueState9 + "|POST /repos/example/tp/issues/9/labels|" + labelsOf9; strings.Join(requests, "|") != want {
+		t.Errorf("GitHub = %q; want чтение состояния issue, постановку метки и чтение меток issue: %q", requests, want)
 	}
 	// Docker made and started the container of the call; the call is gone from Docker, and that
 	// is what confirmed its stop.
@@ -592,9 +597,10 @@ func TestDispatchRecoverKeepsTheFirstCallThatNeverReachedTheExecutorWithTheHuman
 		t.Errorf("dispatch --recover = %d, %s, stderr = %q; want %s с причиной вызова",
 			code, stdout.String(), stderr.String(), store.StageNeedsHuman)
 	}
-	// The state of the issue and the label are the only requests to GitHub: no pull request was looked for.
-	if want := issueState9 + "|POST /repos/example/tp/issues/9/labels"; strings.Join(requests, "|") != want {
-		t.Errorf("GitHub = %q; want чтение состояния issue и только постановку метки: %q", requests, want)
+	// The state of the issue, the label and the reading of the labels that follows it are the
+	// only requests to GitHub: no pull request was looked for.
+	if want := issueState9 + "|POST /repos/example/tp/issues/9/labels|" + labelsOf9; strings.Join(requests, "|") != want {
+		t.Errorf("GitHub = %q; want чтение состояния issue, постановку метки и чтение меток issue: %q", requests, want)
 	}
 	if st, err = store.Open(db); err != nil {
 		t.Fatalf("store.Open() после сверки error = %v", err)
@@ -652,9 +658,10 @@ func TestDispatchSendsTheFirstCallFailedBeforeTheStartToTheHuman(t *testing.T) {
 		t.Errorf("dispatch = %d, %s, stderr = %q; want %s с причиной вызова",
 			code, stdout.String(), stderr.String(), store.StageNeedsHuman)
 	}
-	// The state of the issue and the label are the only requests to GitHub: no pull request was looked for.
-	if want := issueState9 + "|POST /repos/example/tp/issues/9/labels"; strings.Join(requests, "|") != want {
-		t.Errorf("GitHub = %q; want чтение состояния issue и только постановку метки: %q", requests, want)
+	// The state of the issue, the label and the reading of the labels that follows it are the
+	// only requests to GitHub: no pull request was looked for.
+	if want := issueState9 + "|POST /repos/example/tp/issues/9/labels|" + labelsOf9; strings.Join(requests, "|") != want {
+		t.Errorf("GitHub = %q; want чтение состояния issue, постановку метки и чтение меток issue: %q", requests, want)
 	}
 	st, err := store.Open(db)
 	if err != nil {
@@ -941,13 +948,15 @@ func TestDispatchRecoverSendsTheTokenOfTheCoordinator(t *testing.T) {
 		t.Errorf("dispatch --recover с токеном = %d, %s, stderr = %q; want %s с поставленной меткой",
 			code, stdout.String(), stderr.String(), store.StageNeedsHuman)
 	}
-	// Each run reads the state of the issue before it sets the label: GitHub refused both
-	// requests without the token and accepted both with it.
+	// Each run reads the state of the issue before it sets the label, and the label that stands is
+	// followed by the reading of the labels of the issue — the other statuses leave it: GitHub
+	// refused both requests without the token and accepted all with it.
 	if want := strings.Join([]string{issueState9, "POST /repos/example/tp/issues/9/labels", issueState9,
-		"POST /repos/example/tp/issues/9/labels"}, "|"); strings.Join(paths, "|") != want {
-		t.Errorf("GitHub = %q; want две попытки постановки метки, каждая после чтения состояния issue: %q", paths, want)
+		"POST /repos/example/tp/issues/9/labels", labelsOf9}, "|"); strings.Join(paths, "|") != want {
+		t.Errorf("GitHub = %q; want две попытки постановки метки, каждая после чтения состояния issue, и чтение меток: %q",
+			paths, want)
 	}
-	if want := strings.Join([]string{"", "", "Bearer " + token, "Bearer " + token}, "|"); strings.Join(authorization, "|") != want {
+	if want := strings.Join([]string{"", "", "Bearer " + token, "Bearer " + token, "Bearer " + token}, "|"); strings.Join(authorization, "|") != want {
 		t.Errorf("Authorization = %q; want анонимные запросы, затем Bearer с токеном координатора: %q",
 			strings.Join(authorization, "|"), want)
 	}

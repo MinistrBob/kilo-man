@@ -107,9 +107,18 @@ func TestRegisteredProjectMergesAfterTheApprovalAndTouchesNoProductionPath(t *te
 		base   string
 		files  string // the answer about the changed files of the pull request
 		closed bool   // the owner closed the issue of the task after the result
+		ready  bool   // the issue still carries status:ready, by which the task was issued
 	}
 	remote.base = "develop"
 	remote.files = plainFiles
+	// labels is the answer about the labels of the issue of the task: the label of the wait, and
+	// status:ready next to it while the stand shows it.
+	labels := func() string {
+		if remote.ready {
+			return `[{"name":"status:ready"},{"name":"status:needs-human"}]`
+		}
+		return `[{"name":"status:needs-human"}]`
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		remote.paths = append(remote.paths, r.Method+" "+r.URL.RequestURI())
 		switch {
@@ -118,6 +127,8 @@ func TestRegisteredProjectMergesAfterTheApprovalAndTouchesNoProductionPath(t *te
 			remote.merges = append(remote.merges, string(sent))
 			remote.merged = true
 			io.WriteString(w, `{"sha":"`+policyMerge+`","merged":true,"message":"Pull Request successfully merged"}`)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/labels"):
+			io.WriteString(w, labels())
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/labels"):
 			io.WriteString(w, `[{"name":"status:needs-human"}]`)
 		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/labels/"):
@@ -288,20 +299,23 @@ func TestRegisteredProjectMergesAfterTheApprovalAndTouchesNoProductionPath(t *te
 		remote.paths = nil
 
 		// Владелец закрывает issue после результата: событие закрытия отвечает на обращение, метка
-		// снята, шаг диспетчера завершает задачу.
-		remote.closed = true
+		// ожидания снята, шаг диспетчера завершает задачу. Метка status:ready, по которой задача
+		// была выдана и которая осталась на issue, снимается вместе с ней: на закрытой issue нет
+		// меток статуса.
+		remote.closed, remote.ready = true, true
 		done := step(db, task, root)
 		if done.Stage != store.StageDone || done.SHA != policyHead ||
 			!strings.HasPrefix(done.Reason, "issue #11 закрыта после результата на "+policyMerge+": событие CE_1 в ") {
 			t.Errorf("dispatch() после закрытия issue = %+v; want done по событию закрытия", done)
 		}
-		if got := writes(); !reflect.DeepEqual(got, []string{"DELETE /repos/example/tp/issues/11/labels/status:needs-human"}) {
-			t.Errorf("записи в GitHub за шаг закрытия = %q; want только снятие метки", got)
+		if got := writes(); !reflect.DeepEqual(got, []string{"DELETE /repos/example/tp/issues/11/labels/status:needs-human",
+			"DELETE /repos/example/tp/issues/11/labels/status:ready"}) {
+			t.Errorf("записи в GitHub за шаг закрытия = %q; want снятие метки ожидания и status:ready", got)
 		}
 		if attempt := attemptOf(t, db, task); attempt.Stage != store.StageDone || attempt.MergeSHA != policyMerge {
 			t.Errorf("попытка = %+v; want %s с коммитом мержа %s", attempt, store.StageDone, policyMerge)
 		}
-		remote.closed = false
+		remote.closed, remote.ready = false, false
 	})
 
 	t.Run("a pull request to the release branch is held", func(t *testing.T) {
@@ -360,6 +374,8 @@ func mergeServer(t *testing.T) *struct {
 			sent, _ := io.ReadAll(r.Body)
 			remote.merges = append(remote.merges, string(sent))
 			io.WriteString(w, `{"sha":"`+policyMerge+`","merged":true,"message":"Pull Request successfully merged"}`)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/labels"):
+			io.WriteString(w, `[{"name":"status:needs-human"}]`)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/labels"):
 			io.WriteString(w, `[{"name":"status:needs-human"}]`)
 		case r.URL.Path == "/repos/example/tp":
