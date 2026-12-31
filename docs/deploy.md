@@ -22,7 +22,7 @@
 
 Контракт образов и Compose:
 
-- **Исполнитель.** `ENTRYPOINT ["kilo-man", "executor"]`, `CMD ["--listen", ":8080", "--logs", "/var/log/kilo-man"]`, пользователь uid 1000, `HOME=/home/kilo`, рабочий каталог `/work`. Внутри контейнера `/work` — рабочие копии Git, `/home/kilo/.config/kilo` — роли и настройки Kilo, `/home/kilo/.local/share/kilo` — сессии Kilo, `/var/log/kilo-man` — полные логи вызовов `call-<id>.log`.
+- **Исполнитель.** `ENTRYPOINT ["kilo-man", "executor"]`, `CMD ["--listen", ":8080", "--logs", "/var/log/kilo-man"]`, пользователь uid 1000, `HOME=/home/kilo`, рабочий каталог `/work`. Внутри контейнера `/work` — рабочие копии Git, `/home/kilo/.config/kilo` — роли и настройки Kilo, `/home/kilo/.local/share/kilo` — сессии Kilo, `/var/log/kilo-man` — полные логи вызовов `call-<id>.log`, `/home/kilo/.npm` — кэш npm сборки интерфейса панели (`ui/`, запись 008): пакеты не скачиваются заново на каждую задачу.
 - **Координатор.** `restart: unless-stopped`, данные в `/data/km` (`km.sqlite`, политики ТП и файл умолчаний `defaults.json`), сокет Docker, внутренняя сеть `kilo-man_internal` без опубликованных портов. Команда сервиса: `kilo-man coordinator --db /data/km/km.sqlite --docker /var/run/docker.sock --executor-image <образ> --executor-network kilo-man_internal --executor-user uid:gid --executor-binds <спецификация>… --executor-env-file /run/kilo-man/executor.env`. Список `--executor-binds` повторяет монтирования шаблона `x-executor` из `compose.yml` (якорь `&executor-volumes`).
 - **Служба ведения задач.** Тот же образ, те же параметры исполнителя, `restart: unless-stopped`. Сверх монтирований координатора в сервис смонтирован `/work` исполнителя (`KILO_MAN_EXECUTOR_DATA/work`) только для чтения: перед каждым опросом метки служба сама сверяет принятое ТЗ по клону ТП — путь называет ключ `spec.repo` политики. Команда сервиса — команда координатора с флагом `--lead`; из `.env` она получает только ТП и предел слотов: `kilo-man coordinator --db /data/km/km.sqlite --lead --project <ТП> --slots <предел> …`. Модель ролей, пауза между раундами, метка готовых issue, метод мержа и каталог worktree — действующие значения: политика ТП, иначе файл умолчаний `/data/km/defaults.json` (раздел «Файл умолчаний»), иначе вшитые. Запускается только с профилем `lead` и работает с той же базой, что координатор: право на шаг в SQLite не даёт двум процессам выполнить один шаг. Служба ведёт только ТП, в политике которого `agent.automation = true`; для автономной работы нужны и запущенный сервис, и этот ключ. Как служба ведёт задачу — [service-leading-the-task](dev/service-leading-the-task.md).
 - **Контейнер вызова.** Имя `kilo-man-call-<id>`, метки `kilo-man.call`, `kilo-man.mark`, `kilo-man.attempt`, `RestartPolicy no`, без capabilities (`CapDrop ALL`) и с `no-new-privileges` — как у шаблона `executor`. Координатор обращается к исполнителю по имени в сети Compose: `http://kilo-man-call-<id>:8080`. Клиент Docker обращается к Engine API без версии в пути — проверено на Docker 29.9.2 (API 1.56); при смене демона версию зафиксировать в путях.
@@ -36,7 +36,7 @@ docker build --target coordinator --build-arg REVISION="$(git rev-parse HEAD)" -
 docker build --target executor --build-arg REVISION="$(git rev-parse HEAD)" -t kilo-man-executor:"$(git rev-parse --short HEAD)" .
 ```
 
-Версии стека фиксируются аргументами `Dockerfile` (`GO_VERSION`, `KILO_VERSION`, `GH_VERSION`). Для стенда достаточно локального тега; после выкладки в реестр образ указывается по digest.
+Версии стека фиксируются аргументами `Dockerfile` (`GO_VERSION`, `NODE_VERSION`, `KILO_VERSION`, `GH_VERSION`). Образ `coordinator` собирается через стадию `ui` — сборку бандла панели из `ui/` ([запись 008](changes/008-panel-svelte.md)): `npm ci` по `package-lock.json` и `npm run build` в дерево `embed`, поэтому хосту сборки нужен доступ к реестру npm; версия Node в стадии сверяется с `engines` в `ui/package.json` — при расхождении сборка падает. Node есть только в стадиях сборки: в рабочем образе `coordinator` — только бинарник с встроенным бандлом, без Node и исходников `ui/`. Для стенда достаточно локального тега; после выкладки в реестр образ указывается по digest.
 
 ### 2. Каталоги и .env
 
@@ -45,6 +45,7 @@ sudo mkdir -p /opt/kilo-man/coordinator \
   /opt/kilo-man/executor/work /opt/kilo-man/executor/kilo-config /opt/kilo-man/executor/kilo-data \
   /opt/kilo-man/executor/kilo-state \
   /opt/kilo-man/executor/logs /opt/kilo-man/executor/go /opt/kilo-man/executor/go-build \
+  /opt/kilo-man/executor/npm \
   /opt/kilo-man/secrets
 sudo chown -R 1000:1000 /opt/kilo-man/coordinator /opt/kilo-man/executor
 cp .env.example .env
@@ -177,6 +178,7 @@ E="--docker /var/run/docker.sock --executor-image $KILO_MAN_EXECUTOR_IMAGE --exe
   --executor-binds $KILO_MAN_EXECUTOR_DATA/logs:/var/log/kilo-man \
   --executor-binds $KILO_MAN_EXECUTOR_DATA/go:/home/kilo/go \
   --executor-binds $KILO_MAN_EXECUTOR_DATA/go-build:/home/kilo/.cache \
+  --executor-binds $KILO_MAN_EXECUTOR_DATA/npm:/home/kilo/.npm \
   --executor-env-file /run/kilo-man/executor.env"
 ```
 
@@ -234,14 +236,22 @@ docker compose exec coordinator kilo-man merge $A --merge-method squash $E
 
 ## Панель владельца
 
-Панель показывает сохранённое состояние координатора: активную веху, занятые и свободные слоты, текущие запуски ролей, список задач с фильтрами по вехе и стадии и карточку задачи — стадию с причиной ожидания, проверяемый SHA, ссылки на issue, PR и CI, историю переходов и прерываний, SHA после мержа и ожидание CI целевой ветки. Пока идёт сверка, видны «Идёт сверка с GitHub», время последней успешной сверки и пометка «последние известные»; при сбое GitHub прежние данные остаются с той же пометкой. Страницы перечитываются сами каждые 20 секунд, после сохранения состояния — в пределах 30 секунд. Решения владелец фиксирует в GitHub: панель только читает базу и ничего в неё не пишет.
+Панель показывает сохранённое состояние координатора: активную веху, занятые и свободные слоты, текущие запуски ролей, список задач с фильтрами по вехе и стадии и карточку задачи — стадию с причиной ожидания, проверяемый SHA, ссылки на issue, PR и CI, историю переходов и прерываний, SHA после мержа и ожидание CI целевой ветки. Пока идёт сверка, видны «Идёт сверка с GitHub», время последней успешной сверки и пометка «последние известные»; при сбое GitHub прежние данные остаются с той же пометкой. Панель — приложение в браузере владельца ([запись 008](changes/008-panel-svelte.md)): один JavaScript-модуль, собранный из компонентов Svelte в `ui/`, рисует макет и страницы по моделям JSON сервиса `web`; переходы между страницами не перезагружают документ, а модель открытой страницы приложение перечитывает само каждые 20 секунд, пока вкладка видима, и сразу при возврате на неё — после сохранения состояния изменение видно в пределах 30 секунд. Решения владелец фиксирует в GitHub: панель только читает базу и ничего в неё не пишет.
 
 Сервисы Compose:
 
-- **web.** Образ координатора: `kilo-man web --db /data/km/km.sqlite --listen :8080 --user <имя> --password-file /run/kilo-man/web.passwd --slots <предел>`. Каталог данных смонтирован только для чтения: на каждый запрос панель открывает базу соединением чтения и закрывает его, схему не мигрирует. Только в сети `panel` вместе с `entry`, портов наружу нет. Без имени или пароля сервис не стартует; если база недоступна, он остаётся работать и отвечает 503 с причиной.
+- **web.** Образ координатора — тот же образ с бандлом панели внутри: `kilo-man web --db /data/km/km.sqlite --listen :8080 --user <имя> --password-file /run/kilo-man/web.passwd --slots <предел>`. Бандл — `main.js` и `main.css`, пересобранные из `ui/` стадией `ui` Dockerfile и встроенные в бинарник (`go:embed`) вместе с встроенным документом; сервис отдаёт их из бинарника, Node и исходников `ui/` в рабочем образе нет — Node есть только на этапе сборки. Каталог данных смонтирован только для чтения: на каждый запрос панель открывает базу соединением чтения и закрывает его, схему не мигрирует. Только в сети `panel` вместе с `entry`, портов наружу нет. Без имени или пароля сервис не стартует; если база недоступна, он остаётся работать и отвечает 503 с причиной.
 - **entry.** Angie фиксированной версии (`KILO_MAN_ANGIE_IMAGE`) с `deploy/entry.conf.in`: HTTPS на сертификате домена (`KILO_MAN_WEB_TLS_CERT`, `KILO_MAN_WEB_TLS_KEY` — файлы на хосте, вне Git), `basic_auth` по учётным данным владельца, `proxy_pass` на `web:8080`. Сценарий `deploy/entry.sh` при старте проверяет `KILO_MAN_WEB_HOST` и `KILO_MAN_WEB_USER`, считает из `web.passwd` crypt-хэш (SHA-512, пароль уходит `cryptpw` через stdin) и пишет файл паролей `/run/kilo-man/htpasswd` внутри контейнера, доступный только учётной записи Angie; в Git хэша нет. Наружу публикуется только `${KILO_MAN_WEB_LISTEN}:${KILO_MAN_WEB_PORT}` — адрес на хосте и порт из `.env` (по умолчанию `443`), порт 443 контейнера. `KILO_MAN_WEB_HOST` и `KILO_MAN_WEB_USER` попадают в контейнер через `environment`: `.env` сама по себе нужна лишь для подстановок в `compose.yml`.
 
-Маршруты панели: `/` — обзор со списком задач (`?milestone=` и `?stage=` фильтруют; по умолчанию список идёт свежими сверху — по убыванию времени появления задачи в базе КМ, а `?sort=number` — по возрастанию номера issue), `/tasks/<id>` — карточка с историей; те же модели отдаются как JSON по `/state.json` и `/tasks/<id>/state.json` — `/state.json` читает те же параметры, включая `sort`; `/assets/panel.css` — единая таблица стилей страниц. Все они требуют входа.
+Маршруты панели ([запись 008](changes/008-panel-svelte.md), раздел 3) — каждый за входом: Angie, затем повторная проверка `web`:
+
+- **Страницы** отдают один встроенный документ (`200 text/html`: `<head>` с `/assets/main.css`, корневой элемент и подключение `/assets/main.js`; данных страниц в нём нет — их рисует приложение по модели JSON): `/projects/<owner>/<name>/tasks` и `/tasks` — задачи проекта и задачи без проекта (`?milestone=` и `?stage=` фильтруют; по умолчанию список идёт свежими сверху — по убыванию времени появления задачи в базе КМ, а `?sort=number` — по возрастанию номера issue), `/tasks/<id>` — карточка с историей, `/projects/<owner>/<name>/settings` и `/settings` — настройки проекта и программы (запись 006), `/projects/new` — заглушка «Добавление проекта». Неизвестный проект или задача — `404` текстом «Проект не зарегистрирован» / «Задача отсутствует» и на адресе страницы, и у модели: документ не отдаётся, приложение не загружается; база недоступна — `503` с причиной текстом.
+- **Корень:** `/` и `/state.json` при наличии проектов — `308` на задачи первого по имени проекта с теми же параметрами (без проектов, но с задачами без проекта — на `/tasks`); `/` без проектов и задач — встроенный документ (страницу «Проекты не зарегистрированы» рисует приложение по `tree.json`), `/state.json` без проектов и задач — `404` «Проект отсутствует».
+- **Модели JSON** (`application/json; charset=utf-8`): `/api/tree.json` — дерево навигации для каждой страницы: проекты с числом их задач и число задач без проекта; `/projects/<owner>/<name>/state.json`, `/tasks/state.json` — модель обзора (читает те же параметры, включая `sort`; порядок списка задаёт Go); `/tasks/<id>/state.json` — модель карточки; `/projects/<owner>/<name>/settings.json` и `/settings.json` — модели показа настроек записи 006.
+- **Запись настроек:** `POST /projects/<owner>/<name>/settings` и `POST /settings` — форма настроек записи 006; проверки и коды без изменений (`303` — успех), ответы `400`, `409`, `200` — тело JSON для приложения.
+- **Статика:** `/assets/main.js` (`text/javascript; charset=utf-8`) и `/assets/main.css` (`text/css; charset=utf-8`) — бандл из бинарника; иное имя под `/assets/` — `404`.
+
+Приложение читает путь и параметры адреса при старте и при переходе и меняет адрес через History API без перезагрузки документа — прямые ссылки и закладки открываются на той же странице: `/tasks/<id>`, `/?milestone=M1&stage=queue&sort=number` (после `308`), `/tasks/<id>#ci` — у раздела оглавления. Политика безопасности ответа (CSP) допускает скрипт и запросы только с того же origin: `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`. Без JavaScript браузер показывает текст `<noscript>` с адресами моделей — данные читаются JSON, правка настроек из панели недоступна (решение владельца В2 записи 008).
 
 ### Файл web.passwd
 
@@ -270,9 +280,9 @@ printf '%s\n' '<пароль владельца>' > "$KILO_MAN_SECRETS_DIR/web.p
 1. Заполни в `.env`: `KILO_MAN_WEB_HOST` — домен, по которому открывается панель, с DNS-записью на адрес ВМ; `KILO_MAN_WEB_TLS_CERT` и `KILO_MAN_WEB_TLS_KEY` — сертификат домена и ключ (раздел «Сертификат»); `KILO_MAN_WEB_PORT` — порт публикации на хосте, по умолчанию `443` (если порт на хосте занят, укажи другой, например `9443`); `KILO_MAN_WEB_USER`; `KILO_MAN_WEB_LISTEN` — адрес на хосте, по умолчанию `127.0.0.1` (панель видна только с ВМ по туннелю), для доступа по домену — адрес ВМ или `0.0.0.0`; `KILO_MAN_SLOTS` — общий предел слотов, как у флага `--slots` команды `dispatch`.
 2. Запусти сначала координатора этой версии, затем панель: `docker compose up -d coordinator`, затем `docker compose up -d web entry`. Панель не мигрирует базу: на базе прежней схемы она отвечает 503 с причиной, пока координатор не дополнит схему; до первой успешной сверки стадия и SHA помечены как последние известные.
 3. Открой `https://<KILO_MAN_WEB_HOST>:<KILO_MAN_WEB_PORT>` — по умолчанию порт `443` и браузер не предупреждает о сертификате: домен должен быть доверен центром сертификации, выдавшим `KILO_MAN_WEB_TLS_CERT`. Доступ по IP без имени в сертификате браузер отмечает как неподходящий сертификат. При `KILO_MAN_WEB_LISTEN=127.0.0.1` пробрось порт туннелем (`ssh -N -L <KILO_MAN_WEB_PORT>:127.0.0.1:<KILO_MAN_WEB_PORT> <ВМ>`, для `9443` — `ssh -N -L 9443:127.0.0.1:9443 <ВМ>`) и открой `https://localhost:<KILO_MAN_WEB_PORT>`.
-4. Войди под `KILO_MAN_WEB_USER` с паролем из `web.passwd`. Без входа страницы и JSON отвечают 401. После пересоздания контейнеров (`docker compose up -d --force-recreate coordinator web entry`) панель показывает прежний PR и историю, а до первой успешной сверки помечает стадию и SHA как последние известные.
+4. Войди под `KILO_MAN_WEB_USER` с паролем из `web.passwd`. Без входа страницы, статика и JSON отвечают 401. После пересоздания контейнеров (`docker compose up -d --force-recreate coordinator web entry`) панель показывает прежний PR и историю, а до первой успешной сверки помечает стадию и SHA как последние известные.
 
-Панель зависит от координатора: на каталоге, смонтированном только для чтения, она сама не создаёт служебные файлы WAL. Если база не открывается — координатор остановлен и закрыл её, панель запущена раньше координатора или база прежней схемы, — панель отвечает 503 с причиной («База недоступна … запустите его» либо «база создана прежней схемой … запустите координатор этой версии»), остаётся работать и читает базу со следующего запроса после старта координатора: страница перечитается в пределах 20 секунд.
+Панель зависит от координатора: на каталоге, смонтированном только для чтения, она сама не создаёт служебные файлы WAL. Если база не открывается — координатор остановлен и закрыл её, панель запущена раньше координатора или база прежней схемы, — панель отвечает 503 с причиной («База недоступна … запустите его» либо «база создана прежней схемой … запустите координатор этой версии»), остаётся работать и читает базу со следующего запроса после старта координатора: открытая страница покажет данные, как только приложение перечитает модель, — в пределах 20 секунд, обновлять страницу не нужно.
 
 ### Проверки панели на стенде
 
@@ -287,18 +297,32 @@ docker inspect "$(docker compose ps -q entry)" --format '{{json .Config.Entrypoi
 docker compose exec entry angie -t
 docker compose logs --tail=20 web entry
 curl -s -o /dev/null -w '%{http_code} ssl_verify=%{ssl_verify_result}\n' "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/"
-curl -s -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd)" "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/" | grep -o 'Активная веха'
-curl -s -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd")" -o /dev/null -w '%{http_code} %{content_type}\n' "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/assets/panel.css"
-curl -s -o /dev/null -w '%{http_code}\n' "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/assets/panel.css"
-curl -s -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd")" "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/state.json" | grep -o '"Number":[0-9]*'
-curl -s -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd")" "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/state.json?sort=number" | grep -o '"Number":[0-9]*'
+curl -s -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd")" -o /dev/null -w '%{http_code} %{content_type} %{redirect_url}\n' "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/"
+curl -s -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd")" "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/tasks/<id>" | grep -o '/assets/main.js\|/assets/main.css\|<noscript>\|Для работы панели нужен JavaScript'
+curl -s -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd")" -o /dev/null -w '%{http_code} %{content_type}\n' "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/assets/main.js"
+curl -s -o /dev/null -w '%{http_code}\n' "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/assets/main.js"
+curl -s -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd")" -o /dev/null -w '%{http_code} %{content_type}\n' "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/assets/main.css"
+curl -s -o /dev/null -w '%{http_code}\n' "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/assets/main.css"
+curl -s -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd")" -o /dev/null -w '%{http_code} %{content_type}\n' "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/api/tree.json"
+curl -s -o /dev/null -w '%{http_code}\n' "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/api/tree.json"
+curl -s -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd")" "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/api/tree.json" | grep -o '"Name":"[^"]*"\|"Tasks":[0-9]*\|"Loose":[0-9]*'
+curl -s -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd")" -o /dev/null -w '%{http_code} %{content_type}\n' "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/settings.json"
+curl -s -o /dev/null -w '%{http_code}\n' "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/settings.json"
+curl -s -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd")" -o /dev/null -w '%{http_code} %{content_type}\n' "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/projects/<owner>/<name>/settings.json"
+curl -s -o /dev/null -w '%{http_code}\n' "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/projects/<owner>/<name>/settings.json"
+curl -s -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd")" -D - -o /dev/null "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/tasks/<id>" | grep -i '^content-security-policy:'
+curl -s -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd")" "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/tasks/<id>/state.json" | grep -c '/var/log/kilo-man'
+curl -s -L -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd")" "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/state.json" | grep -o '"Number":[0-9]*'
+curl -s -L -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd")" "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/state.json?sort=number" | grep -o '"Number":[0-9]*'
 docker compose stop coordinator
-curl -s -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd)" -o /dev/null -w '%{http_code}\n' "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/"
+curl -s -u "$KILO_MAN_WEB_USER:$(cat "$KILO_MAN_SECRETS_DIR/web.passwd")" -o /dev/null -w '%{http_code}\n' "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/"
 docker inspect "$(docker compose ps -q web)" --format '{{.State.Status}} {{.RestartCount}}'
 docker compose start coordinator
 ```
 
-Ожидается: `config` молчит; у `entry` точка входа — `/bin/sh /etc/kilo-man/entry.sh`, в окружении — `KILO_MAN_WEB_HOST` и `KILO_MAN_WEB_USER`, `angie -t` отвечает `successful`; `web` пишет «Панель слушает :8080», `entry` — `start worker processes` без `[emerg]`; `ssl_verify=0` — сертификат домена доверен; без входа — `401`, со входом — строка «Активная веха». Таблица стилей `/assets/panel.css`: со входом — `200 text/css`, без входа — `401`. `/state.json` печатает номера задач (`"Number":<номер>`, по строке на задачу) по убыванию времени их появления в базе — свежие сверху; с `?sort=number` — по возрастанию номера. При идущих вызовах ролей раньше номеров задач печатаются номера задач этих вызовов — поле `Number` массива `Runs` той же модели. При остановленном координаторе панель отвечает `200`, пока база читается, либо `503` с «База недоступна … запустите его» — сервис остаётся `running` без перезапусков, а после `start coordinator` следующий запрос даёт `200`. Секретов, полного вывода ролей и пути к их логам в страницах нет: `curl -s -u … "https://$KILO_MAN_WEB_HOST:$KILO_MAN_WEB_PORT/tasks/<id>" | grep -c '/var/log/kilo-man'` даёт `0`. То же 503 с причиной — на базе прежней схемы и на базе, восстановленной из копии без файлов `-wal` и `-shm`: запусти координатор этой версии, он дополнит схему и создаст служебные файлы (заметка [docs/dev/panel-entry-and-readonly-store.md](dev/panel-entry-and-readonly-store.md)).
+Ожидается: `config` молчит; у `entry` точка входа — `/bin/sh /etc/kilo-man/entry.sh`, в окружении — `KILO_MAN_WEB_HOST` и `KILO_MAN_WEB_USER`, `angie -t` отвечает `successful`; `web` пишет «Панель слушает :8080», `entry` — `start worker processes` без `[emerg]`; `ssl_verify=0` — сертификат домена доверен; без входа каждый маршрут — `401`. `/` со входом — `308` на `/projects/<первый по имени>/tasks`, `redirect_url` называет адрес перехода (без проектов и без задач без проекта — `200 text/html`, встроенный документ). `/tasks/<id>` со входом — встроенный документ: в теле есть `/assets/main.js`, `/assets/main.css` и `<noscript>` с текстом «Для работы панели нужен JavaScript», а данных страниц — номеров задач, имён проектов, строки «Активная веха» — нет: их рисует приложение, поэтому содержание страниц проверяется в браузере после исполнения приложения, не по HTML (абзац осмотра ниже). Бандл: `/assets/main.js` — со входом `200 text/javascript`, без входа `401`; `/assets/main.css` — со входом `200 text/css`, без входа `401`; иное имя под `/assets/` — `404`. `/api/tree.json` — со входом `200 application/json`, печатает `"Name"` каждого проекта, `"Tasks"` — число его задач и `"Loose"` — число задач без проекта, без входа `401`. Модели настроек `/settings.json` и `/projects/<owner>/<name>/settings.json` — со входом `200 application/json`, без входа `401`; неизвестный проект — `404` текстом «Проект не зарегистрирован». Заголовок `Content-Security-Policy` каждого ответа, статики в том числе, — `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`. `/state.json` (`-L`: при проектах адрес отвечает `308` на модель первого проекта) печатает номера задач (`"Number":<номер>`, по строке на задачу) по убыванию времени их появления в базе — свежие сверху; с `?sort=number` — по возрастанию номера. При идущих вызовах ролей раньше номеров задач печатаются номера задач этих вызовов — поле `Number` массива `Runs` той же модели. При остановленном координаторе панель отвечает `200`, пока база читается, либо `503` с «База недоступна … запустите его» — сервис остаётся `running` без перезапусков, а после `start coordinator` следующий запрос даёт `200`. Секретов, полного вывода ролей и пути к их логам в моделях нет: `curl -s -u … "/tasks/<id>/state.json" | grep -c '/var/log/kilo-man'` даёт `0` — проверка перенесена с адреса страницы на модель ([запись 008](changes/008-panel-svelte.md)): документ данных не несёт и дал бы `0` всегда. Проверки сохранения настроек `curl -L -F` записи 006 судятся по кодам ответа — `303` успех, `409` устаревшая версия формы, `403` чужой `Origin`, `400` недействительная политика, — а запись журнала проверяется по полю `Changes` модели `settings.json` (последние 20 записей без имени автора) и по `ChangedOutside`, не по странице. При выключенном JavaScript браузер показывает текст `<noscript>` с адресами моделей: задачи, карточка и настройки открываются как JSON по этим адресам; правка настроек из панели без JavaScript недоступна — остаётся `curl -F`. То же 503 с причиной — на базе прежней схемы и на базе, восстановленной из копии без файлов `-wal` и `-shm`: запусти координатор этой версии, он дополнит схему и создаст служебные файлы (заметка [docs/dev/panel-entry-and-readonly-store.md](dev/panel-entry-and-readonly-store.md)).
+
+Осмотр оформления в браузере владельца ([запись 008](changes/008-panel-svelte.md), раздел 5) — то, что не проверяется командами: строка «Активная веха» и остальное содержание страниц видны после исполнения приложения; список задач, карточка, настройки проекта и программы и `/projects/new` при 360 и 1280 CSS-px в обеих темах, выбранных переключателем («Тёмная», «Светлая», «Как в системе»): выбор сохраняется после перезагрузки страницы, «Как в системе» следует теме ОС; палитра и боковая колонка — как в образце `ui/` cleanup-studio, зоны разделены поверхностями двух уровней, состояния — «пилюлями», различающимися цветом и формой, верхнее меню и дерево читаемы, кольцо фокуса видно при проходе `Tab`; переходы между страницами не перезагружают документ, список и карточка обновляются без перечитывания в пределах 30 секунд после сохранения, ввод в форме настроек при перечитывании не теряется; закладки `/tasks/<id>#ci` и `/?milestone=M1&stage=queue&sort=number` открываются на той же странице; внешних запросов — только к хосту панели. Оговорка о кольце фокуса в тёмной теме (решение координатора по вердикту PR #227, пункт 3): пара `--focus`–`--accent` 3:1 в тёмной теме автотестом не проверяется — кольцо с `outline-offset` лежит на фоне страницы, а не на акценте; контраст кольца к фонам страниц проверяется тестом `ui/style.test.ts`, вид — осмотром. Результаты осмотра и прогона — в разделе «Результаты проверки на стенде».
 
 ## Результаты проверки на стенде
 
@@ -352,6 +376,48 @@ docker compose start coordinator
 | Расхождения | нет; иначе — возвращено в M2-35 или M2-36 с воспроизведением: | по критериям 1–6 замечаний к коду нет; осмотр владельца 2026-12-27: замечания к составу навигации (пункты «Стадии» и «Вехи» слева, отсутствие проектов и настроек, отсутствие верхнего меню) — вынесены в отдельную запись изменения по issue #189, не возвращаются в M2-35/M2-36 | #171, #189 |
 
 Осмотр владельца — 2026-12-27 (после доработки протокола): «181 принимаю» — критерии 1–6 «Как пойму, что сделано» записи 005 приняты на сборке `f2c087a` (вход — `basic_auth` Angie, без страницы входа, имени владельца и кнопки выхода; верхнего меню нет). Замечания владельца к составу навигации (нужны проекты, настройки программы и верхнее меню; пункты «Стадии» и «Вехи» — убрать из левой панели) вынесены в запись 006 (#189), в M2-35/M2-36 не возвращаются. Отдельно проверенные оператором значения — в таблице выше; проверок, отмеченных «координатором не проверялись», владелец не выполнял — принятие дано по общему осмотру панели. Владелец принял запись 005 целиком; проверки узкого/широкого окна, наведения и фокуса, оглавления после перечитывания и переключателя «Сначала новые» им не выполнялись — это решение владельца о принятии без осмотра этих пунктов, а не результат проверки.
+
+### Панель на Svelte (запись 008): протокол M2-56
+
+Протокол панели после записи [008](../changes/008-panel-svelte.md) одним документом: прогон по разделу «Проверки панели на стенде» в редакции записи 008, оба осмотра владельца — список и карточка после мержа M2-54, настройки после мержа M2-55 — и результат проверки кэша npm исполнителя (M2-51). Сборка — из `develop` с M2-51 (PR #225), M2-52 (PR #226), M2-53 (PR #227), M2-54 (PR #237), M2-40 (PR #238), M2-41 (PR #239), M2-42 (PR #240) и M2-55 (PR #246). Осмотры — после мержа, а не до него, по решению владельца 31.12.2026 (дословно «без остановки»: осмотр страниц до вливания не останавливает задачу, замечания по виду владелец даёт отдельной задачей после мержа; критерии задач, требующие осмотра до мержа, выполняются осмотром после мержа — [решение в #222](https://github.com/MinistrBob/kilo-man/issues/222#issuecomment-8249077765), [подтверждение в #223](https://github.com/MinistrBob/kilo-man/issues/223#issuecomment-8257442173)). Поля заполняет оператор по прогону, строки осмотров — по ответам владельца в issue; пустое поле означает, что проверка ещё не выполнена. Расхождение с ожиданием возвращается в задачу соответствующего результата с воспроизведением — ссылкой в строке «Расхождения».
+
+| Поле | Значение |
+|---|---|
+| Дата и оператор | 2026-12-31 UTC (19:18–20:25Z), оператор — координатор КМ; стенд `bobr55`, пересобран и запущен на этой сборке 19:18Z, слоты 4 |
+| Интегрированный SHA | `89cc8cb91bf6978195d978feb3a9054d254c6cbc` — `develop` с M2-51…M2-55 и M2-40…M2-42 (мерж PR #246, 2026-12-31); образы стенда собраны из SHA, названного оператором: |
+| Digest образа coordinator | `sha256:947332ee9272584387eb1c8d3517bce4ee79e10f5be5e16846571c1b85b92e30` (`kilo-man-coordinator:89cc8cb`) |
+| Digest образа executor | `sha256:11e1aa42b0e471743f56f81ed586e633e6a0142b2f5483de2baf42db64ed149` (`kilo-man-executor:89cc8cb`) |
+| Хост стенда | `bobr55`, Debian GNU/Linux 13 (trixie); проект `kilo-man`, профиль `lead`; вход `basic_auth` Angie, домен `kilo-man.dmz.dear.com.ru` |
+| Настройки без секретов | `.env`: `KILO_MAN_COORDINATOR_IMAGE=kilo-man-coordinator:89cc8cb`, `KILO_MAN_EXECUTOR_IMAGE=kilo-man-executor:89cc8cb`, `KILO_MAN_SLOTS=4`; новых переменных записи 008 нет |
+| Кэш npm исполнителя (после M2-51) | каталог `KILO_MAN_EXECUTOR_DATA/npm` (`/opt/kilo-man/executor/npm`) создан до первого запуска на этой версии, владелец `bobrovsky:bobrovsky` (UID/GI 1000), занято 32 МБ после первых `make ui-deps`; повторный `npm ci` в контейнере исполнителя берёт пакеты из кэша (способ — раздел «Каркас тестового стенда», без сетевой загрузки); проверки M2-52…M2-55 (вызовы 134–170) выполнялись с `make ui-deps` без ошибок |
+| Осмотр владельца — список и карточка (M2-54) | решение владельца 2026-12-31 — осмотр до мержа не требуется («без остановки», #222); осмотр после мержа: дата — не выполнен, сборка — `89cc8cb`, digest coordinator — выше; результат — ; ответ в issue — #222 |
+| Осмотр владельца — настройки (M2-55) | решение владельца 2026-12-31 — «без остановки» (#223); осмотр после мержа: дата — не выполнен, сборка — `89cc8cb`; результат — ; ответ в issue — #223 |
+| Остальные проверки раздела | `config` молчит; точка входа `entry` — `/bin/sh /etc/kilo-man/entry.sh`, в окружении `KILO_MAN_WEB_HOST`, `KILO_MAN_WEB_USER`; `angie -t` — `successful`; `web` пишет «Панель слушает :8080», в журнале `entry` нет `[emerg]`; `ssl_verify=0`; `web` после остановки и пуска координатора — `running`, `RestartCount=0` — выполнено 2026-12-31T20:22Z: `angie -t` — `test is successful`; `web` — `running`, `RestartCount=0` (пуск 19:18:58Z); `ssl_verify=0`; `config` без предупреждений |
+
+| Проверка | Ожидается | Фактически | Свидетельство |
+|---|---|---|---|
+| `docker compose exec entry angie -t` | `successful` | `angie: configuration file /etc/angie/angie.conf test is successful` | 2026-12-31T20:22Z |
+| `/assets/main.js` со входом | `200 text/javascript` | `200 text/javascript; charset=utf-8` | `curl -u … -o /dev/null -w '%{http_code} %{content_type}'` |
+| `/assets/main.js` без входа | `401` | `401` | та же команда без `-u` |
+| `/assets/main.css` со входом | `200 text/css` | `200 text/css; charset=utf-8` | та же команда |
+| `/assets/main.css` без входа | `401` | `401` | та же команда без `-u` для `main.css` |
+| `/api/tree.json` | со входом `200 application/json`: `"Name"` каждого проекта, `"Tasks"` — число задач проекта, `"Loose"` — задачи без проекта; без входа `401` | со входом `200 application/json; charset=utf-8`, в модели `"Name"`, `"Tasks"` (число), `"Loose"`; без входа `401` | `curl -u … /api/tree.json` + `grep -o` |
+| `/settings.json`, `/projects/<owner>/<name>/settings.json` | со входом `200 application/json`, без входа `401`; неизвестный проект — `404` «Проект не зарегистрирован» текстом | со входом `200 application/json; charset=utf-8`; без входа `401`; неизвестный проект — `404` | |
+| Заголовок CSP | на страницах, моделях и статике дословно `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'` | дословно `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'` (ответ `/tasks/21`) | `curl -u … -D - -o /dev/null …/tasks/<id> \| grep -i content-security-policy` |
+| `/` со входом | `308` на `/projects/<первый по имени>/tasks`; без проектов и задач — `200 text/html`, документ | `308` на `/projects/MinistrBob/kilo-man/tasks` | `curl -u … -o /dev/null -w '%{http_code} %{redirect_url}'` |
+| `/tasks/<id>` — встроенный документ | `200 text/html`; в теле `/assets/main.js`, `/assets/main.css`, `<noscript>` с текстом «Для работы панели нужен JavaScript»; данных страниц нет | `200 text/html; charset=utf-8`; в теле `/assets/main.js`, `/assets/main.css`, `<noscript>` с текстом «<p>Для работы панели нужен JavaScript. Данные открыты напрямую: модели задач и карточек — по адресам <code>/projects/&lt;owner&gt;/&lt;name&» | `curl -u … /tasks/<id> \| grep -o …` |
+| `/state.json`, `/state.json?sort=number` | номера по убыванию времени появления задач базы — свежие сверху; по возрастанию номера | `/state.json` — `224, 119, 223, 198, 197, 196…` (свежие сверху); `?sort=number` — `66, 119, 120, 121…` | `curl -L -u … /state.json` + `jq` |
+| Адреса журналов агентов | модель `/tasks/<id>/state.json` не содержит `/var/log/kilo-man` | `0` совпадений `/var/log/kilo-man` в `/tasks/224/state.json` | `curl -u … /tasks/<id>/state.json \| grep -c '/var/log/kilo-man'` → `0` |
+| `curl -L -F` записи 006 | по кодам: `303` — успех, `409` — устаревшая версия формы, `403` — чужой `Origin`, `400` — недействительная политика; запись журнала — поле `Changes` модели `settings.json`, признак `ChangedOutside` снят | оператором не выполнялся — команды приходят с M2-43; коды, файл и журнал — `saving_test.go` (PR #239) | |
+| `<noscript>` без JavaScript | в браузере с выключенным JavaScript — текст `<noscript>` с адресами моделей; `/tasks/state.json`, `/settings.json` открываются JSON; правка настроек из панели недоступна | `<noscript>` в документе есть; браузер с выключенным JavaScript — не проверялся (осмотр владельца после мержа) | |
+| Рабочий образ без Node | в контейнере `web` нет `node` — бандл в бинарнике (статика отвечена выше) | `command -v node` в `web` — пусто; в образе `kilo-man-coordinator:89cc8cb` нет `node` и каталога `ui/` | `docker compose exec web sh -c 'command -v node && echo есть \|\| echo нет'` → `нет` |
+| Критерии 2 и 6 — вид по образцу `ui/` cleanup-studio в обеих темах, выбранных переключателем, при 360 и 1280 CSS-px; приёмка оформления — осмотр владельца на стенде | осмотр владельца: список и карточка — после M2-54, настройки — после M2-55; оба результата с датой, SHA и digest — строки осмотров выше | | ответы в #222, #223 |
+| Критерий 5 — автотесты Go (`cmd/kilo-man/internal/web/`) и компонентов (`ui/`), `make check` и CI с целями `ui-*` | зелёные на интегрированном SHA | CI `check` — pass на HEAD последнего слитого PR записи 008: PR #246, `f75a6d4` ([вердикт](https://github.com/MinistrBob/kilo-man/pull/246#issuecomment-8263157310)) | PR #246; остальные PR записи — их вердикты |
+| Критерий 7 — переключатель темы | три варианта на каждой странице, выбор сохраняется в браузере и действует после повторного открытия, без выбора — тема системы | автотест — `ui/theme.test.ts`, `ui/Header.test.ts` (M2-53); осмотр владельца — | |
+| Критерий 3 — в рабочем образе нет Node и исходников `ui/`, бандл встроен в бинарник и отдаётся только `web` за входом | сборка образов со стадией `ui` выполнена на стенде; в образе — только бинарник | | сборка — шаг 1 раздела «Каркас тестового стенда» |
+| Расхождения | нет; иначе — возвращено в задачу соответствующего результата: | нет замечаний к коду по выполненным проверкам | |
+
+Оговорка записи 008, принятая координатором по вердикту PR #227 (пункт 3): пара `--focus`–`--accent` 3:1 в тёмной теме автотестом не проверяется — кольцо фокуса с `outline-offset` лежит на фоне страницы; контраст кольца к фонам страниц проверяет `ui/style.test.ts`, вид — осмотром (строки осмотров выше).
 
 
 ### Стенд по записи 003: протокол M2-21
@@ -420,7 +486,7 @@ C=<KILO_MAN_COORDINATOR_DATA>; X=<KILO_MAN_EXECUTOR_DATA>; SEC=<KILO_MAN_SECRETS
 
    - `km.sqlite` — копия через online backup API SQLite (`Connection.backup`). База открыта в режиме WAL, и API отдаёт согласованный файл целиком, без ручного копирования `-wal` и `-shm`.
    - `defaults.json`, `<ТП>.json` — файл умолчаний и политики зарегистрированных ТП из каталога координатора: все файлы `.json` в `$C` на момент копии. Политики лежат в `$C`, потому что только этот каталог смонтирован контейнеру координатора; политику с именем файла не `.json` добавь в копию отдельно по её пути из столбца `policy_path` таблицы `projects` базы. Файла умолчаний нет до обновления на версию с ним — строка берёт то, что есть.
-   - `executor.tgz` — рабочие копии `work` с worktree, роли и настройки Kilo `kilo-config`, сессии Kilo `kilo-data`, служебное состояние `kilo-state`, полные логи `logs`. Кэши Go (`go`, `go-build`) не копируются и пересоздаются.
+   - `executor.tgz` — рабочие копии `work` с worktree, роли и настройки Kilo `kilo-config`, сессии Kilo `kilo-data`, служебное состояние `kilo-state`, полные логи `logs`. Кэши Go (`go`, `go-build`) и npm (`npm` — кэш пакетов интерфейса панели, запись 008) не копируются и пересоздаются.
    - `env`, `compose.yml` — параметры стенда на момент копии: `.env` из каталога Compose и `compose.yml` того же коммита, что и образы (`$COMPOSE`); вместе они говорят, какие переменные подставлялись в сервисы. `compose.yml` нужен откату на версию до файла умолчаний.
    - `executor.env`, `coordinator.env`, `web.passwd` — секреты на момент копии, включая токен координатора.
    - `SHA256SUMS` — контрольные суммы файлов копии.
@@ -433,7 +499,7 @@ C=<KILO_MAN_COORDINATOR_DATA>; X=<KILO_MAN_EXECUTOR_DATA>; SEC=<KILO_MAN_SECRETS
 
 ### Откат образа
 
-Откат возвращает предыдущие образы координатора и исполнителя, данные остаются текущими. Предыдущая версия должна читать базу, которую могла мигрировать новая. В прогоне ниже предыдущий образ читал базу новой версии, а откат на версию до миграции схемы не проверялся, поэтому перед откатом сделай резервную копию. База схемы после [записи 003](changes/003-app-defaults.md) прежнему образу не мешает: у столбцов `defaults_version` и `flags_version` пустое умолчание, и прежний образ читает и пишет таблицы, как раньше.
+Откат возвращает предыдущие образы координатора и исполнителя, данные остаются текущими. Предыдущая версия должна читать базу, которую могла мигрировать новая. В прогоне ниже предыдущий образ читал базу новой версии, а откат на версию до миграции схемы не проверялся, поэтому перед откатом сделай резервную копию. База схемы после [записи 003](changes/003-app-defaults.md) прежнему образу не мешает: у столбцов `defaults_version` и `flags_version` пустое умолчание, и прежний образ читает и пишет таблицы, как раньше. Откат одной панели на версию до [записи 008](changes/008-panel-svelte.md) — без исполнителя и без данных: прежний тег `KILO_MAN_COORDINATOR_IMAGE` и `up -d --force-recreate web entry` (раздел «Обновление до панели на Svelte»).
 
 1. Сделай резервную копию по порядку выше.
 2. Откат на образ версии до файла умолчаний — прежде чем менять образы, верни конфигурацию, которую прежний образ понимает ([запись 003](changes/003-app-defaults.md#8-перенос-переменных-kilo_man_lead_-и-обновление-стенда), пункт 5). Прежний образ файла умолчаний не читает, а политику с ключами `label`, `merge_method`, `interval`, `model` и `worktrees` отклоняет как неизвестные — ТП блокируется:
@@ -478,8 +544,8 @@ C=<KILO_MAN_COORDINATOR_DATA>; X=<KILO_MAN_EXECUTOR_DATA>; SEC=<KILO_MAN_SECRETS
    mkdir -p "$C" "$X"
    cp "$B/km.sqlite" "$C/km.sqlite"
    for f in "$B"/*.json; do test -f "$f" && cp "$f" "$C/"; done     # defaults.json и политики ТП
-   tar -C "$X" -xzf "$B/executor.tgz"
-   mkdir -p "$X/go" "$X/go-build"
+    tar -C "$X" -xzf "$B/executor.tgz"
+    mkdir -p "$X/go" "$X/go-build" "$X/npm"
    mv "$S/.env" "$S/.env.before-restore-$TS"; cp "$B/env" "$S/.env"
    if test -f "$B/compose.yml"; then mv "$COMPOSE" "$COMPOSE.before-restore-$TS"; cp "$B/compose.yml" "$COMPOSE"; fi
    for f in executor.env coordinator.env web.passwd; do
@@ -603,6 +669,37 @@ ID образов — `docker image inspect --format '{{.Id}}'` образов, 
 
 Обновление на версию, где служба ведёт все зарегистрированные ТП ([запись 003](changes/003-app-defaults.md#11-служба-многих-проектов-m4-01)), меняет круг ведущихся ТП: до него служба ведёт только `KILO_MAN_LEAD_PROJECT`, после — каждый зарегистрированный ТП с действующим `agent.automation = true`, а не только прежний `KILO_MAN_LEAD_PROJECT`. Перед обновлением проверь это для каждого зарегистрированного ТП: `kilo-man policy --db /data/km/km.sqlite --project <ТП>` называет источник действующего `agent.automation` — `policy`, `defaults` или `built-in`. ТП, который вёлся, а вестись не должен, до обновления выключи в политике явно: `"agent": {"automation": false}` — значение политики перекрывает и файл умолчаний. ТП, который должен вестись, после обновления получает действующее `true` — из политики или из файла умолчаний. Вместе с этой версией уходят `KILO_MAN_LEAD_PROJECT` и обязательный `--project`; порядок обновления дополнится в задаче M4-01.
 
+### Обновление до панели на Svelte (запись 008)
+
+Обновление на версию с [записью 008](changes/008-panel-svelte.md) меняет образ панели: сервис `web` — тот же образ координатора, теперь с бандлом внутри. Новых переменных `.env` нет; данные — база, файлы настроек и журнал — не меняются и не переносятся. Шаги выполняет оператор стенда; в командах — те же `$S`, `$COMPOSE` и `$X`, что выше.
+
+1. **Резервная копия** — по разделу «Резервная копия».
+2. **Каталог кэша npm исполнителя** — до первой задачи на новой версии, с владельцем `KILO_MAN_UID:KILO_MAN_GID` (`$X` — `KILO_MAN_EXECUTOR_DATA` из `.env`): иначе Docker создаст точку монтирования от root, и `npm ci` в контейнере вызова не сможет писать кэш.
+
+   ```sh
+   sudo mkdir -p "$X/npm"
+   sudo chown "$KILO_MAN_UID:$KILO_MAN_GID" "$X/npm"
+   ```
+
+3. **Образы** — из нового SHA по шагу 1 раздела «Каркас тестового стенда»: хосту сборки нужен доступ к реестру npm (стадия `ui`). В `.env` обе ссылки заменяются вместе — `KILO_MAN_COORDINATOR_IMAGE` и `KILO_MAN_EXECUTOR_IMAGE`.
+4. **`compose.yml`** — файл новой версии вместе с `deploy/entry.sh` и `deploy/entry.conf.in` (эти два не менялись): список монтирований исполнителя пополнился кэшем npm — `$X/npm:/home/kilo/.npm` в `x-executor-volumes` и в обоих списках `--executor-binds`; шаблон `$E` в разделе «Каркас тестового стенда» — тот же. Контроль:
+
+   ```sh
+   grep -n 'npm:/home/kilo/.npm' "$COMPOSE"     # три строки: x-executor-volumes, coordinator, leader
+   ```
+
+5. **Пересоздай сервисы** с новым `compose.yml`:
+
+   ```sh
+   docker compose up -d --force-recreate coordinator
+   docker compose up -d web entry
+   docker compose --profile lead up -d --force-recreate leader     # если служба ведёт задачи
+   ```
+
+6. **Проверь** панель по разделу «Проверки панели на стенде» и кэш npm исполнителя: повторный `npm ci` в контейнере исполнителя (`make ui-deps` в рабочей копии; для свидетельства — `npm ci --loglevel http` в `ui/`) не скачивает пакеты заново — загрузок с реестра нет, размер `$X/npm/_cacache` не растёт. Результаты — в протокол M2-56 раздела «Результаты проверки на стенде».
+
+**Откат панели.** Верни в `.env` прежний тег `KILO_MAN_COORDINATOR_IMAGE` и пересоздай только панель: `docker compose up -d --force-recreate web entry`. Данные не трогаются: панель в базу не пишет, файлы настроек и журнал пишет обработчик записи 006, не зависящий от интерфейса, а схема и форматы не менялись; прежний образ отдаёт прежние страницы (шаблоны записей 005–007). Службы `coordinator` и `leader` работают на новом образе до своего пересоздания; новый `compose.yml` совместим со старыми образами — кэш npm достаётся только исполнителю. Полный откат обоих образов — по разделу «Откат образа»: `KILO_MAN_EXECUTOR_IMAGE` меняется вместе с `KILO_MAN_COORDINATOR_IMAGE`.
+
 ### Результаты обновления стенда
 
 Прогон обновления на стенде `bobr55` (образы из `ef52472`) выполнен. Среда, настройки без секретов, ожидаемый и фактический результат каждой проверки и свидетельства — в разделе «Результаты проверки на стенде», подраздел [«Стенд по записи 003: протокол M2-21»](#стенд-по-записи-003-протокол-m2-21); там же отмечено, какие из проверок критериев 1–6 записи 003 ещё не выполнены.
@@ -613,7 +710,7 @@ ID образов — `docker image inspect --format '{{.Id}}'` образов, 
 
 ### Параметры, данные и секреты прода
 
-- **Каталоги** — на постоянном диске прода, свои: `KILO_MAN_COORDINATOR_DATA` (база `km.sqlite`), `KILO_MAN_EXECUTOR_DATA` (с подкаталогами `work`, `kilo-config`, `kilo-data`, `kilo-state`, `logs`, `go`, `go-build`), `KILO_MAN_SECRETS_DIR`. Владелец — `KILO_MAN_UID:KILO_MAN_GID`.
+- **Каталоги** — на постоянном диске прода, свои: `KILO_MAN_COORDINATOR_DATA` (база `km.sqlite`), `KILO_MAN_EXECUTOR_DATA` (с подкаталогами `work`, `kilo-config`, `kilo-data`, `kilo-state`, `logs`, `go`, `go-build`, `npm`), `KILO_MAN_SECRETS_DIR`. Владелец — `KILO_MAN_UID:KILO_MAN_GID`.
 - **`.env`** — свой файл на прод-ВМ, из `.env.example`: пути прода, `DOCKER_GID` этой ВМ (`getent group docker`) и digest образов. `.env` теста не копируется.
 - **Файл умолчаний** — свой на прод-ВМ: `KILO_MAN_COORDINATOR_DATA/defaults.json` из того же образца `deploy/defaults.example.json`, с названной моделью прода и значениями прода (раздел «Файл умолчаний»). Файл теста не копируется: умолчания теста — настройки тестовой установки.
 - **`coordinator.env`** — свой, в `KILO_MAN_SECRETS_DIR`, с токеном координатора (`KILO_MAN_GITHUB_TOKEN`) — отдельная учётная запись или приложение с правом записи в репозиторий ТП (мерж PR, метки), не токен роли исполнителя. Читает Compose на хосте при старте проекта (раздел 8).
@@ -632,7 +729,7 @@ stat -c '%a %u:%g %n' <KILO_MAN_SECRETS_DIR>/{executor.env,coordinator.env,web.p
 ### Порядок выкладки
 
 1. **Условия.** В `develop` — успешный CI коммитов релиза. Релизный PR влит в `main`, и на фактическом SHA релиза — коммите в `main` после влития, а не head ветки PR — успешный CI. На тесте проверен этот же SHA: в разделе «Результаты проверки на стенде» записаны SHA, digest и результат.
-2. **Образы.** Собраны из `<SHA релиза>` с `--build-arg REVISION=<SHA релиза>` (шаг 1 раздела «Каркас тестового стенда») после зелёного CI этого SHA; метка `org.opencontainers.image.revision` равна `<SHA релиза>`. Образы публикуются один раз, чтобы тест и прод ссылались на один образ. У образа два разных значения:
+2. **Образы.** Собраны из `<SHA релиза>` с `--build-arg REVISION=<SHA релиза>` (шаг 1 раздела «Каркас тестового стенда»; хосту сборки нужен доступ к реестру npm — стадия `ui` собирает бандл панели) после зелёного CI этого SHA; метка `org.opencontainers.image.revision` равна `<SHA релиза>`. Образы публикуются один раз, чтобы тест и прод ссылались на один образ. У образа два разных значения:
 
    - **Digest реестра** — печатает `docker push` после отправки образа. Им образ указывается в `.env` (`kilo-man-coordinator@sha256:…`), и на прод идёт digest, прошедший тестовую проверку.
    - **ID образа** — `docker image inspect --format '{{.Id}}' kilo-man-coordinator@sha256:<digest реестра>`: локальный идентификатор распакованного образа на ВМ. Им заполнены таблицы результатов стенда выше.

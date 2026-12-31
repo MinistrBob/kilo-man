@@ -5,6 +5,17 @@
 `server_test.go`, `reader_test.go`, `auth_test.go`: `panelFixture`, `projectsFixture`, `fillStore`,
 `projectsStore`, `panelPages`, `TestTheNameOfTheOwnerIsNotPrintedAndLoginIsAStub`)
 
+С записью [008](../changes/008-panel-svelte.md) (M2-54, M2-55) шаблонов и `navigationOf` в `server.go`
+нет: адреса страниц отдают встроенный документ, дерево и крошки рисует приложение `ui/` (`NavTree.svelte`,
+`Crumbs.svelte`, адреса — `addresses.ts`). Пункты 1–2 и абзац «Отмеченный пункт дерева задаётся адресом
+страницы» ниже описывают прежнюю панель шаблонов — история. Действующее: фикстуры `panelFixture`,
+`projectsFixture`, `looseFixture`, `fillStore`, `projectsStore`, `panelPages` (`server_test.go`,
+`reader_test.go`) кормят тесты моделей JSON — `TestStateJSON…`, `TestTreeJSONCarriesTheTreeOfTheNavigation`,
+тесты настроек; правило «отсутствие имени владельца проверять с именем, которого нет ни в одной фикстуре»
+действует в `auth_test.go`; имя проекта `MinistrBob/kilo-man` второй фикстуры по-прежнему попадает в
+тело ответов `tree.json` и моделей — проверяй отсутствие названия программы по полям, а не подстрокой
+по телу.
+
 ## Что случилось
 
 1. Проверка «в `<nav>` нет строки „kilo-man“» (запись 006, раздел 2, пункт 6) упала на фикстуре
