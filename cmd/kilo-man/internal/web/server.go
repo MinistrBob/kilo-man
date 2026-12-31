@@ -2,6 +2,7 @@ package web
 
 import (
 	_ "embed"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/policy"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
 
@@ -48,6 +50,9 @@ type panel struct {
 const (
 	looseAddress      = "/tasks"
 	newProjectAddress = "/projects/new"
+	// settingsAddress is the page of the settings of the program; the page of a project is
+	// projectAddress(name, "/settings").
+	settingsAddress = "/settings"
 )
 
 // Handler returns the HTTP handler of the panel. Every page and every JSON answer asks for
@@ -79,13 +84,20 @@ const (
 //	                                   404 by its text
 //	GET /settings.json                 the model of the settings of the program as JSON — the
 //	                                   defaults of the installation and «Окружение стенда»
+//	POST /projects/{owner}/{name}/settings
+//	POST /settings                     the form of the settings: the panel replaces the policy of
+//	                                   the project — by the path of its registration — or
+//	                                   defaults.json next to the database with the content checked
+//	                                   by the code of policy (record 006, section 5); 303 — done,
+//	                                   400, 409 and 200 — JSON for the application (saving.go)
 //	GET /assets/panel.css              the style sheet of the pages of the settings (record 008-5)
 //	GET /assets/main.js, /assets/main.css
 //	                                   the bundle of the panel — the application built from ui/
 //	                                   (record 008); another file under /assets is 404
 //
 // The pages of the settings — /projects/{owner}/{name}/settings and /settings — are not served
-// until the record 008-5 draws them by the models above: the addresses answer 404.
+// until the record 008-5 draws them by the models above: GET answers 404 by settingsPage, beside
+// the POST of the saving, so that the address stays 404 and not 405 and the other methods get 405.
 //
 // The lists are filtered by the query parameters milestone and stage and ordered by sort:
 // number is the order by the number of the issue, anything else — the newest first. The
@@ -98,6 +110,8 @@ func Handler(reader *Reader, auth *Auth) http.Handler {
 	mux.HandleFunc("GET /projects/{owner}/{name}/tasks", p.listPage)
 	mux.HandleFunc("GET /projects/{owner}/{name}/state.json", p.stateJSON)
 	mux.HandleFunc("GET /projects/{owner}/{name}/settings.json", p.projectSettingsJSON)
+	mux.HandleFunc("GET /projects/{owner}/{name}/settings", p.settingsPage)
+	mux.HandleFunc("POST /projects/{owner}/{name}/settings", p.saveProjectSettings)
 	mux.HandleFunc("GET /projects/new", p.newProjectPage)
 	mux.HandleFunc("GET /tasks", p.listPage)
 	mux.HandleFunc("GET /tasks/state.json", p.stateJSON)
@@ -105,6 +119,8 @@ func Handler(reader *Reader, auth *Auth) http.Handler {
 	mux.HandleFunc("GET /tasks/{id}/state.json", p.cardJSON)
 	mux.HandleFunc("GET /api/tree.json", p.treeJSON)
 	mux.HandleFunc("GET /settings.json", p.programSettingsJSON)
+	mux.HandleFunc("GET /settings", p.settingsPage)
+	mux.HandleFunc("POST /settings", p.saveProgramSettings)
 	mux.HandleFunc("GET /assets/{file}", p.asset)
 	return auth.wrap(mux)
 }
@@ -240,6 +256,48 @@ func (p *panel) programSettingsJSON(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, settings)
+}
+
+// settingsPage answers the addresses of the pages of the settings behind the credentials until the
+// record 008-5 serves the embedded document here: 404, as the addresses answered before the POST
+// of the saving stood beside them — the application does not load. The pattern of GET keeps GET at
+// 404 and not at 405, and the mux answers 405 to every other method.
+func (p *panel) settingsPage(w http.ResponseWriter, r *http.Request) {
+	http.NotFound(w, r)
+}
+
+// saveProjectSettings handles the POST of the form of the settings of the project: the saving
+// replaces the file of its policy — the path of the registration, never of a request (record 006,
+// section 5, point 2) — and the success answers 303 to the page. A project that is not registered
+// is 404 by its text, as its model is.
+func (p *panel) saveProjectSettings(w http.ResponseWriter, r *http.Request) {
+	p.saveSettings(w, r, func(ctx context.Context, st *store.Store) (savingTarget, error) {
+		project, err := st.ProjectByName(ctx, scopeOf(r).Project)
+		if err != nil {
+			return savingTarget{}, err
+		}
+		return savingTarget{path: project.PolicyPath, project: project.Name, rows: leaves(policy.Keys()),
+			address: projectAddress(project.Name, "/settings")}, nil
+	}, "Проект не зарегистрирован")
+}
+
+// saveProgramSettings handles the POST of the form of the settings of the program: the saving
+// replaces the file of the defaults of the installation — defaults.json next to the database —,
+// checked with the policy of every registered project (record 006, section 5, point 4; П1), and
+// the success answers 303 to the page.
+func (p *panel) saveProgramSettings(w http.ResponseWriter, r *http.Request) {
+	p.saveSettings(w, r, func(ctx context.Context, st *store.Store) (savingTarget, error) {
+		projects, err := st.Projects(ctx)
+		if err != nil {
+			return savingTarget{}, err
+		}
+		target := savingTarget{path: policy.DefaultsPath(st.Path()), rows: leaves(policy.SettingKeys()),
+			registered: []policy.Registered{}, address: settingsAddress}
+		for _, project := range projects {
+			target.registered = append(target.registered, policy.Registered{Name: project.Name, Path: project.PolicyPath})
+		}
+		return target, nil
+	}, "Проект отсутствует")
 }
 
 // assets are the files the panel answers under /assets, by name: the type of the content and

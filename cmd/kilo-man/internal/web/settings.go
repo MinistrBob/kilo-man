@@ -269,16 +269,11 @@ func policySettings(db string, project store.Project) ProjectSettings {
 // next to the database at db and the registered projects, with the block «Окружение стенда» from
 // the file at env. The file is read twice, as the policy of a project is in policySettings.
 func defaultsSettings(db string, projects []store.Project, env string) DefaultsSettings {
-	path := policy.DefaultsPath(db)
-	file := readSettingsFile(path)
-	model := DefaultsSettings{Path: path, Keys: []DefaultsKey{}, Unread: []UnreadKey{}}
-	if file.absent {
-		// The defaults that are not there count as the file {}, with its version (change 003, section
-		// 3): every key is read and «не задано», and the page shows the built-in values. It is no
-		// damaged file — a missing file is no error for the defaults.
-		file.version, model.Absent = versionOf([]byte("{}")), true
-		file.object = map[string]json.RawMessage{}
-	}
+	// The file is read as the saving of the defaults reads it: a file that is not there counts as
+	// {}, with its version (change 003, section 3) — every key is read and «не задано», the page
+	// shows the built-in values. It is no damaged file — a missing file is no error for the defaults.
+	file := readDefaultsFile(policy.DefaultsPath(db))
+	model := DefaultsSettings{Path: file.path, Absent: file.absent, Keys: []DefaultsKey{}, Unread: []UnreadKey{}}
 	model.Version, model.Broken = file.version, file.object == nil
 	// A project takes a key from the defaults when its policy is read with them and the source of
 	// the key is the defaults; the file of the defaults that cannot be read gives no project a
@@ -326,6 +321,9 @@ func defaultsSettings(db string, projects []store.Project, env string) DefaultsS
 type fileSettings struct {
 	path    string
 	version string
+	// content is the file as it stands; the saving compares its own text with it and reads the keys
+	// in their order from it (saving.go).
+	content []byte
 	// absent says the file is not there — no error for the defaults, which may be absent.
 	absent bool
 	object map[string]json.RawMessage
@@ -342,9 +340,23 @@ func readSettingsFile(path string) fileSettings {
 	if err != nil {
 		return file
 	}
-	file.version = versionOf(content)
+	file.content, file.version = content, versionOf(content)
 	if json.Unmarshal(content, &file.object) != nil || file.object == nil {
 		file.object = nil
+	}
+	return file
+}
+
+// readDefaultsFile reads the file of the defaults of the installation at path — the one the page
+// of the settings of the program shows and their saving replaces — as readSettingsFile gives it,
+// with the file that is not there counting as the file {} with its version: so policy names the
+// version of the defaults that are absent (change 003, section 3), and so the version of the form
+// and the one on the disk compare equal while the file is not there. absent stays set.
+func readDefaultsFile(path string) fileSettings {
+	file := readSettingsFile(path)
+	if file.absent {
+		file.content, file.version = []byte("{}"), versionOf([]byte("{}"))
+		file.object = map[string]json.RawMessage{}
 	}
 	return file
 }
