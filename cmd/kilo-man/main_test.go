@@ -1105,7 +1105,7 @@ func TestDispatchShowsTheRepeatsOfTheWaitForASlot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewAuth() error = %v", err)
 	}
-	panel := web.Handler(web.New(web.NewSource(db), 1, nil), auth)
+	panel := web.Handler(web.New(web.NewSource(db), 1, nil, "owner"), auth)
 	get := func(target string) *httptest.ResponseRecorder {
 		t.Helper()
 		request := httptest.NewRequest(http.MethodGet, target, nil)

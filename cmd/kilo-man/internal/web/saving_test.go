@@ -25,13 +25,10 @@ import (
 // the answers of the record. The fixtures are those of the models of the settings.
 
 // tpPage is the address of the page of the settings of example/tp — the form is posted to the
-// address of its page; journalFile is the file of the journal of the changes of the settings in the
-// directory of the data (record 006, section 5, point 10): M2-41 writes nothing there — the file is
-// written by M2-42 —, so after a saving of these tests the file is not there.
-const (
-	tpPage      = "/projects/example/tp/settings"
-	journalFile = "settings-changes.jsonl"
-)
+// address of its page. The journal of the changes of the settings — settings-changes.jsonl in the
+// directory of the data (record 006, section 5, point 10) — is written by every saving that
+// replaced the file; the tests of it are in journal_test.go.
+const tpPage = "/projects/example/tp/settings"
 
 // versionNow is the version of the file at path as it stands — the SHA-256 of its bytes, as the
 // model of the page names it; empty for a policy that is not there.
@@ -196,16 +193,31 @@ func assertNoTemporary(t *testing.T, dir string) {
 	}
 }
 
-// withHooks runs the test with the steps of the saving replaced — the point before the renaming
-// and the journal; nil keeps the step of the service —, and restores both after.
-func withHooks(t *testing.T, beforeRenaming func(path, temporary string) error, journal func(settingsChange) error) {
+// hooks are the steps of the saving the tests replace — the point before the renaming, the point
+// before the renaming of the journal and the journal itself —; nil keeps the step of the service.
+type hooks struct {
+	beforeRenaming   func(path, temporary string) error
+	journalTemporary func(path, temporary string) error
+	journal          func(settingsChange) error
+}
+
+// serviceHooks are the steps as the service runs them: afterTemporary and afterJournalTemporary
+// nil, and journalEntry as journal.go initializes it.
+var serviceHooks = hooks{journal: journalEntry}
+
+// withHooks runs the test with the steps of the saving replaced, as a failure of the disk would,
+// and restores the three after it.
+func withHooks(t *testing.T, h hooks) {
 	t.Helper()
-	savedBefore, savedJournal := afterTemporary, journalEntry
-	afterTemporary = beforeRenaming
-	if journal != nil {
-		journalEntry = journal
+	saved := hooks{beforeRenaming: afterTemporary, journalTemporary: afterJournalTemporary, journal: journalEntry}
+	afterTemporary, afterJournalTemporary = h.beforeRenaming, h.journalTemporary
+	journalEntry = h.journal
+	if journalEntry == nil {
+		journalEntry = serviceHooks.journal
 	}
-	t.Cleanup(func() { afterTemporary, journalEntry = savedBefore, savedJournal })
+	t.Cleanup(func() {
+		afterTemporary, afterJournalTemporary, journalEntry = saved.beforeRenaming, saved.journalTemporary, saved.journal
+	})
 }
 
 // TestSavingThePolicyReplacesTheFileAndAnswers303 covers the saving of a valid policy (record 006,
@@ -393,6 +405,8 @@ func TestSavingWithoutAChangeWritesNothing(t *testing.T) {
 		t.Fatalf("POST %s без изменения = %d, Location %q, %q; want 303", tpPage, got.Code, got.Header().Get("Location"), got.Body.String())
 	}
 	assertUnwritten(t, path, before)
+	// Записи журнала нет: журнал не создан.
+	assertNoJournal(t, filepath.Join(filepath.Dir(db), journalFile))
 
 	writeFile(t, path, invalidPolicyText)
 	var refused Refused
@@ -619,13 +633,13 @@ func TestTheSavingEndsCleanlyWhenTheWritingFails(t *testing.T) {
 	handler, db, _ := settingsFixture(t)
 	path := policyPathOf(db, "tp.json")
 	before := readFile(t, path)
-	withHooks(t, func(target, temporary string) error {
+	withHooks(t, hooks{beforeRenaming: func(target, temporary string) error {
 		info, err := os.Stat(temporary)
 		if filepath.Dir(temporary) != filepath.Dir(target) || err != nil || info.Mode().Perm() != 0600 {
 			t.Errorf("временный файл = %s, права %v, %v; want в каталоге %s с правами 0600", temporary, info.Mode().Perm(), err, filepath.Dir(target))
 		}
 		return errors.New("диск переполнен")
-	}, nil)
+	}})
 	got := save(t, handler, tpPage, map[string]string{"label": `"x"`}, path)
 	if got.Code != http.StatusServiceUnavailable || !strings.Contains(got.Body.String(), "диск переполнен") ||
 		!strings.Contains(got.Body.String(), "Прежний файл на месте") {
@@ -635,10 +649,10 @@ func TestTheSavingEndsCleanlyWhenTheWritingFails(t *testing.T) {
 
 	// Файл перезаписан на диске после проверки временного файла и до переименования: остаётся файл оператора.
 	edited := strings.Replace(policyText, `"example/tp"`, `"example/tp", "label": "status:op"`, 1)
-	withHooks(t, func(target, _ string) error {
+	withHooks(t, hooks{beforeRenaming: func(target, _ string) error {
 		writeFile(t, target, edited)
 		return nil
-	}, nil)
+	}})
 	var conflict Conflict
 	answer(t, save(t, handler, tpPage, map[string]string{"label": `"status:mine"`}, path), http.StatusConflict, &conflict)
 	if conflict.Version != sha256Of(edited) || !reflect.DeepEqual(conflict.Current, map[string]string{"label": `"status:op"`}) {
@@ -652,16 +666,17 @@ func TestTheSavingEndsCleanlyWhenTheWritingFails(t *testing.T) {
 // already and stays so; the answer is 200 with the message naming the new version and the cause,
 // the values of the form and the version the form carried — the former one —, so that a repeated
 // POST of the same form is 409 and changes neither the file nor the journal. The journal gets the
-// change with the keys that changed.
+// change with the keys that changed, the author of the login and the time; the entry is not there,
+// so the model says the file was changed outside the panel (П4).
 func TestAJournalThatCannotBeWrittenAnswers200(t *testing.T) {
 	handler, db, _ := settingsFixture(t)
 	path := policyPathOf(db, "tp.json")
 	former := versionNow(t, path)
 	var change settingsChange
-	withHooks(t, nil, func(got settingsChange) error {
+	withHooks(t, hooks{journal: func(got settingsChange) error {
 		change = got
 		return errors.New("диск переполнен")
-	})
+	}})
 	body := form(former, map[string]string{"human.pr": "false"})
 	var replaced Replaced
 	answer(t, post(handler, tpPage, body, nil, owner, password), http.StatusOK, &replaced)
@@ -672,11 +687,16 @@ func TestAJournalThatCannotBeWrittenAnswers200(t *testing.T) {
 		t.Errorf("ответ 200 = %+v; want сообщение с новой версией и причиной, значения формы и её версия", replaced)
 	}
 	if change.Path != path || change.Project != tpName || change.Before != former || change.After != sha256Of(content) ||
-		!reflect.DeepEqual(change.Changed, []changedKey{{Name: "human.pr", After: json.RawMessage("false")}}) {
-		t.Errorf("запись журнала = %+v; want путь, проект, версии прежде и после и изменившийся ключ human.pr", change)
+		change.User != owner || change.At.IsZero() || change.data != filepath.Dir(db) ||
+		!reflect.DeepEqual(change.Changed, []ChangedKey{{Name: "human.pr", After: json.RawMessage("false")}}) {
+		t.Errorf("запись журнала = %+v; want путь, проект, версии прежде и после, автор, время и изменившийся ключ human.pr", change)
 	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(db), journalFile)); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("журнал после неудачи записи = %v; want файла нет", err)
+	assertNoJournal(t, filepath.Join(filepath.Dir(db), journalFile))
+	// Модель: файла после записи журнала нет — надпись о правке вне панели (П4).
+	var model ProjectSettings
+	settingsModel(t, handler, tpSettings, &model)
+	if !model.ChangedOutside || len(model.Changes) != 0 {
+		t.Errorf("модель после неудачи журнала = записи %v, ChangedOutside %v; want ни одной записи и признак внешнего изменения", model.Changes, model.ChangedOutside)
 	}
 	// Повторная отправка той же формы — 409: версия из ответа прежняя; файл и журнал без изменений.
 	var conflict Conflict
@@ -685,9 +705,7 @@ func TestAJournalThatCannotBeWrittenAnswers200(t *testing.T) {
 		t.Errorf("повторный POST = %+v; want 409 с версией с диска", conflict)
 	}
 	assertUnwritten(t, path, content)
-	if _, err := os.Stat(filepath.Join(filepath.Dir(db), journalFile)); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("журнал после повторной отправки = %v; want файла нет", err)
-	}
+	assertNoJournal(t, filepath.Join(filepath.Dir(db), journalFile))
 }
 
 // TestSavingAMissingOrUnreadPolicyOrDefaults covers the files that could not be read (record 006,

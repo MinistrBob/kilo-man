@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/policy"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
@@ -95,40 +96,13 @@ type Replaced struct {
 	Version string
 }
 
-// settingsChange is what a saving changed — what the entry of the journal is written from (record
-// 006, section 5, point 10): the file, the project — empty for the defaults —, the versions before
-// and after, and the keys that changed with their values before and after. The author and the time
-// are the journal's (M2-42).
-type settingsChange struct {
-	Path    string
-	Project string
-	Before  string
-	After   string
-	Changed []changedKey
-}
-
-// changedKey is a key the saving changed: its dotted name and its value before and after as the
-// text of JSON — nil before when the file did not name the key, nil after when it is gone.
-type changedKey struct {
-	Name   string
-	Before json.RawMessage
-	After  json.RawMessage
-}
-
-// The steps of the saving the tests of the panel interrupt, as a failure of the disk would (record
-// 006, section 5, point 15). The service runs with afterTemporary nil.
-var (
-	// afterTemporary stands between the temporary file — written, read back and given the rights
-	// of the former file — and the last comparison of the version before the renaming (П5). Its
-	// error ends the saving with the temporary file removed and the former file in place — 503 —;
-	// a test that rewrites the file at path in it gets 409 at the comparison.
-	afterTemporary func(path, temporary string) error
-	// journalEntry is the step after the replacement: the entry of the journal of the changes of
-	// the settings — settings-changes.jsonl in the directory of the data (record 006, section 5,
-	// point 10). The file is written by M2-42; until then the step writes nothing. Its error is not
-	// the saving's: the file is replaced already, and the answer is 200 by Replaced (П4).
-	journalEntry = func(settingsChange) error { return nil }
-)
+// afterTemporary stands between the temporary file — written, read back and given the rights of
+// the former file — and the last comparison of the version before the renaming (П5): a step the
+// tests of the panel interrupt, as a failure of the disk would (record 006, section 5, point 15).
+// The service runs with it nil. Its error ends the saving with the temporary file removed and the
+// former file in place — 503 —; a test that rewrites the file at path in it gets 409 at the
+// comparison.
+var afterTemporary func(path, temporary string) error
 
 // savingLock makes the savings one after another: two forms sent at once both compare their
 // version with the file, and without the lock the second would replace the file the first had just
@@ -172,13 +146,13 @@ type saving struct {
 	// of JSON, so that not one key could be read.
 	file    fileSettings
 	root    ordered
-	changed []changedKey
+	changed []ChangedKey
 }
 
 // newSaving takes from the fields of a POST what the form of the settings carries: the version and
 // the values of the editable keys of the page, in the first value of each field.
 func newSaving(target savingTarget, fields url.Values) *saving {
-	s := &saving{target: target, form: map[string]string{}, changed: []changedKey{}, version: fields.Get(versionField)}
+	s := &saving{target: target, form: map[string]string{}, changed: []ChangedKey{}, version: fields.Get(versionField)}
 	for _, key := range target.rows {
 		if editable, _ := access(key); editable {
 			if text, named := fields[key]; named {
@@ -240,7 +214,7 @@ func (s *saving) future() ([]byte, error) {
 		if sameValue(before, value) {
 			continue
 		}
-		s.changed = append(s.changed, changedKey{Name: key, Before: before, After: value})
+		s.changed = append(s.changed, ChangedKey{Name: key, Before: before, After: value})
 		root.put(key, value)
 	}
 	for _, parent := range emptied {
@@ -285,26 +259,11 @@ func (s *saving) check(content []byte) error {
 // leaves the former file in place and removes the temporary file; a reader sees either the former
 // file or the new one, whole.
 func (s *saving) replace(content []byte) error {
-	temporary, err := os.CreateTemp(filepath.Dir(s.target.path), "."+filepath.Base(s.target.path)+".*")
+	name, err := temporaryFile(filepath.Dir(s.target.path), filepath.Base(s.target.path), content)
 	if err != nil {
 		return err
 	}
-	name := temporary.Name()
 	defer os.Remove(name)
-	if _, err := temporary.Write(content); err != nil {
-		_ = temporary.Close()
-		return err
-	}
-	if err := temporary.Close(); err != nil {
-		return err
-	}
-	read, err := os.ReadFile(name)
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(read, content) {
-		return fmt.Errorf("временный файл %s читается иначе, чем записан", name)
-	}
 	info, err := os.Stat(s.target.path)
 	switch {
 	case err == nil:
@@ -323,6 +282,36 @@ func (s *saving) replace(content []byte) error {
 		return fmt.Errorf("%w: на диске %s, а в форме %s", errChangedOnDisk, onDisk, s.version)
 	}
 	return os.Rename(name, s.target.path)
+}
+
+// temporaryFile writes the content to a temporary file in the directory dir — named with a dot
+// before base — with the rights 0600, and reads it back to hold exactly the content. On a refusal
+// the temporary file is removed; the caller renames it over the former file or removes it.
+func temporaryFile(dir, base string, content []byte) (string, error) {
+	temporary, err := os.CreateTemp(dir, "."+base+".*")
+	if err != nil {
+		return "", err
+	}
+	name := temporary.Name()
+	if _, err := temporary.Write(content); err != nil {
+		_ = temporary.Close()
+		_ = os.Remove(name)
+		return "", err
+	}
+	if err := temporary.Close(); err != nil {
+		_ = os.Remove(name)
+		return "", err
+	}
+	read, err := os.ReadFile(name)
+	if err != nil {
+		_ = os.Remove(name)
+		return "", err
+	}
+	if !bytes.Equal(read, content) {
+		_ = os.Remove(name)
+		return "", fmt.Errorf("временный файл %s читается иначе, чем записан", name)
+	}
+	return name, nil
 }
 
 // conflict answers 409 (record 006, section 5, point 6; Б8): the file on the disk was read anew
@@ -355,10 +344,11 @@ func (s *saving) refused(w http.ResponseWriter, err error) {
 		Values: s.form, Version: s.version})
 }
 
-// change is what the saving changed with the content.
-func (s *saving) change(content []byte) settingsChange {
-	return settingsChange{Path: s.target.path, Project: s.target.project, Before: s.version,
-		After: versionOf(content), Changed: s.changed}
+// change is what the saving changed with the content — the entry of the journal (record 006,
+// section 5, point 10) —, with the author and the time of the clock of the reader.
+func (s *saving) change(content []byte, user string, at time.Time) settingsChange {
+	return settingsChange{At: at.UTC(), User: user, Project: s.target.project, Path: s.target.path,
+		Before: s.version, After: versionOf(content), Changed: s.changed, data: s.target.data}
 }
 
 // saveSettings handles the POST of the form of the settings of the target that of reads from the
@@ -425,7 +415,7 @@ func (p *panel) saveSettings(w http.ResponseWriter, r *http.Request,
 		http.Error(w, fmt.Sprintf(unwritable, err), http.StatusServiceUnavailable)
 		return
 	}
-	if err := journalEntry(s.change(content)); err != nil {
+	if err := journalEntry(s.change(content, p.reader.user, p.reader.now())); err != nil {
 		writeAnswer(w, http.StatusOK, Replaced{Message: fmt.Sprintf(replacedMessage, versionOf(content), err),
 			Values: s.form, Version: s.version})
 		return

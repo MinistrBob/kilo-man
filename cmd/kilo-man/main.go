@@ -1093,7 +1093,7 @@ func serveWeb(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		// again on every request, as soon as the coordinator makes it readable.
 		fmt.Fprintf(stderr, "База недоступна: %v; панель отвечает 503 и повторит открытие при следующем запросе\n", err)
 	}
-	server := &http.Server{Addr: *listen, Handler: web.Handler(web.New(source, *slots, nil), auth),
+	server := &http.Server{Addr: *listen, Handler: web.Handler(web.New(source, *slots, nil, *user), auth),
 		ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()

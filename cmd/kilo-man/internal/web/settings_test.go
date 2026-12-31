@@ -224,6 +224,11 @@ func TestTheSettingsModelsAreJSONBehindTheCredentials(t *testing.T) {
 			t.Errorf("GET %s = %d, %q, %s; want 200 application/json с моделью %s и полями Go", tc.address, got.Code,
 				got.Header().Get("Content-Type"), got.Body.String(), tc.into)
 		}
+		// Журнала ещё нет: модель показывает пустой список записей и признак того, что панель файл
+		// ещё не записывала (запись 006, раздел 5, пункт 11).
+		if !strings.Contains(got.Body.String(), `"Changes":[],"ChangedOutside":true`) {
+			t.Errorf("GET %s не несёт пустой журнал с признаком внешнего изменения:\n%s", tc.address, got.Body.String())
+		}
 		assertNoSecrets(t, got.Body.String())
 		for _, secret := range envSecrets {
 			if strings.Contains(got.Body.String(), secret) {

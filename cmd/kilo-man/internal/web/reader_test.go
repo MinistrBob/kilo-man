@@ -242,9 +242,10 @@ func projectsStore(t *testing.T) (*store.Store, string) {
 // tpScope is the scope of the project of the fixed database.
 var tpScope = Scope{Project: tpName}
 
-// readerOf returns the reader of the database at path with the limit of three slots.
+// readerOf returns the reader of the database at path with the limit of three slots, the owner of
+// the fixtures as the author of the journal of the settings.
 func readerOf(path string) *Reader {
-	return New(NewSource(path), 3, nil)
+	return New(NewSource(path), 3, nil, owner)
 }
 
 // syncOf returns the freshness the reader computes from the database now.
@@ -676,10 +677,10 @@ func TestSyncMarksReadAsFreshness(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Freshness() error = %v", err)
 	}
-	if got := syncOf(t, New(NewSource(path), 3, time.Now)); !got.Syncing || !got.LastKnown {
+	if got := syncOf(t, New(NewSource(path), 3, time.Now, owner)); !got.Syncing || !got.LastKnown {
 		t.Errorf("свежесть в окне сверки = %+v; want сверка в ходу", got)
 	}
-	late := New(NewSource(path), 3, func() time.Time { return time.Now().Add(syncWindow + time.Minute) })
+	late := New(NewSource(path), 3, func() time.Time { return time.Now().Add(syncWindow + time.Minute) }, owner)
 	if got := syncOf(t, late); got.Syncing || got.Failure == nil || got.Failure.Cause != interrupted ||
 		!got.Failure.At.Equal(marks.SyncStarted) || !got.LastKnown {
 		t.Errorf("свежесть после окна сверки = %+v; want сверка прервана в %s", got, marks.SyncStarted)
