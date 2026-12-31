@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"testing"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/dispatch"

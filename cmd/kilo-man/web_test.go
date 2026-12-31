@@ -3,18 +3,19 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/web"
 )
 
 // webPassword writes the password of the owner into a file outside the repository and returns
@@ -125,11 +126,7 @@ func TestWebServesTheStoredStateUntilStopped(t *testing.T) {
 	}
 	assertPanelDocument(t, awaitPanel(t, address, "/tasks", true))
 	model := awaitPanel(t, address, "/tasks/state.json", true)
-	body, _ := io.ReadAll(model.Body)
-	model.Body.Close()
-	if model.StatusCode != http.StatusOK || !strings.Contains(string(body), "#"+strconv.Itoa(reserved.Task.Number)) {
-		t.Errorf("GET /tasks/state.json = %d, %s; want 200 с задачей", model.StatusCode, body)
-	}
+	assertPanelModel(t, model, reserved.Task.Number)
 	denied := awaitPanel(t, address, "/tasks", false)
 	denied.Body.Close()
 	if denied.StatusCode != http.StatusUnauthorized {
@@ -154,6 +151,20 @@ func assertPanelDocument(t *testing.T, page *http.Response) {
 		strings.Contains(string(body), `http-equiv="refresh"`) {
 		t.Errorf("GET %s = %d, %q, %s; want 200 text/html — документ с бандлом и без автообновления",
 			page.Request.URL.Path, page.StatusCode, page.Header.Get("Content-Type"), body)
+	}
+}
+
+// assertPanelModel checks that the answer of the panel is the model of the overview with the
+// task of the number — what the application draws the page by (запись 008).
+func assertPanelModel(t *testing.T, page *http.Response, number int) {
+	t.Helper()
+	body, err := io.ReadAll(page.Body)
+	page.Body.Close()
+	var overview web.Overview
+	if err != nil || page.StatusCode != http.StatusOK || json.Unmarshal(body, &overview) != nil ||
+		len(overview.Tasks) != 1 || overview.Tasks[0].Number != number {
+		t.Errorf("GET %s = %d, %s, %v; want 200 с моделью списка из задачи %d",
+			page.Request.URL.Path, page.StatusCode, body, err, number)
 	}
 }
 
@@ -197,12 +208,7 @@ func TestWebAnswers503UntilTheCoordinatorOpensTheDatabase(t *testing.T) {
 		t.Errorf("GET / после создания базы = %d, Location %q; want 308 на /tasks", moved.StatusCode, moved.Header.Get("Location"))
 	}
 	assertPanelDocument(t, awaitPanel(t, address, "/tasks", true))
-	page := awaitPanel(t, address, "/tasks/state.json", true)
-	body, err = io.ReadAll(page.Body)
-	page.Body.Close()
-	if page.StatusCode != http.StatusOK || !strings.Contains(string(body), "#"+strconv.Itoa(reserved.Task.Number)) {
-		t.Errorf("GET /tasks/state.json после создания базы = %d, %s; want 200 с задачей", page.StatusCode, body)
-	}
+	assertPanelModel(t, awaitPanel(t, address, "/tasks/state.json", true), reserved.Task.Number)
 	if code := service.stop(t, cancel); code != 0 {
 		t.Errorf("web завершился с кодом %d; want 0 после отмены", code)
 	}
