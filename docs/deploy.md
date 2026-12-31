@@ -306,7 +306,7 @@ printf '%s\n' '<пароль владельца>' > "$KILO_MAN_SECRETS_DIR/web.p
 
 ### Проверки панели на стенде
 
-В командах `$KILO_MAN_WEB_PORT` — порт публикации панели из `.env` (`KILO_MAN_WEB_PORT`, по умолчанию `443`: если ключа в `.env` нет, задай в оболочке `KILO_MAN_WEB_PORT=443`). `$KILO_MAN_WEB_HOST` — домен панели из `.env`; при другом порте, например `9443`, команды те же.
+В командах `$KILO_MAN_WEB_PORT` — порт публикации панели из `.env` (`KILO_MAN_WEB_PORT`, по умолчанию `443`: если ключа в `.env` нет, задай в оболочке `KILO_MAN_WEB_PORT=443`). `$KILO_MAN_WEB_HOST` — домен панели из `.env`; при другом порте, например `9443`, команды те же. Командам сохранения нужны ещё значения `.env` в оболочке — `KILO_MAN_COORDINATOR_DATA` (каталог данных координатора на хосте) и `KILO_MAN_SECRETS_DIR`; `<owner>/<name>` — имя зарегистрированного ТП (`MinistrBob/kilo-man` на стенде).
 
 ```sh
 docker compose config --quiet
