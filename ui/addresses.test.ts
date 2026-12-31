@@ -94,11 +94,15 @@ it('набор задачи карточки выводится из ссылк�
 	expect(openAddress(parseRoute('/tasks/6'), tree, loose)).toBe('/tasks')
 })
 
-it('крошки карточки: «Задачи › #<номер> <название>», первое звено — на корень', () => {
-	expect(cardCrumbs(models.card)).toEqual([
-		{ label: 'Задачи', href: '/' },
+it('крошки карточки: «Задачи › #<номер> <название>», первое звено — на задачи проекта задачи', () => {
+	// Задача example/tp — «Задачи» её проекта.
+	expect(cardCrumbs(models.card, models.tree)).toEqual([
+		{ label: 'Задачи', href: '/projects/example/tp/tasks' },
 		{ label: `#15 ${models.card.Title}` },
 	])
+	// Задача без проекта — «Задачи» без проекта.
+	const loose = { ...models.card, TaskID: 6, Number: 7, URL: 'https://github.com/stranger/repo/issues/7' }
+	expect(cardCrumbs(loose, models.tree)[0]).toEqual({ label: 'Задачи', href: '/tasks' })
 })
 
 it('корень ведёт на первый по имени проект, иначе — на задачи без проекта, когда они есть', () => {

@@ -90,7 +90,7 @@
 	})
 
 	const open = $derived(openAddress(route, treeModel ?? empty, cardModel))
-	const crumbs = $derived(route.page.kind === 'card' && cardModel ? cardCrumbs(cardModel) : [])
+	const crumbs = $derived(route.page.kind === 'card' && cardModel ? cardCrumbs(cardModel, treeModel ?? empty) : [])
 	const problem = $derived(treeError || cardError)
 
 	function onPopState() {

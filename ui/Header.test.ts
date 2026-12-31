@@ -21,6 +21,11 @@ it('<header>: «kilo-man» — ссылка на /, меню «Проекты»,
 	expect(header.textContent).toContain('Вход и имя владельца появятся с записью о входе')
 	expect(header.querySelector('nav')).toBeNull()
 	expect(header.textContent).not.toContain('Выйти')
+	// Переключатель темы — в верхней полосе, на каждой странице (запись 008, раздел 5, пункт 3).
+	const switcher = within(header).getByRole('group', { name: 'Тема' })
+	expect(header.contains(switcher)).toBe(true)
+	expect(within(switcher).getAllByRole('button').map((button) => button.textContent?.trim()))
+		.toEqual(['Тёмная', 'Светлая', 'Как в системе'])
 })
 
 it('меню «Проекты» раскрывается по клику и Enter; подменю — «Добавить новый проект» на /projects/new', async () => {

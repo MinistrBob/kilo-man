@@ -68,7 +68,7 @@ it('прямая ссылка на карточку: адрес читается
 	expect(crumbs.tagName).toBe('NAV')
 	expect(crumbs.getAttribute('aria-label')).toBe('Хлебные крошки')
 	expect(text(crumbs)).toBe('Задачи › #15 ' + models.card.Title)
-	expect(crumbs.querySelector('a')?.getAttribute('href')).toBe('/')
+	expect(crumbs.querySelector('a')?.getAttribute('href')).toBe('/projects/example/tp/tasks')
 	// Карточка задачи example/tp — открыты «Задачи» её проекта.
 	expect(marked(container)).toEqual(['/projects/example/tp/tasks'])
 })

@@ -175,10 +175,10 @@ export interface Crumb {
 	href?: string
 }
 
-/** cardCrumbs — крошки карточки: «Задачи › #<номер> <название>», первое звено — ссылка на корень,
- * который сервер перенаправляет на задачи набора. */
-export function cardCrumbs(card: Card): Crumb[] {
-	return [{ label: 'Задачи', href: HOME }, { label: `#${card.Number} ${card.Title}` }]
+/** cardCrumbs — крошки карточки: «Задачи › #<номер> <название>», первое звено — на задачи набора
+ * задачи: её проекта, если проект зарегистрирован (projectOfCard), иначе на задачи без проекта. */
+export function cardCrumbs(card: Card, tree: Tree): Crumb[] {
+	return [{ label: 'Задачи', href: tasksAddress(projectOfCard(card, tree)) }, { label: `#${card.Number} ${card.Title}` }]
 }
 
 /** scopeFirst — набор, на который корень перенаправляет (308): первый по имени проект, иначе задачи
