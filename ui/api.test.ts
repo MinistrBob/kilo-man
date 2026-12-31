@@ -1,6 +1,6 @@
 import type { Mock } from 'vitest'
 import { afterEach, expect, it, vi } from 'vitest'
-import { card, ModelError, overview, tree } from './api'
+import { card, ModelError, overview, programSettings, projectSettings, save, tree } from './api'
 import * as models from './fixtures'
 
 type Fetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
@@ -40,6 +40,53 @@ it('card читает модель карточки по /tasks/<id>/state.json'
 	const fetchMock = serving({ '/tasks/1/state.json': { body: JSON.stringify(models.card) } })
 	await expect(card(1)).resolves.toEqual(models.card)
 	expect(fetchMock).toHaveBeenCalledExactlyOnceWith('/tasks/1/state.json')
+})
+
+it('модели настроек читаются по адресам settings.json — проекта по имени из адреса и программы', async () => {
+	const fetchMock = serving({
+		'/projects/example/tp/settings.json': { body: JSON.stringify(models.projectSettings) },
+		'/settings.json': { body: JSON.stringify(models.programSettings) },
+	})
+	await expect(projectSettings('example/tp')).resolves.toEqual(models.projectSettings)
+	await expect(programSettings()).resolves.toEqual(models.programSettings)
+	expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual(['/projects/example/tp/settings.json', '/settings.json'])
+})
+
+// Отправка формы (запись 008, раздел 3, пункт 6): POST на адрес страницы, тело — URLSearchParams, что браузер
+// шлёт как application/x-www-form-urlencoded, перенаправления не выполняются. 303 браузер отдаёт ответом
+// opaqueredirect со статусом 0; 400, 409 и 200 несут JSON; 403, 503 и сеть — текст причины.
+it('save: 303 как opaqueredirect — saved; 400/409/200 — JSON с полями ответа; 503 — текст; сеть — failed', async () => {
+	const page = '/projects/example/tp/settings'
+	const fields = { version: models.policyVersion, label: '"x"' }
+	const fetchMock = vi.fn<Fetch>(async (input, init) => {
+		expect(String(input)).toBe(page)
+		expect(init?.method).toBe('POST')
+		expect(init?.redirect).toBe('manual')
+		expect(init?.body).toBeInstanceOf(URLSearchParams)
+		return new Response('', { status: 303 })
+	})
+	vi.stubGlobal('fetch', fetchMock)
+	expect(await save(page, fields)).toEqual({ kind: 'saved' })
+	const opaque = { type: 'opaqueredirect', status: 0, text: () => Promise.resolve('') } as unknown as Response
+	vi.stubGlobal('fetch', vi.fn<Fetch>(() => Promise.resolve(opaque)))
+	expect(await save(page, fields)).toEqual({ kind: 'saved' })
+	const answers = [
+		[400, { Cause: 'причина', Project: '', Path: '/p', Values: { label: '"x"' }, Version: 'v' }, 'refused'],
+		[409, { Message: 'изменён', Values: { label: '"x"' }, Current: { label: '"y"' }, Version: 'w' }, 'conflict'],
+		[200, { Message: 'заменён', Values: {}, Version: 'v' }, 'replaced'],
+	] as const
+	for (const [status, body, kind] of answers) {
+		vi.stubGlobal('fetch', vi.fn<Fetch>(() => Promise.resolve(new Response(JSON.stringify(body), { status }))))
+		const result = await save(page, fields)
+		expect(result.kind).toBe(kind)
+		expect(result).toMatchObject(body)
+	}
+	vi.stubGlobal('fetch', vi.fn<Fetch>(() => Promise.resolve(new Response('Файл не заменён: нет прав', { status: 503 }))))
+	expect(await save(page, fields)).toEqual({ kind: 'failed', status: 503, text: 'Файл не заменён: нет прав' })
+	vi.stubGlobal('fetch', vi.fn<Fetch>(() => Promise.resolve(new Response('Отправка отклонена', { status: 403 }))))
+	expect(await save(page, fields)).toEqual({ kind: 'failed', status: 403, text: 'Отправка отклонена' })
+	vi.stubGlobal('fetch', vi.fn<Fetch>(() => Promise.reject(new Error('NetworkError'))))
+	expect(await save(page, fields)).toEqual({ kind: 'failed', status: 0, text: 'Error: NetworkError' })
 })
 
 // Не 200 — отказ с кодом и текстом ответа: страница покажет текст причины состоянием

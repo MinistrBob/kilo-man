@@ -36,6 +36,7 @@ function serving(routes: Record<string, Route | ((call: number) => Route)>) {
 const tree = json(models.tree)
 const card = json(models.card)
 const tpState = '/projects/example/tp/state.json'
+const tpPage = '/projects/example/tp/settings'
 
 /** at — страница открыта по этому адресу (старт или переход). */
 function at(path: string) {
@@ -406,4 +407,50 @@ it('каждый значок — aria-hidden="true" без доступного
 		expect(text(pill)).not.toBe('')
 	}
 	expect(screen.queryByRole('img')).toBeNull()
+})
+
+// Страницы настроек в каркасе (запись 008, задача 008-5): адрес страницы читает settings.json и рисует
+// Settings; крошки «<owner/name> › Настройки»; перечитывание раз в 20 секунд не трогает ввод; модель 503 —
+// текст причины состоянием страницы; каждое поле — с подписью.
+const tpSettings = '/projects/example/tp/settings.json'
+
+it('прямая ссылка на настройки проекта: модель прочитана, крошки первой строкой, открыты «Настройки» проекта; /settings — «Настройки программы» без крошек', async () => {
+	at(tpPage)
+	const fetchMock = serving({ '/api/tree.json': tree, [tpSettings]: json(models.projectSettings), '/settings.json': json(models.programSettings) })
+	const { container } = render(App)
+	await waitFor(() => expect(container.querySelector('main h1')?.textContent).toBe('example/tp'))
+	expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual(['/api/tree.json', tpSettings])
+	const crumbs = container.querySelector('main nav[aria-label="Хлебные крошки"]') as HTMLElement
+	expect(text(crumbs)).toBe('example/tp › Настройки')
+	expect(crumbs.querySelector('a')?.getAttribute('href')).toBe('/projects/example/tp/tasks')
+	expect(marked(container)).toEqual([tpPage])
+	expect(container.querySelector('main form')?.getAttribute('action')).toBe(tpPage)
+	at('/settings')
+	await fireEvent(window, new PopStateEvent('popstate'))
+	await waitFor(() => expect(container.querySelector('main h1')?.textContent).toBe('Настройки программы'))
+	expect(marked(container)).toEqual(['/settings'])
+	expect(container.querySelector('main nav')).toBeNull()
+	expect(container.querySelector('main form')?.getAttribute('action')).toBe('/settings')
+})
+
+it('перечитывание настроек: каждые 20 секунд; ввод в поле не теряется, журнал обновляется; 503 — причина состоянием страницы', async () => {
+	at(tpPage)
+	onlyIntervals()
+	const later = { ...models.projectSettings, Changes: models.changes }
+	const fetchMock = serving({ '/api/tree.json': tree, [tpSettings]: (call) => json(call === 1 ? { ...models.projectSettings, Changes: [] } : later) })
+	const { container } = render(App)
+	await waitFor(() => expect(container.querySelector('main h1')?.textContent).toBe('example/tp'))
+	const label = container.querySelector('main [name="label"]') as HTMLInputElement
+	await fireEvent.input(label, { target: { value: '"mine"' } })
+	expect(container.querySelectorAll('main .timeline li').length).toBe(0)
+	await vi.advanceTimersByTimeAsync(20_000)
+	await waitFor(() => expect(fetchMock.reads(tpSettings)).toBe(2))
+	await waitFor(() => expect(container.querySelectorAll('main .timeline li').length).toBe(3))
+	expect((container.querySelector('main [name="label"]') as HTMLInputElement).value).toBe('"mine"')
+	vi.useRealTimers()
+	vi.stubGlobal('fetch', vi.fn(async () => new Response('База недоступна: unavailable.\n', { status: 503 })))
+	at('/settings')
+	await fireEvent(window, new PopStateEvent('popstate'))
+	await waitFor(() => expect(screen.getByRole('alert')?.textContent).toContain('База недоступна: unavailable.'))
+	expect(container.querySelector('main form')).toBeNull()
 })

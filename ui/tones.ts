@@ -79,3 +79,21 @@ export function pillForm(tone: Tone): PillForm {
 	}
 	return 'outline'
 }
+
+/** actsNextRound и needsRestart — пометки действия ключа настроек, как их несёт модель. */
+export const ACTS_NEXT_ROUND = 'действует со следующего раунда службы'
+export const NEEDS_RESTART = 'требуется перезапуск службы leader'
+
+/** actionTone — тон «пилюли» пометки действия: перезапуск службы — warning, следующий раунд — neutral. */
+export function actionTone(action: string): Tone {
+	return action === NEEDS_RESTART ? 'warning' : 'neutral'
+}
+
+/** fileTone — тон «пилюли» состояния файла настроек: действителен — success, файла нет — neutral,
+ * недействителен или недоступен — danger. */
+export function fileTone(valid: boolean, absent: boolean): Tone {
+	if (valid && !absent) {
+		return 'success'
+	}
+	return absent ? 'neutral' : 'danger'
+}

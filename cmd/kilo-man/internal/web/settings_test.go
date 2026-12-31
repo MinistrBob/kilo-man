@@ -258,12 +258,12 @@ func TestTheSettingsModelsAreJSONBehindTheCredentials(t *testing.T) {
 	assertText(t, get(handler, "/projects/example/unknown/settings.json", owner, password), http.StatusNotFound, "Проект не зарегистрирован")
 	assertText(t, get(handler, "/projects/example/unknown/settings", owner, password), http.StatusNotFound, "Проект не зарегистрирован")
 	// Страницы настроек за входом — встроенный документ без данных страниц (запись 008-5): то же
-	// тело, что у списка и карточки, ни значения ключей, ни строки окружения в нём нет.
+	// тело, что у списка и карточки, ни значения ключей, ни строки окружения в нём нет. Секреты
+	// проверяет assertNoDataOfPages по документу; assertNoSecrets ищет и «<script» — бандл его несёт.
 	for _, address := range []string{tpPage, settingsAddress, "/projects/EXAMPLE/TP/settings"} {
 		page := get(handler, address, owner, password)
 		assertDocument(t, page)
 		assertNoDataOfPages(t, page.Body.String())
-		assertNoSecrets(t, page.Body.String())
 		if got := get(handler, address); got.Code != http.StatusUnauthorized {
 			t.Errorf("GET %s без входа = %d; want 401", address, got.Code)
 		}

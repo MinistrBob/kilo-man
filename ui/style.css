@@ -891,6 +891,133 @@ nav[aria-label="Оглавление"] .tab-list {
   color: var(--on-danger-soft);
 }
 
+/* Поле формы: подпись — ключ моноширинным; input и textarea — рамка --border-strong, фон поверхности,
+   скругление элементов управления, кольцо фокуса; под полем — описание и «пилюля» пометки. */
+
+.field {
+  display: grid;
+  gap: var(--space-1);
+  min-width: var(--side);
+}
+
+.field label {
+  font-family: var(--mono);
+  font-size: var(--fs-14);
+  font-weight: var(--weight-medium);
+}
+
+.field input,
+.field textarea {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-m);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-family: var(--mono);
+  font-size: var(--fs-14);
+}
+
+.field textarea {
+  resize: vertical;
+}
+
+.field-description {
+  color: var(--text-muted);
+  font-size: var(--fs-14);
+}
+
+.field .pill {
+  justify-self: start;
+}
+
+/* Кнопка: основная — фон акцента, текст --on-accent; вторичная — контур. */
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-m);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+}
+
+.button--primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.button:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+/* Сообщение формы: панель по тону — мягкий фон тона и полоса слева. */
+
+.form-message {
+  --stripe: var(--neutral);
+  --soft: var(--neutral-soft);
+  --on-soft: var(--on-neutral-soft);
+  margin: 0 0 var(--space-4);
+  padding: var(--space-3) var(--space-4);
+  border-left: 4px solid var(--stripe);
+  border-radius: var(--radius-s);
+  background: var(--soft);
+  color: var(--on-soft);
+  overflow-wrap: anywhere;
+}
+
+.form-message--success {
+  --stripe: var(--success);
+  --soft: var(--success-soft);
+  --on-soft: var(--on-success-soft);
+}
+
+.form-message--warning {
+  --stripe: var(--warning);
+  --soft: var(--warning-soft);
+  --on-soft: var(--on-warning-soft);
+}
+
+.form-message--danger {
+  --stripe: var(--danger);
+  --soft: var(--danger-soft);
+  --on-soft: var(--on-danger-soft);
+}
+
+.current-values {
+  padding-left: var(--space-6);
+  list-style: disc;
+}
+
+/* Таблица ключей настроек: значение в файле — моноширинным с переносами; «не задано» — вторичным цветом;
+   ключ только чтение — значением и причиной. */
+
+.value {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.muted {
+  color: var(--text-muted);
+}
+
+.readonly {
+  font-weight: var(--weight-medium);
+}
+
 /* Узкое окно: от 360 CSS-px навигация над рабочей областью, подменю верхнего меню — в потоке, полоса
    меню переносится. */
 

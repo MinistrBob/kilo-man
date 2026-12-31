@@ -536,14 +536,12 @@ func TestSavingChecksTheOrigin(t *testing.T) {
 }
 
 // TestAnotherMethodIs405 covers the methods of the addresses of the settings (record 006, section
-// 5, point 12): GET answers 404 until the record 008-5 serves the document, and every other method
-// but POST is 405 with the allowed ones named. HEAD follows GET, as in the service of HTTP.
+// 5, point 12): GET answers the document (record 008-5), and every other method but POST is 405
+// with the allowed ones named. HEAD follows GET, as in the service of HTTP.
 func TestAnotherMethodIs405(t *testing.T) {
 	handler, _, _ := settingsFixture(t)
 	for _, address := range []string{tpPage, settingsAddress} {
-		if got := get(handler, address, owner, password); got.Code != http.StatusNotFound {
-			t.Errorf("GET %s = %d; want 404 до записи 008-5", address, got.Code)
-		}
+		assertDocument(t, get(handler, address, owner, password))
 		for _, method := range []string{http.MethodPut, http.MethodPatch, http.MethodDelete} {
 			request := httptest.NewRequest(method, address, nil)
 			request.SetBasicAuth(owner, password)
