@@ -1,8 +1,8 @@
 package web
 
 import (
-	_ "embed"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"net/http"

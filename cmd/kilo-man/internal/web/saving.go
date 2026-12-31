@@ -413,7 +413,7 @@ func (p *panel) saveSettings(w http.ResponseWriter, r *http.Request,
 	if sameValue(content, s.file.content) {
 		// Nothing changed: the file is not rewritten and the journal has no entry — the open
 		// notices of the project are not replaced (record 006, section 5, point 7).
-		moved(w, target.address)
+		saved(w, r, target.address)
 		return
 	}
 	if err := s.replace(content); err != nil {
@@ -430,7 +430,7 @@ func (p *panel) saveSettings(w http.ResponseWriter, r *http.Request,
 			Values: s.form, Version: s.version})
 		return
 	}
-	moved(w, target.address)
+	saved(w, r, target.address)
 }
 
 // formOf reads the fields of the POST from the body: application/x-www-form-urlencoded — what the
@@ -479,6 +479,14 @@ func insideData(dir, path string) bool {
 func writeAnswer(w http.ResponseWriter, code int, model any) {
 	w.WriteHeader(code)
 	writeJSON(w, model)
+}
+
+// saved answers that the saving succeeded: 303 to the page of the settings, without a body — the
+// application reads the model anew (record 006, section 5, point 3). Unlike the 308 of the moved
+// addresses, the 303 does not put the POST in the bookmarks of the browser.
+func saved(w http.ResponseWriter, r *http.Request, page string) {
+	w.Header().Set("Location", page)
+	w.WriteHeader(http.StatusSeeOther)
 }
 
 // sameValue reports whether both texts are the same value of JSON — the spaces, the order of the
