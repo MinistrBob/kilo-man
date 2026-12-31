@@ -87,6 +87,7 @@ it('тёмная тема — палитра образца: фон, панел�
 it('имена токенов 007, 2.2 есть в обеих темах, теневых токена два, боковая колонка 224px', () => {
 	const colors = ['--background', '--surface', '--text', '--text-muted', '--border', '--border-strong',
 		'--accent', '--accent-soft', '--on-accent', '--focus', '--link-external',
+		'--surface-inverse', '--on-inverse', '--on-inverse-muted',
 		...tones.flatMap((tone) => [`--${tone}`, `--${tone}-soft`, `--on-${tone}-soft`])]
 	for (const name of colors) {
 		expect(light.has(name), `светлая тема: ${name}`).toBe(true)
@@ -232,5 +233,12 @@ it('контраст AA пар 007, 6.4 в обеих темах, включая
 	// яркость не выше 0.17, а кольцо с 3:1 к мягким фонам темы — не ниже 0.19; кольцо основной кнопки
 	// рисуется с отступом на фоне страницы (outline-offset), где пара проверена выше.
 	check('светлая', light, '--focus', '--accent', 3)
+	// Текст на инверсной поверхности — 4.5:1 в обеих темах (007, 6.4). Остальные пары инверсной
+	// поверхности (акцент, тоны, кольцо) относятся к «выразительному» варианту, который каркас не
+	// рисует (008, раздел 9); токены заданы в обеих темах, чтобы имена были одни (007, 2.2).
+	check('светлая', light, '--on-inverse', '--surface-inverse', 4.5)
+	check('светлая', light, '--on-inverse-muted', '--surface-inverse', 4.5)
+	check('тёмная', dark, '--on-inverse', '--surface-inverse', 4.5)
+	check('тёмная', dark, '--on-inverse-muted', '--surface-inverse', 4.5)
 	expect(failures).toEqual([])
 })
