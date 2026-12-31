@@ -77,19 +77,52 @@ func fixedStore(t *testing.T) (*store.Store, string) {
 	return st, path
 }
 
+// policyText is a valid policy of the project example/tp: the repository, the branches develop and
+// main, one check of Actions, the allowed path cmd/ and the reviewer. A policy of another project
+// is policyOf.
+const policyText = `{
+  "repo": "example/tp",
+  "branches": {"working": "develop", "release": "main"},
+  "checks": [{"source": "github-actions", "name": "ci"}],
+  "paths": ["cmd/"],
+  "reviewer": "reviewer-login"
+}`
+
+// policyOf writes a valid policy of the project name to policy/<file> in the directory of the
+// database at db — the path policyPathOf names — and returns the path: the repository is the
+// name, the rest is as in policyText. The panel reads the file of the policy of a registered
+// project — to mark the project in the tree of the navigation and to show its settings (M2-40) —,
+// so a project of the fixtures has a valid policy unless a test replaces the file.
+func policyOf(t *testing.T, db, name, file string) string {
+	t.Helper()
+	path := policyPathOf(db, file)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatalf("каталог политик: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(strings.Replace(policyText, `"example/tp"`, `"`+name+`"`, 1)), 0600); err != nil {
+		t.Fatalf("файл политики %s: %v", path, err)
+	}
+	return path
+}
+
+// policyPathOf is the path of the file of a policy the fixtures write: policy/<file> next to the
+// database at db — inside the directory of the data, where the service web can read it.
+func policyPathOf(db, file string) string {
+	return filepath.Join(filepath.Dir(db), "policy", file)
+}
+
 // fillStore is the fixed state. The project example/tp is registered for the repository R of the
-// tasks — the file of its policy is never read by the panel, so the path names no file. Task 15
-// waits for the checks of its pull request after an interrupted and continued rework and has a
-// running call of the reviewer; the stopped call of the developer carries the data that must not
-// reach the owner. Task 16 is merged and waits for the checks of the push to develop on the
-// commit of the merge. Task 17 has no milestone and holds no slot: two of the three slots are
-// busy. Task 18 is only connected: no attempt was ever reserved for it, so it stands in the
-// queue.
+// tasks with the file of a valid policy next to the database (policyOf). Task 15 waits for the
+// checks of its pull request after an interrupted and continued rework and has a running call of
+// the reviewer; the stopped call of the developer carries the data that must not reach the owner.
+// Task 16 is merged and waits for the checks of the push to develop on the commit of the merge.
+// Task 17 has no milestone and holds no slot: two of the three slots are busy. Task 18 is only
+// connected: no attempt was ever reserved for it, so it stands in the queue.
 func fillStore(t *testing.T, st *store.Store) {
 	t.Helper()
 	ctx := context.Background()
 	if _, err := st.RegisterProject(ctx, store.Project{RepoID: "R", Name: tpName,
-		PolicyPath: "/data/km/policy/tp.json"}); err != nil {
+		PolicyPath: policyOf(t, st.Path(), tpName, "tp.json")}); err != nil {
 		t.Fatalf("RegisterProject(%s) error = %v", tpName, err)
 	}
 	reserve := func(number int, body string) store.Reservation {
@@ -175,16 +208,15 @@ const (
 // projectsStore fills the database as fixedStore does and brings it to the fixture of two
 // projects with a task without a project: the second project MinistrBob/kilo-man — the
 // repository R2, the first by name — gets task 7 reserved with a current run of the developer
-// and the milestone M2 of its body; example/tp gets task 7 too, only connected; and task 7
-// without a project belongs to a repository no project names. The file of the policy of the
-// second project is never read either: the panel shows a project whatever its policy is. It
-// returns the store with the path of its database.
+// and the milestone M2 of its body, and a valid policy of its own next to the database (policyOf);
+// example/tp gets task 7 too, only connected; and task 7 without a project belongs to a
+// repository no project names. It returns the store with the path of its database.
 func projectsStore(t *testing.T) (*store.Store, string) {
 	t.Helper()
 	st, path := fixedStore(t)
 	ctx := context.Background()
 	if _, err := st.RegisterProject(ctx, store.Project{RepoID: "R2", Name: kmName,
-		PolicyPath: "/data/km/policy/km.json"}); err != nil {
+		PolicyPath: policyOf(t, path, kmName, "km.json")}); err != nil {
 		t.Fatalf("RegisterProject(%s) error = %v", kmName, err)
 	}
 	issue := func(repo, name, title, body string) github.Issue {

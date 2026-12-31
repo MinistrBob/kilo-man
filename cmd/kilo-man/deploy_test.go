@@ -1397,3 +1397,71 @@ func TestComposeGivesTheLeadingServiceTheCloneOfTheProject(t *testing.T) {
 	}
 	t.Errorf("монтирования службы leader = %+v; want bind %s в /work только для чтения", leader.Volumes, want)
 }
+
+// TestComposeGivesThePanelTheEnvOfTheStand runs docker compose config on compose.yml with the .env
+// of a stand: the service web mounts the .env of the directory of Compose at /run/kilo-man/env,
+// read only — the block «Окружение стенда» of the settings of the program reads it (record 006,
+// sections 4.3 and 5.14); the panel edits nothing in the file.
+func TestComposeGivesThePanelTheEnvOfTheStand(t *testing.T) {
+	data := t.TempDir()
+	// config refuses a missing env_file and the certificate of the panel: the stand keeps both
+	// in the directory of secrets, so the test makes empty files.
+	secrets := filepath.Join(data, "secrets")
+	if err := os.Mkdir(secrets, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"coordinator.env", "kilo-man.crt", "kilo-man.key"} {
+		if err := os.WriteFile(filepath.Join(secrets, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := filepath.Join(t.TempDir(), ".env")
+	content := "KILO_MAN_COORDINATOR_IMAGE=kilo-man-coordinator:test\nKILO_MAN_EXECUTOR_IMAGE=kilo-man-executor:test\n" +
+		"KILO_MAN_COORDINATOR_DATA=" + data + "\nKILO_MAN_EXECUTOR_DATA=" + data + "\n" +
+		"KILO_MAN_SECRETS_DIR=" + secrets + "\nDOCKER_GID=104\n" +
+		"KILO_MAN_WEB_HOST=localhost\nKILO_MAN_WEB_USER=owner\n" +
+		"KILO_MAN_WEB_TLS_CERT=" + filepath.Join(secrets, "kilo-man.crt") + "\n" +
+		"KILO_MAN_WEB_TLS_KEY=" + filepath.Join(secrets, "kilo-man.key") + "\n"
+	if err := os.WriteFile(env, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("docker", "compose", "-f", filepath.Join("..", "..", "compose.yml"),
+		"--env-file", env, "config", "--format", "json")
+	for _, v := range os.Environ() {
+		if !strings.HasPrefix(v, "KILO_MAN_") && !strings.HasPrefix(v, "COMPOSE_") {
+			cmd.Env = append(cmd.Env, v)
+		}
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("docker compose config = %v, stderr:\n%s", err, stderr.String())
+	}
+	var config struct {
+		Services map[string]struct {
+			Volumes []struct {
+				Type     string
+				Source   string
+				Target   string
+				ReadOnly bool `json:"read_only"`
+			}
+		}
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &config); err != nil {
+		t.Fatalf("вывод docker compose config не читается: %v\n%s", err, stdout.String())
+	}
+	web, found := config.Services["web"]
+	if !found {
+		t.Fatal("вывод docker compose config не называет сервис web")
+	}
+	for _, volume := range web.Volumes {
+		if volume.Target != "/run/kilo-man/env" {
+			continue
+		}
+		if volume.Type != "bind" || filepath.Base(volume.Source) != ".env" || !volume.ReadOnly {
+			t.Errorf("монтирование /run/kilo-man/env службы web = %+v; want bind .env каталога Compose только для чтения", volume)
+		}
+		return
+	}
+	t.Errorf("монтирования службы web = %+v; want bind .env в /run/kilo-man/env только для чтения", web.Volumes)
+}

@@ -83,3 +83,28 @@ it('aria-current="page" — ровно на одном пункте по адр�
 	const empty = render(NavTree, { tree: models.emptyTree, open: openAddress(parseRoute('/'), models.emptyTree, null) })
 	expect(empty.container.querySelectorAll('[aria-current]')).toHaveLength(0)
 })
+
+it('проект с недействительной политикой: у имени пометка «политика недействительна» текстом, «пилюля» danger; у действительного её нет', () => {
+	// Запись 006, раздел 2, пункт 2; задача M2-40: признак приходит с Tree.Projects[].PolicyInvalid.
+	const { container, unmount } = render(NavTree, { tree: models.invalidPolicyTree, open: '' })
+	const names = [...container.querySelectorAll('.nav-name')]
+	expect(names.map(text)).toEqual(['MinistrBob/kilo-man политика недействительна', 'example/tp', 'Без проекта'])
+	const marks = [...container.querySelectorAll('.nav-name .pill.nav-mark')]
+	expect(marks.map(text)).toEqual(['политика недействительна'])
+	expect(marks[0].classList.contains('pill--danger')).toBe(true)
+	expect(marks[0].classList.contains('pill--action')).toBe(true)
+	// Пометка — не ссылка и не пункт: состав ссылок дерева тот же.
+	expect(links(container)).toEqual([
+		['/projects/MinistrBob/kilo-man/tasks', 'Задачи 1'],
+		['/projects/MinistrBob/kilo-man/settings', 'Настройки'],
+		['/projects/example/tp/tasks', 'Задачи 5'],
+		['/projects/example/tp/settings', 'Настройки'],
+		['/tasks', 'Задачи 1'],
+		['/settings', 'Настройки'],
+	])
+	unmount()
+
+	const valid = render(NavTree, { tree: models.tree, open: '' })
+	expect(valid.container.querySelectorAll('.nav-mark')).toHaveLength(0)
+	expect(screen.queryByText('политика недействительна')).toBeNull()
+})

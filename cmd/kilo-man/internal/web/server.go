@@ -73,10 +73,19 @@ const (
 //	                                   projects with the number of their tasks and the tasks
 //	                                   without a project —, for the application of the panel
 //	                                   (record 008)
+//	GET /projects/{owner}/{name}/settings.json
+//	                                   the model of the settings of the project as JSON — its
+//	                                   policy (record 006); a project that is not registered is
+//	                                   404 by its text
+//	GET /settings.json                 the model of the settings of the program as JSON — the
+//	                                   defaults of the installation and «Окружение стенда»
 //	GET /assets/panel.css              the style sheet of the pages of the settings (record 008-5)
 //	GET /assets/main.js, /assets/main.css
 //	                                   the bundle of the panel — the application built from ui/
 //	                                   (record 008); another file under /assets is 404
+//
+// The pages of the settings — /projects/{owner}/{name}/settings and /settings — are not served
+// until the record 008-5 draws them by the models above: the addresses answer 404.
 //
 // The lists are filtered by the query parameters milestone and stage and ordered by sort:
 // number is the order by the number of the issue, anything else — the newest first. The
@@ -88,12 +97,14 @@ func Handler(reader *Reader, auth *Auth) http.Handler {
 	mux.HandleFunc("GET /state.json", p.homeJSON)
 	mux.HandleFunc("GET /projects/{owner}/{name}/tasks", p.listPage)
 	mux.HandleFunc("GET /projects/{owner}/{name}/state.json", p.stateJSON)
+	mux.HandleFunc("GET /projects/{owner}/{name}/settings.json", p.projectSettingsJSON)
 	mux.HandleFunc("GET /projects/new", p.newProjectPage)
 	mux.HandleFunc("GET /tasks", p.listPage)
 	mux.HandleFunc("GET /tasks/state.json", p.stateJSON)
 	mux.HandleFunc("GET /tasks/{id}", p.cardPage)
 	mux.HandleFunc("GET /tasks/{id}/state.json", p.cardJSON)
 	mux.HandleFunc("GET /api/tree.json", p.treeJSON)
+	mux.HandleFunc("GET /settings.json", p.programSettingsJSON)
 	mux.HandleFunc("GET /assets/{file}", p.asset)
 	return auth.wrap(mux)
 }
@@ -203,6 +214,32 @@ func (p *panel) treeJSON(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, tree)
+}
+
+// projectSettingsJSON answers the model of the settings of the project of the address — its
+// policy — as JSON (record 006, section 4). The project is looked up as at the model of its
+// tasks: a project that is not registered is 404 by its text. The page at the address without
+// the suffix — the application draws it by this model — comes with the record 008-5.
+func (p *panel) projectSettingsJSON(w http.ResponseWriter, r *http.Request) {
+	settings, err := p.reader.ProjectSettings(r.Context(), scopeOf(r).Project)
+	if err != nil {
+		failed(w, err, "Проект не зарегистрирован")
+		return
+	}
+	writeJSON(w, settings)
+}
+
+// programSettingsJSON answers the model of the settings of the program — the defaults of the
+// installation with the block «Окружение стенда» — as JSON. A database that cannot be read is
+// 503 with the cause, as at every model: the number of the projects that take a key from the
+// defaults is read from it.
+func (p *panel) programSettingsJSON(w http.ResponseWriter, r *http.Request) {
+	settings, err := p.reader.DefaultsSettings(r.Context())
+	if err != nil {
+		failed(w, err, "Проект отсутствует")
+		return
+	}
+	writeJSON(w, settings)
 }
 
 // assets are the files the panel answers under /assets, by name: the type of the content and

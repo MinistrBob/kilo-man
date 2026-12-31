@@ -145,6 +145,20 @@ var projectKeys = []string{"admins", "automation", "branches", "checks", "gates"
 // the project.
 var keys = append(slices.Clone(settingKeys), projectKeys...)
 
+// Keys returns the keys of the file of the policy and SettingKeys the keys the file of the
+// defaults of the installation names too — the closed list of change 003, section 1 —, each in
+// the order of the code and as a copy. The panel lists them on the pages of the settings
+// (record 006, section 4, point 2): a new key of the code reaches the page by itself.
+func Keys() []string {
+	return slices.Clone(keys)
+}
+
+// SettingKeys returns the keys of the settings of the application — the keys Keys returns without
+// the keys of the project —, as a copy.
+func SettingKeys() []string {
+	return slices.Clone(settingKeys)
+}
+
 // Check is one required check of the target project with its source and, for a check of an
 // application, the application it is bound to. It is what the adapter of GitHub matches,
 // github.Required, so the checks of a registered project reach the adapter as the policy

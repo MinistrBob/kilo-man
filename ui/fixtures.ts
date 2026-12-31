@@ -32,11 +32,22 @@ const wait17 = 'две правки оставили ошибку повторн
 const question17 = 'При совпадении идентификатора обновлять существующий план или пропускать запись?' + hostile
 const issue17 = 'https://github.com/example/tp/issues/17'
 
-/** Дерево фикстуры двух проектов — ответ /api/tree.json. */
+/** Дерево фикстуры двух проектов — ответ /api/tree.json: обе политики действительны. */
 export const tree: Tree = {
 	Projects: [
-		{ Name: 'MinistrBob/kilo-man', RepoID: 'R2', Tasks: 1 },
-		{ Name: 'example/tp', RepoID: 'R', Tasks: 5 },
+		{ Name: 'MinistrBob/kilo-man', RepoID: 'R2', Tasks: 1, PolicyInvalid: false },
+		{ Name: 'example/tp', RepoID: 'R', Tasks: 5, PolicyInvalid: false },
+	],
+	Loose: 1,
+	Project: '',
+}
+
+/** Дерево фикстуры проекта с недействительной политикой (brokenPolicyFixture Go): у MinistrBob/kilo-man
+ * файл политики не читается кодом policy, у example/tp — действителен. */
+export const invalidPolicyTree: Tree = {
+	Projects: [
+		{ Name: 'MinistrBob/kilo-man', RepoID: 'R2', Tasks: 1, PolicyInvalid: true },
+		{ Name: 'example/tp', RepoID: 'R', Tasks: 5, PolicyInvalid: false },
 	],
 	Loose: 1,
 	Project: '',
@@ -44,7 +55,7 @@ export const tree: Tree = {
 
 /** Дерево фикстуры одного проекта (panelFixture Go): проекта без задач без проекта в дереве нет. */
 export const singleTree: Tree = {
-	Projects: [{ Name: 'example/tp', RepoID: 'R', Tasks: 5 }],
+	Projects: [{ Name: 'example/tp', RepoID: 'R', Tasks: 5, PolicyInvalid: false }],
 	Loose: 0,
 	Project: '',
 }

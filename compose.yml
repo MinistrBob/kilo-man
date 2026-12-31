@@ -166,7 +166,8 @@ services:
 
   # Панель владельца: читает базу координатора и ничего не пишет, поэтому каталог данных
   # смонтирован только для чтения. Страницы и JSON требуют входа владельца; снаружи панель
-  # доступна только через сервис entry.
+  # доступна только через сервис entry. Блок «Окружение стенда» настроек программы читает
+  # .env рядом с этим файлом — тоже только для чтения (запись 006, раздел 5, пункт 14).
   web:
     image: ${KILO_MAN_COORDINATOR_IMAGE:?}
     user: ${KILO_MAN_UID:-1000}:${KILO_MAN_GID:-1000}
@@ -186,6 +187,7 @@ services:
     volumes:
       - ${KILO_MAN_COORDINATOR_DATA:?}:/data/km:ro
       - ${KILO_MAN_SECRETS_DIR:?}/web.passwd:/run/kilo-man/web.passwd:ro
+      - ./.env:/run/kilo-man/env:ro
     # Только в сети панели: контейнеры вызовов ролей из kilo-man_internal сюда не достают.
     networks: [panel]
 

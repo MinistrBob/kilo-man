@@ -4,6 +4,8 @@
 	// Tree) и «Настройки», «Без проекта» с «Задачи», пока есть задачи без проекта, и последним пунктом
 	// «Настройки» программы. Открытый пункт (aria-current="page") — ровно один, по адресу страницы
 	// (openAddress); на /projects/new и странице «Проекты не зарегистрированы» открытого пункта нет.
+	// У имени проекта с PolicyInvalid стоит пометка «политика недействительна» текстом — «пилюля»
+	// danger (запись 006, раздел 2, пункт 2); причина видна на его «Настройках».
 	import type { Tree } from './api'
 	import { LOOSE_TASKS, SETTINGS, projectAddress } from './addresses'
 	import Icon from './Icon.svelte'
@@ -29,7 +31,12 @@
 		<ul>
 			{#each projects as project (project.RepoID)}
 				<li>
-					<span class="nav-name"><Icon name="folder" />{project.Name}</span>
+					<span class="nav-name">
+					<Icon name="folder" />{project.Name}
+					{#if project.PolicyInvalid}
+						<Pill tone="danger" class="nav-mark">политика недействительна</Pill>
+					{/if}
+				</span>
 					<ul>
 						<li>
 							<a class="nav-link" href={project.tasks} aria-current={project.tasks === open ? 'page' : undefined}>

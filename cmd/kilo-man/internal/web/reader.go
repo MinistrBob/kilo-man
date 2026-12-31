@@ -12,6 +12,7 @@ import (
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/dispatch"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/policy"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
 
@@ -245,12 +246,16 @@ type Scope struct {
 
 // Project of the tree of the navigation is a registered project as the panel shows it: the
 // name owner/name, the identity of its repository in GitHub — the tasks of the project carry
-// it — and the number of its tasks. The panel reads no file of a policy to build the tree, so
-// a project is shown whatever its policy is.
+// it — and the number of its tasks. The panel shows a project whatever its policy is; when the
+// policy cannot be read by the code of policy — the file is unavailable or invalid, the file of
+// the defaults included —, PolicyInvalid is set and the tree marks the name with «политика
+// недействительна» (record 006, section 2, point 2): the cause is seen on the settings of the
+// project.
 type Project struct {
-	Name   string
-	RepoID string
-	Tasks  int
+	Name          string
+	RepoID        string
+	Tasks         int
+	PolicyInvalid bool
 }
 
 // Tree is what the layout of every page reads about the projects. Projects are the registered
@@ -285,6 +290,9 @@ type Reader struct {
 	source    *Source
 	slotLimit int
 	now       func() time.Time
+	// env is the file of the parameters of the stand the block «Окружение стенда» reads — .env of
+	// the directory of Compose: standEnv for the service, another file in the tests.
+	env string
 }
 
 // New returns the reader of the source with the common limit of the slots, the flag --slots of
@@ -296,7 +304,7 @@ func New(source *Source, slotLimit int, now func() time.Time) *Reader {
 	if now == nil {
 		now = time.Now
 	}
-	return &Reader{source: source, slotLimit: slotLimit, now: now}
+	return &Reader{source: source, slotLimit: slotLimit, now: now, env: standEnv}
 }
 
 // Overview returns the state of the scope for the owner — the sync with GitHub, the active
@@ -316,7 +324,7 @@ func (r *Reader) Overview(ctx context.Context, scope Scope, filter Filter) (Over
 
 // Tree returns the tree of the navigation alone, for the pages that show no set of tasks:
 // where the former address of the list leads, the page that says no project is registered and
-// the stub of the new project.
+// the stub of the new project. The projects are marked by their policies as in Overview.
 func (r *Reader) Tree(ctx context.Context) (Tree, error) {
 	var tree Tree
 	err := r.source.read(func(st *store.Store) (err error) {
@@ -326,6 +334,7 @@ func (r *Reader) Tree(ctx context.Context) (Tree, error) {
 			return err
 		}
 		tree = countOf(projects, tasks)
+		markPolicies(st.Path(), projects, &tree)
 		return nil
 	})
 	return tree, err
@@ -337,6 +346,7 @@ func (r *Reader) overview(ctx context.Context, st *store.Store, scope Scope, fil
 		return Overview{}, Tree{}, err
 	}
 	tree := countOf(projects, tasks)
+	markPolicies(st.Path(), projects, &tree)
 	// The tasks of the page are those of the repository of its project, or — for the tasks
 	// without a project — those of a repository no registered project names.
 	var repo string
@@ -465,6 +475,20 @@ func (t Tree) indexOf(repoID string) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+// markPolicies sets PolicyInvalid on the projects of the tree whose policy cannot be read by the
+// code of policy — LoadRegistered, as the service reads it before every round: the file is
+// unavailable or invalid, the file of the defaults included, or it names another project —.
+// The panel reads the files of the policies without an access to the clone of the project and
+// to GitHub (record 006, section 2, point 2); a project whose policy cannot be read is shown
+// all the same — its tasks are read from the database —, only marked. The projects of the tree
+// stand in the order of the registered ones, as countOf builds them.
+func markPolicies(db string, projects []store.Project, tree *Tree) {
+	for i := range tree.Projects {
+		_, err := policy.LoadRegistered(db, projects[i].PolicyPath, projects[i].Name)
+		tree.Projects[i].PolicyInvalid = err != nil
+	}
 }
 
 // first returns the scope the former address of the list leads to: the first project by name,
