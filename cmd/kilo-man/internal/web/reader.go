@@ -520,34 +520,6 @@ func (r *Reader) Card(ctx context.Context, taskID int64) (Card, error) {
 	return card, err
 }
 
-// CardWithTree returns the card of the task together with the tree of the navigation, both read
-// through one connection: the layout of the card page carries the tree and marks the item of
-// the set the task belongs to — Tree.Project names the project of the task, empty for a task
-// without a project.
-func (r *Reader) CardWithTree(ctx context.Context, taskID int64) (Card, Tree, error) {
-	var card Card
-	var tree Tree
-	err := r.source.read(func(st *store.Store) (err error) {
-		task, err := st.TaskByID(ctx, taskID)
-		if err != nil {
-			return err
-		}
-		if card, err = r.card(ctx, st, task); err != nil {
-			return err
-		}
-		projects, tasks, err := registered(ctx, st)
-		if err != nil {
-			return err
-		}
-		tree = countOf(projects, tasks)
-		if at, ok := tree.indexOf(task.RepoID); ok {
-			tree.Project = tree.Projects[at].Name
-		}
-		return nil
-	})
-	return card, tree, err
-}
-
 func (r *Reader) card(ctx context.Context, st *store.Store, task store.Task) (Card, error) {
 	card := Card{TaskID: task.ID, Number: task.Number, Title: task.Title, URL: task.URL,
 		Milestone: milestoneOf(task.Body), Checks: []Observation{}, Events: []Event{}, Calls: []Run{}}

@@ -6,7 +6,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 )
@@ -79,12 +78,11 @@ func TestAuthComparesTheCredentialsOfTheOwner(t *testing.T) {
 
 // TestTheNameOfTheOwnerIsNotPrintedAndLoginIsAStub covers the entry beside the top menu on
 // every page: the entry is the former one — the dialogue of the browser —, so the panel
-// prints the name of the owner nowhere, neither in the top menu nor in the navigation panel;
-// no page holds the exit, and «Login» of the top menu is a text that leads nowhere — no link,
-// no button and no form —, with the hint saying that the entry comes with its own record; the
-// element receives the focus, so the hint is shown on it. The name of the owner here is a name
-// no fixture holds — the fixtures spell owner in the branch of a task —, so its absence is
-// seen for sure.
+// prints the name of the owner nowhere: neither the document the application draws the top menu
+// and the navigation by (Header.test.ts of ui/: «Login» is a text without a link, a button or a
+// form, with the hint that the entry comes with its own record), nor the models it reads. No
+// address of the panel holds the exit. The name of the owner here is a name no fixture holds —
+// the fixtures spell owner in the branch of a task —, so its absence is seen for sure.
 func TestTheNameOfTheOwnerIsNotPrintedAndLoginIsAStub(t *testing.T) {
 	const named = "dmitry-owner-of-km"
 	auth, err := NewAuth(named, writePassword(t, password+"\n"))
@@ -93,7 +91,8 @@ func TestTheNameOfTheOwnerIsNotPrintedAndLoginIsAStub(t *testing.T) {
 	}
 	for _, fixture := range panelPages(t) {
 		t.Run(fixture.name, func(t *testing.T) {
-			got := get(Handler(readerOf(fixture.path), auth), fixture.target, named, password)
+			handler := Handler(readerOf(fixture.path), auth)
+			got := get(handler, fixture.target, named, password)
 			body := got.Body.String()
 			if got.Code != http.StatusOK {
 				t.Fatalf("GET %s = %d; want 200:\n%s", fixture.target, got.Code, body)
@@ -101,29 +100,28 @@ func TestTheNameOfTheOwnerIsNotPrintedAndLoginIsAStub(t *testing.T) {
 			if strings.Contains(body, named) {
 				t.Errorf("GET %s печатает имя владельца %q", fixture.target, named)
 			}
-			top := between(t, body, "<header>", "</header>")
-			nav := between(t, body, `<nav aria-label="Навигация">`, `</nav>`)
-			if strings.Contains(top, "Выйти") || strings.Contains(nav, "Выйти") {
-				t.Errorf("GET %s: «Выйти» стоит в верхнем меню или в навигации", fixture.target)
-			}
-			for _, unwanted := range []string{"/login", "/logout"} {
+			for _, unwanted := range []string{"Выйти", "/login", "/logout"} {
 				if strings.Contains(body, unwanted) {
-					t.Errorf("GET %s содержит адрес %q; want вход прежний — диалог браузера", fixture.target, unwanted)
+					t.Errorf("GET %s содержит %q; want вход прежний — диалог браузера", fixture.target, unwanted)
 				}
 			}
-			for _, unwanted := range []string{"<form", "<button", "<input"} {
-				if strings.Contains(top, unwanted) {
-					t.Errorf("GET %s: верхнее меню содержит %q; want «Login» — текст без действия", fixture.target, unwanted)
-				}
-			}
-			if !strings.Contains(top, `tabindex="0">Login<span class="hint">Вход и имя владельца появятся с записью о входе</span>`) {
-				t.Errorf("GET %s: «Login» без фокуса или без подсказки о записи входа:\n%s", fixture.target, top)
-			}
-			for _, link := range regexp.MustCompile(`<a [^>]*>.*?</a>`).FindAllString(top, -1) {
-				if strings.Contains(link, "Login") {
-					t.Errorf("GET %s: «Login» — ссылка %q; want текст без ссылки", fixture.target, link)
+			// Модели, которые приложение читает на странице, имени владельца не несут.
+			for _, model := range modelsOf(handler, fixture.target, named) {
+				if strings.Contains(model, named) {
+					t.Errorf("модель страницы %s печатает имя владельца %q", fixture.target, named)
 				}
 			}
 		})
 	}
+}
+
+// modelsOf returns the bodies of the models of the page at its address: the tree of the
+// navigation and the model of the page itself when its address has one.
+func modelsOf(handler http.Handler, target, named string) []string {
+	tree := get(handler, "/api/tree.json", named, password).Body.String()
+	model := get(handler, strings.TrimSuffix(target, "/tasks")+"/state.json", named, password)
+	if model.Code != http.StatusOK {
+		return []string{tree}
+	}
+	return []string{tree, model.Body.String()}
 }

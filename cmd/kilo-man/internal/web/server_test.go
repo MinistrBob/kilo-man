@@ -14,7 +14,6 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -47,9 +46,6 @@ const (
 // of a call is no secret: the dispatcher names it in the reason of the wait for the human.
 var secrets = []string{"/var/log/kilo-man/call-1.log", "ses_secret_1", "mark-1", "mark-2",
 	password, "<script"}
-
-// refresh is the tag that reloads a page; the group holds the seconds.
-var refresh = regexp.MustCompile(`<meta http-equiv="refresh" content="(\d+)">`)
 
 // panelFixture returns the handler over the fixed database read through the source, with a
 // sync in progress after one successful sync: the panel shows both marks at once. The second
@@ -219,6 +215,52 @@ func assertNoSecrets(t *testing.T, body string) {
 	}
 }
 
+// assertDocument checks that the answer is the embedded document of the panel — the one HTML
+// the addresses of the pages serve (record 008, section 3): 200 text/html, the body is the
+// document with the bundle, and the page does not reload itself — the application re-reads the
+// model.
+func assertDocument(t *testing.T, got *httptest.ResponseRecorder) {
+	t.Helper()
+	body := got.Body.String()
+	if got.Code != http.StatusOK || !strings.HasPrefix(got.Header().Get("Content-Type"), "text/html") {
+		t.Errorf("= %d, %q; want 200 text/html — встроенный документ:\n%s", got.Code, got.Header().Get("Content-Type"), body)
+		return
+	}
+	if body != string(indexHTML) {
+		t.Errorf("тело ответа — не встроенный документ:\n%s", body)
+	}
+	for _, want := range []string{`<script type="module" src="/assets/main.js">`, `<link rel="stylesheet" href="/assets/main.css">`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("документ не содержит %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, `http-equiv="refresh"`) || strings.Contains(body, "<meta http-equiv") {
+		t.Errorf("документ содержит тег обновления — страницы больше не перезагружаются:\n%s", body)
+	}
+	// Единственный скрипт документа — бандл приложения; иного JavaScript панель не несёт.
+	if got := strings.Count(body, "<script"); got != 1 {
+		t.Errorf("скриптов в документе %d; want один — бандл:\n%s", got, body)
+	}
+}
+
+// assertText checks that the answer is the status with the text, and nothing of a page: the
+// document is not served when the model of the address is not found or cannot be read.
+func assertText(t *testing.T, got *httptest.ResponseRecorder, status int, text string) {
+	t.Helper()
+	if got.Code != status || !strings.Contains(got.Body.String(), text) ||
+		strings.Contains(got.Body.String(), "<!DOCTYPE") || strings.Contains(got.Body.String(), "/assets/main.js") {
+		t.Errorf("= %d, %q; want %d текстом %q без документа", got.Code, got.Body.String(), status, text)
+	}
+}
+
+// sorted returns the numbers in the ascending order: a filter selects tasks, whatever order
+// the model puts them in — the order has its own test.
+func sorted(numbers []int) []int {
+	ordered := append([]int(nil), numbers...)
+	slices.Sort(ordered)
+	return ordered
+}
+
 // TestEveryRouteAsksForTheCredentials covers every route of the panel: without the credentials
 // of the owner — and with wrong ones — the answer is 401 with the request of the login and no
 // content; with them the former address of the list answers 308, a project that is not
@@ -293,10 +335,12 @@ func TestHomeLeadsToTheFirstProjectByTheName(t *testing.T) {
 // TestHomeLeadsToTheTasksWithoutAProjectOrSaysNoProjectIsRegistered covers the former address of
 // the list without a registered project. When there are tasks without a project — the
 // installation of the mode M1 —, / answers 308 to /tasks and /state.json to /tasks/state.json
-// with the parameters kept, and the tree shows «Без проекта» with «Задачи» counting every task
-// and «Настройки» of the program alone. When there is neither a project nor a task, / shows the
-// page «Проекты не зарегистрированы» in the layout — with the text about the command connect and
-// the link «Добавить новый проект», without an item of the tree marked —, and /state.json is 404.
+// with the parameters kept; their page and their tree — «Без проекта» with «Задачи» counting
+// every task and «Настройки» of the program alone — the application draws by tree.json and the
+// model (NavTree.test.ts and Tasks.test.ts of ui/). When there is neither a project nor a task,
+// / answers the document — the application draws «Проекты не зарегистрированы» by the tree, with
+// the text about the command connect and the link «Добавить новый проект» (NoProjects.test.ts)
+// —, and /state.json is 404.
 func TestHomeLeadsToTheTasksWithoutAProjectOrSaysNoProjectIsRegistered(t *testing.T) {
 	handler, _ := looseFixture(t)
 	for _, tc := range []struct{ target, location string }{
@@ -310,275 +354,105 @@ func TestHomeLeadsToTheTasksWithoutAProjectOrSaysNoProjectIsRegistered(t *testin
 				got.Header().Get("Location"), tc.location)
 		}
 	}
-	body := get(handler, looseTasks, owner, password).Body.String()
-	nav := between(t, body, `<nav aria-label="Навигация">`, `</nav>`)
-	for _, want := range []string{`<span class="name">Без проекта</span>`,
-		`<li><a href="/tasks" aria-current="page">Задачи<span class="count">4</span></a></li>`,
-		`<li><a href="/settings">Настройки</a></li>`} {
-		if !strings.Contains(nav, want) {
-			t.Errorf("дерево без проектов не содержит %q:\n%s", want, nav)
-		}
-	}
-	if strings.Count(nav, `<span class="name">`) != 1 || strings.Contains(nav, tpName) {
-		t.Errorf("дерево без проектов содержит пункт проекта:\n%s", nav)
-	}
-	if line := firstLine(between(t, body, "<main>", "</main>")); line != "<h1>Задачи без проекта</h1>" {
-		t.Errorf("первая строка рабочей области %q; want <h1>Задачи без проекта</h1>", line)
+	assertDocument(t, get(handler, looseTasks, owner, password))
+	state := get(handler, looseTasks+"/state.json", owner, password)
+	if state.Code != http.StatusOK || !strings.Contains(state.Header().Get("Content-Type"), "application/json") {
+		t.Errorf("GET %s/state.json = %d, %q; want 200 application/json", looseTasks, state.Code, state.Header().Get("Content-Type"))
 	}
 
 	empty, _ := emptyFixture(t)
-	page := get(empty, "/", owner, password)
-	pageBody := page.Body.String()
-	if page.Code != http.StatusOK || !strings.HasPrefix(page.Header().Get("Content-Type"), "text/html") {
-		t.Fatalf("GET / без проектов и задач = %d, %q; want 200 text/html", page.Code, page.Header().Get("Content-Type"))
+	assertDocument(t, get(empty, "/", owner, password))
+	// Дерево без проектов и задач: только «Настройки» программы — приложение рисует его по модели.
+	tree := get(empty, "/api/tree.json", owner, password)
+	var shown Tree
+	if tree.Code != http.StatusOK || json.Unmarshal(tree.Body.Bytes(), &shown) != nil || len(shown.Projects) != 0 ||
+		shown.Loose != 0 || shown.Project != "" {
+		t.Errorf("GET /api/tree.json без проектов и задач = %d, %s; want дерево без проектов и без задач",
+			tree.Code, tree.Body.String())
 	}
-	for _, want := range []string{"<title>kilo-man — проекты не зарегистрированы</title>",
-		"<h1>Проекты не зарегистрированы</h1>", "<code>kilo-man connect --db … --policy …</code>",
-		`<a href="/projects/new">Добавить новый проект</a>`,
-		`<link rel="stylesheet" href="/assets/panel.css">`} {
-		if !strings.Contains(pageBody, want) {
-			t.Errorf("страница «Проекты не зарегистрированы» не содержит %q:\n%s", want, pageBody)
-		}
-	}
-	// Дерево — только «Настройки» программы: пунктов проектов и «Без проекта» нет, открытого пункта нет.
-	emptyNav := between(t, pageBody, `<nav aria-label="Навигация">`, `</nav>`)
-	if strings.TrimLeft(emptyNav, "\n") != "<ul>\n<li><a href=\"/settings\">Настройки</a></li>\n</ul>\n" {
-		t.Errorf("дерево без проектов и задач = %q; want только «Настройки» программы", emptyNav)
-	}
-	if got := opened(t, pageBody); got != 0 {
-		t.Errorf("открытых пунктов навигации на странице «Проекты не зарегистрированы» = %d; want ни одного", got)
-	}
-	if seconds := refresh.FindStringSubmatch(pageBody); seconds == nil {
-		t.Errorf("на странице «Проекты не зарегистрированы» нет автообновления")
-	}
-	if line := firstLine(between(t, pageBody, "<main>", "</main>")); line != "<h1>Проекты не зарегистрированы</h1>" {
-		t.Errorf("первая строка рабочей области %q; want заголовок страницы", line)
-	}
-	if strings.Contains(pageBody, `aria-label="Хлебные крошки"`) {
-		t.Errorf("страница «Проекты не зарегистрированы» содержит хлебные крошки; want корневая страница")
-	}
-	if got := get(empty, "/state.json", owner, password); got.Code != http.StatusNotFound ||
-		!strings.Contains(got.Body.String(), "Проект отсутствует") {
-		t.Errorf("GET /state.json без проектов и задач = %d, %q; want 404 «Проект отсутствует»", got.Code, got.Body.String())
-	}
+	assertText(t, get(empty, "/state.json", owner, password), http.StatusNotFound, "Проект отсутствует")
 }
 
 // TestTheProjectOfTheAddressIsFoundIgnoringTheCase covers the project in the address: the name
-// owner/name is looked up as the name of a repository of GitHub — ignoring the case —, and the
-// links of the page are built by the name as the database spells it. A project that is not
-// registered is 404 with the text, as a task that does not exist is.
+// owner/name is looked up as the name of a repository of GitHub — ignoring the case —, at the
+// address of the page and at the address of the model; the application builds the links by the
+// name as the database spells it (addresses.test.ts of ui/). A project that is not registered is
+// 404 with the text at both addresses — the document is not served —, as a task that does not
+// exist is.
 func TestTheProjectOfTheAddressIsFoundIgnoringTheCase(t *testing.T) {
 	handler, _ := panelFixture(t)
-	page := get(handler, "/projects/Example/TP/tasks", owner, password)
-	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "<h1>Задачи — example/tp</h1>") ||
-		!strings.Contains(page.Body.String(), `href="/projects/example/tp/tasks?sort=number"`) {
-		t.Errorf("GET /projects/Example/TP/tasks = %d; want 200 со страницей проекта example/tp и его адресом в ссылках:\n%s",
-			page.Code, page.Body.String())
-	}
-	if got := get(handler, "/projects/EXAMPLE/tp/state.json", owner, password); got.Code != http.StatusOK ||
-		!strings.HasPrefix(got.Header().Get("Content-Type"), "application/json") {
-		t.Errorf("GET /projects/EXAMPLE/tp/state.json = %d, %q; want 200 application/json", got.Code, got.Header().Get("Content-Type"))
+	assertDocument(t, get(handler, "/projects/Example/TP/tasks", owner, password))
+	state := get(handler, "/projects/EXAMPLE/tp/state.json", owner, password)
+	if state.Code != http.StatusOK || !strings.HasPrefix(state.Header().Get("Content-Type"), "application/json") ||
+		state.Body.String() != get(handler, tpState, owner, password).Body.String() {
+		t.Errorf("GET /projects/EXAMPLE/tp/state.json = %d, %q; want модель проекта example/tp, как у %s",
+			state.Code, state.Header().Get("Content-Type"), tpState)
 	}
 	for _, target := range []string{"/projects/example/unknown/tasks", "/projects/example/unknown/state.json"} {
-		got := get(handler, target, owner, password)
-		if got.Code != http.StatusNotFound || !strings.Contains(got.Body.String(), "Проект не зарегистрирован") ||
-			strings.Contains(got.Body.String(), "<!DOCTYPE") {
-			t.Errorf("GET %s = %d, %q; want 404 «Проект не зарегистрирован» текстом", target, got.Code, got.Body.String())
-		}
+		assertText(t, get(handler, target, owner, password), http.StatusNotFound, "Проект не зарегистрирован")
 	}
 }
 
-func TestListPageShowsTheOverviewAndReloadsItself(t *testing.T) {
+// TestListPageIsTheDocumentAndItsModelCarriesTheOverview covers the address of the tasks of the
+// project: the page is the document, and the model at its address carries the overview the
+// application draws — the milestone, the slots, the running calls and the sync (Tasks.test.ts
+// and SyncBar.test.ts of ui/); no secret reaches the owner.
+func TestListPageIsTheDocumentAndItsModelCarriesTheOverview(t *testing.T) {
 	handler, _ := panelFixture(t)
-	got := get(handler, tpTasks, owner, password)
-	body := got.Body.String()
-	if got.Code != http.StatusOK || !strings.HasPrefix(got.Header().Get("Content-Type"), "text/html") {
-		t.Fatalf("GET %s = %d, %q; want 200 text/html", tpTasks, got.Code, got.Header().Get("Content-Type"))
+	assertDocument(t, get(handler, tpTasks, owner, password))
+	got := get(handler, tpState, owner, password)
+	if got.Code != http.StatusOK || !strings.Contains(got.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("GET %s = %d, %q; want 200 application/json", tpState, got.Code, got.Header().Get("Content-Type"))
 	}
-	for _, want := range []string{
-		"Идёт сверка с GitHub", "Последняя успешная сверка с GitHub",
-		"Сведения GitHub могут быть устаревшими: стадия и SHA — последние известные.",
-		"Активная веха: <strong>M1</strong>", "занято 2 из 3, свободно 1",
-		"Текущие запуски", "reviewer", "#15 Задача 15 &lt;script&gt;alert(1)&lt;/script&gt;",
-		"Ожидание CI в PR", "Ожидание CI в целевой ветке", `<a href="https://github.com/example/tp/pull/35" target="_blank" rel="noopener noreferrer">#35</a>`,
-		"#18 Подключена, но не выдана", `href="` + tpTasks + `?milestone=M1"`, `href="` + tpTasks + `?stage=target-ci"`, `href="` + tpTasks + `?stage=queue"`,
+	var overview Overview
+	if err := json.Unmarshal(got.Body.Bytes(), &overview); err != nil {
+		t.Fatalf("state.json не читается: %v\n%s", err, got.Body.String())
+	}
+	if overview.Milestone != "M1" || len(overview.Tasks) != 4 || overview.Slots.Free != 1 ||
+		len(overview.Runs) != 1 || !overview.Sync.Syncing || overview.Sync.LastOK.IsZero() || !overview.Sync.LastKnown {
+		t.Errorf("state.json = %+v; want обзор с вехой M1, четырьмя задачами, запуском и сверкой в ходу", overview)
+	}
+	assertNoSecrets(t, got.Body.String())
+}
+
+// TestTheModelFiltersByMilestoneAndStage covers the filters of the model of the list — the page
+// is filtered by the application from the same parameters (Tasks.test.ts of ui/): a task is in
+// the model when its milestone and its stage pass the filters; the order is not the point here.
+func TestTheModelFiltersByMilestoneAndStage(t *testing.T) {
+	handler, _ := panelFixture(t)
+	for _, tc := range []struct {
+		target  string
+		numbers []int
+	}{
+		{target: tpState, numbers: []int{15, 16, 17, 18}},
+		{target: tpState + "?stage=target-ci", numbers: []int{16}},
+		{target: tpState + "?milestone=M1", numbers: []int{15, 16}},
+		{target: tpState + "?milestone=M1&stage=waiting-pr-ci", numbers: []int{15}},
+		{target: tpState + "?stage=queue", numbers: []int{18}},
+		{target: tpState + "?stage=developing", numbers: []int{17}},
+		{target: tpState + "?milestone=M9", numbers: []int{}},
 	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("список не содержит %q:\n%s", want, body)
-		}
-	}
-	assertNoSecrets(t, body)
-	seconds := refresh.FindStringSubmatch(body)
-	if seconds == nil {
-		t.Fatalf("в списке нет автообновления:\n%s", body)
-	}
-	if interval, _ := strconv.Atoi(seconds[1]); interval <= 0 || interval > 30 {
-		t.Errorf("автообновление списка через %d с; want не реже чем через 30 с", interval)
-	}
-	if got := get(handler, tpState, owner, password); got.Code != http.StatusOK ||
-		!strings.Contains(got.Header().Get("Content-Type"), "application/json") {
-		t.Errorf("GET %s = %d, %q; want 200 application/json", tpState, got.Code, got.Header().Get("Content-Type"))
-	} else {
+		got := get(handler, tc.target, owner, password)
 		var overview Overview
-		if err := json.Unmarshal(got.Body.Bytes(), &overview); err != nil {
-			t.Fatalf("state.json не читается: %v\n%s", err, got.Body.String())
-		}
-		if overview.Milestone != "M1" || len(overview.Tasks) != 4 || overview.Slots.Free != 1 ||
-			len(overview.Runs) != 1 || !overview.Sync.Syncing || overview.Sync.LastOK.IsZero() {
-			t.Errorf("state.json = %+v; want обзор с вехой M1, четырьмя задачами и сверкой в ходу", overview)
-		}
-		assertNoSecrets(t, got.Body.String())
-	}
-}
-
-func TestListPageFiltersByMilestoneAndStage(t *testing.T) {
-	handler, _ := panelFixture(t)
-	for _, tc := range []struct {
-		target string
-		shown  []string
-		hidden []string
-	}{
-		{target: tpTasks + "?stage=target-ci", shown: []string{`pull/36" target="_blank" rel="noopener noreferrer">#36`}, hidden: []string{`pull/35" target="_blank" rel="noopener noreferrer">#35`, "#17", "#18"}},
-		{target: tpTasks + "?milestone=M1", shown: []string{`pull/35" target="_blank" rel="noopener noreferrer">#35`, `pull/36" target="_blank" rel="noopener noreferrer">#36`}, hidden: []string{"#17", "#18"}},
-		{target: tpTasks + "?milestone=M1&stage=waiting-pr-ci", shown: []string{`pull/35" target="_blank" rel="noopener noreferrer">#35`, `href="` + tpTasks + `?milestone=M1&amp;stage=target-ci"`}, hidden: []string{`pull/36" target="_blank" rel="noopener noreferrer">#36`, "#17", "#18"}},
-		{target: tpTasks + "?stage=queue", shown: []string{"#18 Подключена, но не выдана"}, hidden: []string{`pull/35" target="_blank" rel="noopener noreferrer">#35`, `pull/36" target="_blank" rel="noopener noreferrer">#36`, "#17"}},
-		{target: tpTasks + "?stage=developing", shown: []string{"#17 Задача 17"}, hidden: []string{`pull/35" target="_blank" rel="noopener noreferrer">#35`, `pull/36" target="_blank" rel="noopener noreferrer">#36`, "#18"}},
-	} {
-		got := get(handler, tc.target, owner, password)
-		body := got.Body.String()
-		if got.Code != http.StatusOK {
-			t.Errorf("GET %s = %d; want 200", tc.target, got.Code)
+		if got.Code != http.StatusOK || json.Unmarshal(got.Body.Bytes(), &overview) != nil {
+			t.Errorf("GET %s = %d, %s; want 200 с моделью", tc.target, got.Code, got.Body.String())
 			continue
 		}
-		for _, want := range tc.shown {
-			if !strings.Contains(body, want) {
-				t.Errorf("GET %s не содержит %q", tc.target, want)
-			}
+		if numbers := sorted(issueNumbers(overview.Tasks)); !slices.Equal(numbers, tc.numbers) {
+			t.Errorf("GET %s: задачи %v; want %v", tc.target, numbers, tc.numbers)
 		}
-		for _, unwanted := range tc.hidden {
-			if strings.Contains(body, unwanted) {
-				t.Errorf("GET %s содержит %q", tc.target, unwanted)
-			}
-		}
-	}
-}
-
-// listed returns the numbers of the issues in the order the rows of the table of the tasks
-// name them — the table is the last one of the page —, and nothing when the table is empty.
-func listed(t *testing.T, body string) []int {
-	t.Helper()
-	from := strings.LastIndex(body, "<table")
-	if from < 0 {
-		t.Fatalf("страница не содержит таблицы задач:\n%s", body)
-	}
-	var numbers []int
-	for _, row := range regexp.MustCompile(`<a href="/tasks/\d+">#(\d+) `).FindAllStringSubmatch(body[from:], -1) {
-		number, _ := strconv.Atoi(row[1])
-		numbers = append(numbers, number)
-	}
-	return numbers
-}
-
-// linked returns the identifier of the task the link of the list with the label leads to.
-func linked(t *testing.T, body, label string) int64 {
-	t.Helper()
-	found := regexp.MustCompile(`<a href="/tasks/(\d+)">` + regexp.QuoteMeta(label) + `</a>`).FindStringSubmatch(body)
-	if found == nil {
-		t.Fatalf("страница не содержит ссылки на задачу %q:\n%s", label, body)
-	}
-	id, _ := strconv.ParseInt(found[1], 10, 64)
-	return id
-}
-
-// TestListPageSwitchesTheOrderOfTheTasks covers the switch of the order over the table: by
-// default — and with an unknown or empty sort — the rows go by the time of appearance, the
-// newest first, and «По номеру» leads to the order by the number of the issue with the filters
-// kept; there «Сначала новые» leads back. The switch and the links of the filters stand on the
-// address of the project and carry the order, keeping the other filter; the item «Задачи» of
-// the project leads to the list without filters and order and is the open one on every page
-// of the list.
-func TestListPageSwitchesTheOrderOfTheTasks(t *testing.T) {
-	handler, path := panelFixture(t)
-	retime(t, path, appeared)
-	for _, tc := range []struct {
-		target string
-		link   string
-		other  string
-		want   []int
-	}{
-		{target: tpTasks, link: `<a href="` + tpTasks + `?sort=number">По номеру</a>`, other: "Сначала новые", want: []int{16, 18, 17, 15}},
-		{target: tpTasks + "?sort=number", link: `<a href="` + tpTasks + `">Сначала новые</a>`, other: "По номеру", want: []int{15, 16, 17, 18}},
-		{target: tpTasks + "?sort=other", link: `<a href="` + tpTasks + `?sort=number">По номеру</a>`, other: "Сначала новые", want: []int{16, 18, 17, 15}},
-		{target: tpTasks + "?sort=", link: `<a href="` + tpTasks + `?sort=number">По номеру</a>`, other: "Сначала новые", want: []int{16, 18, 17, 15}},
-		{target: tpTasks + "?milestone=M1&stage=queue", link: `<a href="` + tpTasks + `?milestone=M1&amp;stage=queue&amp;sort=number">По номеру</a>`,
-			other: "Сначала новые", want: nil},
-	} {
-		got := get(handler, tc.target, owner, password)
-		body := got.Body.String()
-		if got.Code != http.StatusOK {
-			t.Errorf("GET %s = %d; want 200", tc.target, got.Code)
-			continue
-		}
-		// Переключатель стоит над таблицей задач — последней таблицей страницы.
-		if at := strings.Index(body, tc.link); at < 0 || at > strings.LastIndex(body, "<table") {
-			t.Errorf("GET %s: переключатель %q не над таблицей", tc.target, tc.link)
-		}
-		if strings.Contains(body, tc.other) {
-			t.Errorf("GET %s содержит %q — подпись другого порядка", tc.target, tc.other)
-		}
-		if rows := listed(t, body); !reflect.DeepEqual(rows, tc.want) {
-			t.Errorf("GET %s: строки задач %v; want %v", tc.target, rows, tc.want)
-		}
-	}
-
-	// Порядок «По номеру» несут переключатель и связки фильтров, сохраняя другой фильтр.
-	byNumber := get(handler, tpTasks+"?milestone=M1&sort=number", owner, password).Body.String()
-	for _, want := range []string{
-		`<a href="` + tpTasks + `?milestone=M1">Сначала новые</a>`,
-		`href="` + tpTasks + `?sort=number">Все вехи</a>`, `href="` + tpTasks + `?milestone=M1&amp;sort=number" class="active">Все стадии</a>`,
-		`href="` + tpTasks + `?milestone=M1&amp;stage=queue&amp;sort=number">`,
-	} {
-		if !strings.Contains(byNumber, want) {
-			t.Errorf("список по номеру не содержит %q", want)
-		}
-	}
-
-	// По умолчанию ни одна связка порядка не несёт; переключатель предлагает порядок по номеру
-	// и сохраняет веху.
-	newest := get(handler, tpTasks+"?milestone=M1", owner, password).Body.String()
-	for _, want := range []string{
-		`<a href="` + tpTasks + `?milestone=M1&amp;sort=number">По номеру</a>`,
-		`href="` + tpTasks + `?milestone=M1&amp;stage=queue">`, `href="` + tpTasks + `">Все вехи</a>`, `href="` + tpTasks + `?milestone=M1" class="active">Все стадии</a>`,
-	} {
-		if !strings.Contains(newest, want) {
-			t.Errorf("список по умолчанию не содержит %q", want)
-		}
-	}
-
-	// Пункт «Задачи» проекта не несёт ни фильтров, ни порядка, отмечен на каждой странице
-	// списка и считает все задачи проекта; стадий и вех в навигации больше нет — они остались
-	// фильтрами рабочей области.
-	for _, page := range []string{byNumber, newest} {
-		nav := between(t, page, `<nav aria-label="Навигация">`, `</nav>`)
-		if active, hasCount, count := navItem(t, page, tpTasks); !active || !hasCount || count != "4" {
-			t.Errorf("пункт «Задачи» проекта: открыт %v, счётчик %q (есть %v); want открыт со счётчиком 4", active, count, hasCount)
-		}
-		for _, unwanted := range []string{"stage=", "milestone=", "Очередь", "Выполнение", "M1"} {
-			if strings.Contains(nav, unwanted) {
-				t.Errorf("навигация содержит %q; want без пунктов стадий и вех", unwanted)
-			}
-		}
-		if got := opened(t, page); got != 1 {
-			t.Errorf("открытых пунктов навигации на странице списка = %d; want один", got)
-		}
+		// Адрес страницы с теми же параметрами — документ, что и без них.
+		assertDocument(t, get(handler, tpTasks+strings.TrimPrefix(tc.target, tpState), owner, password))
 	}
 }
 
 // TestStateJSONOrdersTheTasksLikeThePage covers the model of the overview: the parameter sort is
 // read by the same filterOf as the page — Sort is newest without the parameter and with an
-// unknown or empty value, number with sort=number —, the tasks go in the order of the list,
-// and every element carries the time of its appearance. The model of the tasks without a
-// project reads the parameter at its own address the same way.
+// unknown or empty value, number with sort=number —, the tasks go in the order of the list
+// — the only check of the order in Go: the switch of the order and its addresses are drawn by
+// the application (addresses.test.ts and Tasks.test.ts of ui/) —, and every element carries
+// the time of its appearance. The model of the tasks without a project reads the parameter at
+// its own address the same way.
 func TestStateJSONOrdersTheTasksLikeThePage(t *testing.T) {
 	handler, path := panelFixture(t)
 	retime(t, path, appeared)
@@ -661,51 +535,53 @@ func TestUnreadableTimeOfAppearanceIs503WithTheCause(t *testing.T) {
 
 // TestTheProjectsAreKeptApartOnTheirPages covers the fixture of two projects — a task with the
 // number 7 in each — and a task without a project: the overview of a project holds its tasks,
-// its milestones and its runs alone, the page of a project shows neither the task of the other
-// project nor the task without a project, and /tasks shows the tasks without a project alone.
-// The sync with GitHub and the slots are those of the installation on every page. The panel
-// shows a project whatever its policy is: the paths of the policies of the fixture name no file.
+// its milestones and its runs alone, the model of a project carries neither the task of the
+// other project nor the task without a project, and /tasks/state.json carries the tasks without
+// a project alone — the pages are the document, and the application shows what the model holds
+// (Tasks.test.ts of ui/). The sync with GitHub and the slots are those of the installation on
+// every model. The panel shows a project whatever its policy is: the paths of the policies of
+// the fixture name no file.
 func TestTheProjectsAreKeptApartOnTheirPages(t *testing.T) {
 	handler, path := projectsFixture(t)
-	first := get(handler, kmTasks, owner, password).Body.String()
-	for _, want := range []string{"<h1>Задачи — MinistrBob/kilo-man</h1>", "#7 " + km7Title,
-		"Активная веха: <strong>M2</strong>", "developer", "занято 3 из 3, свободно 0",
-		"Последняя успешная сверка с GitHub"} {
-		if !strings.Contains(first, want) {
-			t.Errorf("страница первого проекта не содержит %q:\n%s", want, first)
-		}
+	for _, target := range []string{kmTasks, tpTasks, looseTasks} {
+		assertDocument(t, get(handler, target, owner, password))
 	}
-	for _, unwanted := range []string{"#7 " + tp7Title, "#7 " + loose7Title, "M1", "reviewer", "Задача 15"} {
-		if strings.Contains(first, unwanted) {
-			t.Errorf("страница первого проекта содержит %q:\n%s", unwanted, first)
+	var bodies string
+	for _, tc := range []struct {
+		target     string
+		numbers    []int
+		milestone  string
+		milestones []string
+		runs       []string
+	}{
+		{target: "/projects/MinistrBob/kilo-man/state.json", numbers: []int{7}, milestone: "M2", milestones: []string{"M2"}, runs: []string{"developer"}},
+		{target: tpState, numbers: []int{7, 18, 17, 16, 15}, milestone: "M1", milestones: []string{"M1"}, runs: []string{"reviewer"}},
+		{target: looseTasks + "/state.json", numbers: []int{7}, milestone: "", milestones: []string{}, runs: []string{}},
+	} {
+		got := get(handler, tc.target, owner, password)
+		var overview Overview
+		if got.Code != http.StatusOK || json.Unmarshal(got.Body.Bytes(), &overview) != nil {
+			t.Errorf("GET %s = %d, %s; want 200 с моделью", tc.target, got.Code, got.Body.String())
+			continue
 		}
-	}
-	second := get(handler, tpTasks, owner, password).Body.String()
-	for _, want := range []string{"<h1>Задачи — example/tp</h1>", "#7 " + tp7Title, "#15 Задача 15", "#16 Задача 16",
-		"#17 Задача 17", "#18 Подключена, но не выдана", "Активная веха: <strong>M1</strong>", "reviewer",
-		"занято 3 из 3, свободно 0"} {
-		if !strings.Contains(second, want) {
-			t.Errorf("страница второго проекта не содержит %q:\n%s", want, second)
+		var roles []string
+		for _, run := range overview.Runs {
+			roles = append(roles, run.Role)
 		}
-	}
-	for _, unwanted := range []string{"#7 " + km7Title, "#7 " + loose7Title, "M2", "developer"} {
-		if strings.Contains(second, unwanted) {
-			t.Errorf("страница второго проекта содержит %q:\n%s", unwanted, second)
+		if !reflect.DeepEqual(issueNumbers(overview.Tasks), tc.numbers) || overview.Milestone != tc.milestone ||
+			!reflect.DeepEqual(overview.Milestones, tc.milestones) || len(roles) != len(tc.runs) ||
+			overview.Slots.Limit != 3 || overview.Slots.Free != 0 {
+			t.Errorf("GET %s: задачи %v, веха %q, вехи %q, запуски %v, слоты %+v; want %v, %q, %q, %v, заполненные слоты",
+				tc.target, issueNumbers(overview.Tasks), overview.Milestone, overview.Milestones, roles, overview.Slots,
+				tc.numbers, tc.milestone, tc.milestones, tc.runs)
 		}
-	}
-	loose := get(handler, looseTasks, owner, password).Body.String()
-	for _, want := range []string{"<h1>Задачи без проекта</h1>", "#7 " + loose7Title, "Активная веха: <strong>не названа</strong>",
-		"Роли не запущены.", "занято 3 из 3, свободно 0"} {
-		if !strings.Contains(loose, want) {
-			t.Errorf("страница задач без проекта не содержит %q:\n%s", want, loose)
+		// Вех без вехи — пустой массив, не null: приложение читает его как список.
+		if len(overview.Milestones) == 0 && overview.Milestones == nil {
+			t.Errorf("GET %s: вехи = null; want пустой массив", tc.target)
 		}
+		bodies += got.Body.String()
 	}
-	for _, unwanted := range []string{"#7 " + km7Title, "#7 " + tp7Title, "#15", "#16", "#17", "#18", "M1", "M2"} {
-		if strings.Contains(loose, unwanted) {
-			t.Errorf("страница задач без проекта содержит %q:\n%s", unwanted, loose)
-		}
-	}
-	assertNoSecrets(t, first+second+loose)
+	assertNoSecrets(t, bodies)
 
 	// Модель чтения отбирает те же строки: обзор проекта — только его задачи, вехи и запуски;
 	// дерево считает задачи каждого проекта и задачи без проекта.
@@ -739,286 +615,141 @@ func TestTheProjectsAreKeptApartOnTheirPages(t *testing.T) {
 	}
 }
 
-// TestTheCardLeadsToTheTasksOfItsSetByTheBreadcrumbs covers the card of a task of a project and
-// of a task without a project: the breadcrumbs name the project of the task and lead to its
-// tasks; the card of a task without a project starts with the name of the page of these tasks.
-func TestTheCardLeadsToTheTasksOfItsSetByTheBreadcrumbs(t *testing.T) {
+// TestEveryPageAddressIsTheDocument covers the addresses of the pages (record 008, section 3,
+// point 8): behind the credentials each answers the embedded document — 200 text/html, the body
+// carries /assets/main.js and /assets/main.css and no data of the pages: no number of a task,
+// no name of a project, no text «Активная веха» —. The layout, the tree and the pages are drawn
+// by the application from the models (App.test.ts, NavTree.test.ts, Tasks.test.ts,
+// TaskCard.test.ts, NewProject.test.ts and NoProjects.test.ts of ui/); without the credentials
+// the document is not served — 401 —, as TestEveryRouteAsksForTheCredentials checks.
+func TestEveryPageAddressIsTheDocument(t *testing.T) {
 	handler, _ := projectsFixture(t)
-	list := get(handler, kmTasks, owner, password).Body.String() + get(handler, looseTasks, owner, password).Body.String()
-	for _, tc := range []struct{ task, crumb string }{
-		{task: "#7 " + km7Title, crumb: `<a href="` + kmTasks + `">MinistrBob/kilo-man</a> › <span class="current">#7 ` + km7Title},
-		{task: "#7 " + loose7Title, crumb: `<a href="/tasks">Задачи без проекта</a> › <span class="current">#7 ` + loose7Title},
-	} {
-		page := get(handler, "/tasks/"+strconv.FormatInt(linked(t, list, tc.task), 10), owner, password)
-		if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), tc.crumb) {
-			t.Errorf("карточка %s = %d; want крошки %q:\n%s", tc.task, page.Code, tc.crumb, page.Body.String())
-		}
+	for _, target := range []string{tpTasks, tpTasks + "?milestone=M1&stage=queue&sort=number", kmTasks, looseTasks,
+		"/tasks/1", "/projects/new"} {
+		page := get(handler, target, owner, password)
+		assertDocument(t, page)
+		assertNoDataOfPages(t, page.Body.String())
 	}
-	card := get(handler, "/tasks/1", owner, password).Body.String()
-	if !strings.Contains(card, `<a href="`+tpTasks+`">example/tp</a> › <span class="current">#15 Задача 15`) {
-		t.Errorf("карточка задачи проекта не содержит крошек с именем проекта и ссылкой на его задачи:\n%s", card)
-	}
+	empty, _ := emptyFixture(t)
+	assertDocument(t, get(empty, "/", owner, password))
+	assertNoDataOfPages(t, string(indexHTML))
 }
 
-// TestNavigationIsTheTreeOfTheProjectsAndCountsTheirTasks covers the tree of the navigation on
-// the fixture of two projects with a task without a project: the caption «Проекты»; the names of
-// the projects as texts — not links — with the items «Задачи», counting every task of the
-// project, and «Настройки»; the item «Без проекта» with «Задачи» alone; «Настройки» of the
-// program as the last item. The stages and the milestones left the tree for the filters of the
-// working area. Exactly one item is marked as the open page on every page of the tree — «Задачи»
-// of the project on its page and on the card of its task, «Задачи» of «Без проекта» on /tasks
-// and on the card of a task without a project —, whatever the filters of the page are.
-func TestNavigationIsTheTreeOfTheProjectsAndCountsTheirTasks(t *testing.T) {
-	handler, _ := projectsFixture(t)
-	body := get(handler, tpTasks, owner, password).Body.String()
-	nav := between(t, body, `<nav aria-label="Навигация">`, `</nav>`)
-	for _, want := range []string{
-		`<p class="nav-caption">Проекты</p>`,
-		`<li><span class="name">` + kmName + `</span>`,
-		`<li><a href="` + kmTasks + `">Задачи<span class="count">1</span></a></li>`,
-		`<li><a href="/projects/MinistrBob/kilo-man/settings">Настройки</a></li>`,
-		`<li><span class="name">` + tpName + `</span>`,
-		`<li><a href="` + tpTasks + `" aria-current="page">Задачи<span class="count">5</span></a></li>`,
-		`<li><a href="/projects/example/tp/settings">Настройки</a></li>`,
-		`<li><span class="name">Без проекта</span>`,
-		`<li><a href="/tasks">Задачи<span class="count">1</span></a></li>`,
-	} {
-		if !strings.Contains(nav, want) {
-			t.Errorf("дерево навигации не содержит %q:\n%s", want, nav)
+// assertNoDataOfPages fails when the body carries what only the model of a page knows, or what
+// stays in the service storages — the markup of the data is not among the checks: the script of
+// the document is the bundle, assertDocument counts it.
+func assertNoDataOfPages(t *testing.T, body string) {
+	t.Helper()
+	for _, unwanted := range []string{"#15", "#16", "#17", "#18", "Задача 15", "Задача 7", kmName, tpName,
+		"Активная веха", "Подключена, но не выдана", "/var/log/kilo-man/call-1.log", "ses_secret_1", "mark-1", "mark-2", password} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("документ содержит %q — данные страниц приходят моделями", unwanted)
 		}
-	}
-	// Вложенные списки: список проектов, у каждого проекта и у «Без проекта» — свой список
-	// подпунктов, и список с последним пунктом — «Настройки» программы. У «Без проекта» один
-	// подпункт, настроек у него нет.
-	if got := strings.Count(nav, "<ul>"); got != 5 || strings.Count(nav, "</ul>") != 5 || strings.Count(nav, "<li") != 9 {
-		t.Errorf("в дереве списков %d и пунктов %d; want пять списков и девять пунктов:\n%s", got, strings.Count(nav, "<li"), nav)
-	}
-	if !strings.HasSuffix(nav, `</ul>`+"\n"+`<ul>`+"\n"+`<li><a href="/settings">Настройки</a></li>`+"\n</ul>"+"\n") {
-		t.Errorf("дерево не заканчивается пунктом «Настройки» программы:\n%s", nav)
-	}
-	for _, unwanted := range []string{"Стадии", "Вехи", "/?stage=", "/?milestone=", `<a href="/projects/` + kmName + `"`,
-		`<a href="/projects/` + tpName + `"`, `<a href="/tasks/settings">`} {
-		if strings.Contains(nav, unwanted) {
-			t.Errorf("дерево навигации содержит %q", unwanted)
-		}
-	}
-
-	list := get(handler, kmTasks, owner, password).Body.String() + get(handler, looseTasks, owner, password).Body.String()
-	kmID, looseID := linked(t, list, "#7 "+km7Title), linked(t, list, "#7 "+loose7Title)
-	for _, tc := range []struct {
-		target string
-		open   string
-		count  string
-	}{
-		{target: tpTasks, open: tpTasks, count: "5"},
-		{target: tpTasks + "?milestone=M1&stage=queue&sort=number", open: tpTasks, count: "5"},
-		{target: "/tasks/1", open: tpTasks, count: "5"},
-		{target: kmTasks, open: kmTasks, count: "1"},
-		{target: kmTasks + "?sort=number", open: kmTasks, count: "1"},
-		{target: "/tasks/" + strconv.FormatInt(kmID, 10), open: kmTasks, count: "1"},
-		{target: looseTasks, open: looseTasks, count: "1"},
-		{target: looseTasks + "?stage=queue", open: looseTasks, count: "1"},
-		{target: "/tasks/" + strconv.FormatInt(looseID, 10), open: looseTasks, count: "1"},
-	} {
-		page := get(handler, tc.target, owner, password).Body.String()
-		active, hasCount, count := navItem(t, page, tc.open)
-		if !active || !hasCount || count != tc.count {
-			t.Errorf("пункт %s на %s: открыт %v, счётчик %q (есть %v); want открыт со счётчиком %s", tc.open, tc.target,
-				active, count, hasCount, tc.count)
-		}
-		if got := opened(t, page); got != 1 {
-			t.Errorf("открытых пунктов навигации на %s = %d; want один", tc.target, got)
-		}
-	}
-
-	// Название программы ушло из панели навигации в верхнее меню своей записи: на базе одного
-	// проекта в навигации нет строки «kilo-man».
-	single, _ := panelFixture(t)
-	nav = between(t, get(single, tpTasks, owner, password).Body.String(), `<nav aria-label="Навигация">`, `</nav>`)
-	if strings.Contains(nav, "kilo-man") || strings.Contains(nav, "Без проекта") {
-		t.Errorf("навигация на базе одного проекта содержит название программы или «Без проекта»:\n%s", nav)
-	}
-}
-
-// markedItems returns the addresses of the items of the tree marked as the open page, in the
-// order of the tree.
-func markedItems(nav navigation) []string {
-	var opened []string
-	for _, project := range nav.Projects {
-		for _, item := range []Item{project.Tasks, project.Settings} {
-			if item.Active {
-				opened = append(opened, item.URL)
-			}
-		}
-	}
-	if nav.Loose != nil && nav.Loose.Tasks.Active {
-		opened = append(opened, nav.Loose.Tasks.URL)
-	}
-	if nav.Settings.Active {
-		opened = append(opened, nav.Settings.URL)
-	}
-	return opened
-}
-
-// TestNavigationMarksTheItemOfTheOpenPageByItsAddress covers the open item of the tree by the
-// address of the open page, for every item of the tree — the pages of the tasks and the cards
-// are checked through the handler by TestNavigationIsTheTreeOfTheProjectsAndCountsTheirTasks;
-// the pages of the settings and of the new project are served by their own records, so their
-// marking is checked on the tree itself. Exactly one item is marked on a page of the tree —
-// «Задачи» of its set, «Настройки» of its project or «Настройки» of the program —; a page
-// outside the tree, as /projects/new, marks none.
-func TestNavigationMarksTheItemOfTheOpenPageByItsAddress(t *testing.T) {
-	tree := Tree{Projects: []Project{{Name: kmName, RepoID: "R2", Tasks: 1}, {Name: tpName, RepoID: "R", Tasks: 5}}, Loose: 1}
-	for _, tc := range []struct {
-		open   string
-		marked []string
-	}{
-		{open: "/settings", marked: []string{"/settings"}},
-		{open: "/projects/example/tp/settings", marked: []string{"/projects/example/tp/settings"}},
-		{open: "/projects/MinistrBob/kilo-man/settings", marked: []string{"/projects/MinistrBob/kilo-man/settings"}},
-		{open: tpTasks, marked: []string{tpTasks}},
-		{open: kmTasks, marked: []string{kmTasks}},
-		{open: looseTasks, marked: []string{looseTasks}},
-		{open: "/projects/new", marked: nil},
-		{open: "", marked: nil},
-	} {
-		if got := markedItems(navigationOf(tree, tc.open)); !reflect.DeepEqual(got, tc.marked) {
-			t.Errorf("navigationOf(open %q) отметил %q; want %q", tc.open, got, tc.marked)
-		}
-	}
-	// Без задач без проекта пункта «Без проекта» в дереве нет — и отметить его нельзя.
-	without := navigationOf(Tree{Projects: tree.Projects}, looseTasks)
-	if without.Loose != nil {
-		t.Errorf("без задач без проекта дерево содержит пункт %+v; want пункта нет", without.Loose)
-	}
-	if got := markedItems(without); got != nil {
-		t.Errorf("без задач без проекта на %s отмечены %q; want ни одного", looseTasks, got)
 	}
 }
 
 // TestTheTasksWithoutAProjectReadTheFiltersAndTheOrder covers the parameters of the address of
 // the tasks without a project on the installation of the mode M1: every task is without a
 // project, the filters by the milestone and by the stage and the order by the number work there
-// as on the address of a project, and the links of the page stand on /tasks.
+// as on the address of a project — in the model the application draws the page by; the page at
+// the same address is the document.
 func TestTheTasksWithoutAProjectReadTheFiltersAndTheOrder(t *testing.T) {
 	handler, _ := looseFixture(t)
 	for _, tc := range []struct {
 		target string
 		want   []int
 	}{
-		{target: looseTasks, want: []int{18, 17, 16, 15}},
-		{target: looseTasks + "?sort=number", want: []int{15, 16, 17, 18}},
-		{target: looseTasks + "?milestone=M1", want: []int{16, 15}},
-		{target: looseTasks + "?stage=queue", want: []int{18}},
-		{target: looseTasks + "?milestone=M1&stage=queue&sort=number", want: nil},
+		{target: looseTasks + "/state.json", want: []int{18, 17, 16, 15}},
+		{target: looseTasks + "/state.json?sort=number", want: []int{15, 16, 17, 18}},
+		{target: looseTasks + "/state.json?milestone=M1", want: []int{16, 15}},
+		{target: looseTasks + "/state.json?stage=queue", want: []int{18}},
+		{target: looseTasks + "/state.json?milestone=M1&stage=queue&sort=number", want: nil},
 	} {
 		page := get(handler, tc.target, owner, password)
-		if page.Code != http.StatusOK {
-			t.Errorf("GET %s = %d; want 200", tc.target, page.Code)
+		var overview Overview
+		if page.Code != http.StatusOK || json.Unmarshal(page.Body.Bytes(), &overview) != nil {
+			t.Errorf("GET %s = %d, %s; want 200 с моделью", tc.target, page.Code, page.Body.String())
 			continue
 		}
-		if rows := listed(t, page.Body.String()); !reflect.DeepEqual(rows, tc.want) {
-			t.Errorf("GET %s: строки задач %v; want %v", tc.target, rows, tc.want)
+		if rows := issueNumbers(overview.Tasks); !reflect.DeepEqual(rows, tc.want) {
+			t.Errorf("GET %s: задачи %v; want %v", tc.target, rows, tc.want)
 		}
-	}
-	page := get(handler, looseTasks+"?milestone=M1&sort=number", owner, password).Body.String()
-	for _, want := range []string{`<a href="` + looseTasks + `?milestone=M1">Сначала новые</a>`,
-		`href="` + looseTasks + `?sort=number">Все вехи</a>`,
-		`href="` + looseTasks + `?milestone=M1&amp;sort=number" class="active">Все стадии</a>`} {
-		if !strings.Contains(page, want) {
-			t.Errorf("GET %s?milestone=M1&sort=number не содержит %q", looseTasks, want)
-		}
+		assertDocument(t, get(handler, looseTasks+strings.TrimPrefix(tc.target, looseTasks+"/state.json"), owner, password))
 	}
 }
 
 // TestTheTasksWithoutAProjectWhenThereAreNone covers the address of the tasks without a project
-// when there are none: the page answers 200 with an empty list, and the tree has no item «Без
-// проекта» to mark — the record 006 stands the item only while there are such tasks —, so no
-// item is marked there.
+// when there are none: the page answers the document and the model an empty list — the empty
+// state is the application's (Tasks.test.ts of ui/) —, and the tree has no item «Без проекта»:
+// the record 006 stands the item only while there are such tasks (NavTree.test.ts).
 func TestTheTasksWithoutAProjectWhenThereAreNone(t *testing.T) {
 	handler, _ := panelFixture(t)
-	page := get(handler, looseTasks, owner, password)
-	body := page.Body.String()
-	if page.Code != http.StatusOK || !strings.Contains(body, "<h1>Задачи без проекта</h1>") ||
-		!strings.Contains(body, "По фильтру задач нет.") || strings.Contains(body, `<a href="/tasks/`) {
-		t.Errorf("GET %s без задач без проекта = %d; want 200 с пустым списком:\n%s", looseTasks, page.Code, body)
+	assertDocument(t, get(handler, looseTasks, owner, password))
+	state := get(handler, looseTasks+"/state.json", owner, password)
+	var overview Overview
+	if state.Code != http.StatusOK || json.Unmarshal(state.Body.Bytes(), &overview) != nil || len(overview.Tasks) != 0 ||
+		overview.Nav.Tasks != 0 {
+		t.Errorf("GET %s/state.json без задач без проекта = %d, %s; want пустой список", looseTasks, state.Code, state.Body.String())
 	}
-	if nav := between(t, body, `<nav aria-label="Навигация">`, `</nav>`); strings.Contains(nav, "Без проекта") ||
-		!strings.Contains(nav, `<a href="`+tpTasks+`">Задачи<span class="count">4</span></a>`) {
-		t.Errorf("дерево без задач без проекта содержит «Без проекта» или не считает задачи проекта:\n%s", nav)
-	}
-	if got := opened(t, body); got != 0 {
-		t.Errorf("открытых пунктов навигации на %s без задач без проекта = %d; want ни одного", looseTasks, got)
+	tree := get(handler, "/api/tree.json", owner, password)
+	var shown Tree
+	if tree.Code != http.StatusOK || json.Unmarshal(tree.Body.Bytes(), &shown) != nil || shown.Loose != 0 ||
+		len(shown.Projects) != 1 {
+		t.Errorf("GET /api/tree.json без задач без проекта = %d, %s; want дерево без «Без проекта»", tree.Code, tree.Body.String())
 	}
 }
 
-func TestCardPageShowsTheTaskWithItsHistory(t *testing.T) {
+// TestCardPageIsTheDocumentAndItsModelCarriesTheTask covers the address of the card: the page
+// is the document, and the model at its address carries the card the application draws — the
+// title, the stage with the mark of the last known, the checks, the history and the calls
+// (TaskCard.test.ts of ui/) —: of the task that waits for the checks of its pull request, of
+// the task after the merge and of the task that holds no attempt; no secret reaches the owner.
+func TestCardPageIsTheDocumentAndItsModelCarriesTheTask(t *testing.T) {
 	handler, _ := panelFixture(t)
-	got := get(handler, "/tasks/1", owner, password)
-	body := got.Body.String()
-	if got.Code != http.StatusOK || !strings.HasPrefix(got.Header().Get("Content-Type"), "text/html") {
-		t.Fatalf("GET /tasks/1 = %d; want 200 text/html:\n%s", got.Code, body)
+	for _, target := range []string{"/tasks/1", "/tasks/2", "/tasks/4"} {
+		assertDocument(t, get(handler, target, owner, password))
 	}
-	for _, want := range []string{
-		`<nav aria-label="Хлебные крошки">`, `<a href="` + tpTasks + `">example/tp</a> › <span class="current">#15 Задача 15`,
-		"Задача #15: Задача 15 &lt;script&gt;alert(1)&lt;/script&gt;",
-		`href="https://github.com/example/tp/issues/15"`,
-		"Идёт сверка с GitHub", "Ожидание CI в PR", "последняя известная", "последний известный",
-		"новый цикл проверок: HEAD " + head + " &lt;script&gt;alert(1)&lt;/script&gt;", head,
-		`href="https://github.com/example/tp/pull/35"`, "#35 в GitHub",
-		"https://github.com/example/tp/commit/" + head + "/checks", jobURL, "проверки коммита в GitHub",
-		"(прерывание)", "(продолжение)", "вызов доработки 1 developer прерван перезапуском КМ",
-		"остановлен", "работает",
-	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("карточка не содержит %q:\n%s", want, body)
-		}
-	}
-	assertNoSecrets(t, body)
-	if strings.Contains(body, "← Все задачи") {
-		t.Errorf("карточка содержит прежнюю ссылку «← Все задачи» вместо крошек")
-	}
-	if seconds := refresh.FindStringSubmatch(body); seconds == nil {
-		t.Errorf("в карточке нет автообновления")
-	} else if interval, _ := strconv.Atoi(seconds[1]); interval <= 0 || interval > 30 {
-		t.Errorf("автообновление карточки через %d с; want не реже чем через 30 с", interval)
-	}
-
-	merged := get(handler, "/tasks/2", owner, password).Body.String()
-	for _, want := range []string{
-		"Задача #16: Задача 16", "Ожидание CI в целевой ветке", "Ожидание CI в целевой ветке develop:",
-		mergeSHA, "коммит, попавший в develop", "https://github.com/example/tp/commit/" + mergeSHA + "/checks",
-	} {
-		if !strings.Contains(merged, want) {
-			t.Errorf("карточка после мержа не содержит %q:\n%s", want, merged)
-		}
-	}
-
-	connected := get(handler, "/tasks/4", owner, password).Body.String()
-	for _, want := range []string{"Задача #18: Подключена, но не выдана", "Очередь", "Записей истории ещё нет."} {
-		if !strings.Contains(connected, want) {
-			t.Errorf("карточка задачи без попытки не содержит %q:\n%s", want, connected)
-		}
-	}
-
-	if got := get(handler, "/tasks/2/state.json", owner, password); got.Code != http.StatusOK {
-		t.Errorf("GET /tasks/2/state.json = %d; want 200", got.Code)
-	} else {
-		var card Card
-		if err := json.Unmarshal(got.Body.Bytes(), &card); err != nil {
-			t.Fatalf("state.json карточки не читается: %v", err)
-		}
-		if card.MergeSHA != mergeSHA || card.Stage != store.StageTargetCI || len(card.Events) != 1 ||
-			card.Pull == nil || card.Pull.Number != 36 {
-			t.Errorf("карточка JSON = %+v; want ожидание CI в целевой ветке на коммите мержа", card)
+	card := func(target string) Card {
+		t.Helper()
+		got := get(handler, target, owner, password)
+		var shown Card
+		if got.Code != http.StatusOK || json.Unmarshal(got.Body.Bytes(), &shown) != nil {
+			t.Fatalf("GET %s = %d, %s; want 200 с моделью карточки", target, got.Code, got.Body.String())
 		}
 		assertNoSecrets(t, got.Body.String())
+		return shown
+	}
+	waiting := card("/tasks/1/state.json")
+	if waiting.Number != 15 || waiting.Title != title15 || waiting.Stage != store.StageWaitingPRCI || waiting.Reason != wait15 ||
+		waiting.SHA != head || !waiting.Sync.LastKnown || waiting.Pull == nil || waiting.Pull.Number != 35 ||
+		len(waiting.Checks) != 1 || waiting.Checks[0].ChecksURL != "https://github.com/example/tp/commit/"+head+"/checks" ||
+		len(waiting.Events) != 3 || waiting.Events[0].Kind != store.EventInterrupt || waiting.Events[1].Kind != store.EventResume ||
+		len(waiting.Calls) != 2 {
+		t.Errorf("карточка JSON = %+v; want ожидание CI в PR с историей прерывания и продолжения и двумя вызовами", waiting)
+	}
+	merged := card("/tasks/2/state.json")
+	if merged.MergeSHA != mergeSHA || merged.Stage != store.StageTargetCI || merged.BaseBranch != "develop" ||
+		len(merged.Events) != 1 || merged.Pull == nil || merged.Pull.Number != 36 || len(merged.Checks) != 1 ||
+		merged.Checks[0].Event != "push" {
+		t.Errorf("карточка JSON после мержа = %+v; want ожидание CI в целевой ветке на коммите мержа", merged)
+	}
+	connected := card("/tasks/4/state.json")
+	if connected.Number != 18 || connected.Stage != "" || connected.Pull != nil || len(connected.Events) != 0 ||
+		len(connected.Checks) != 0 || len(connected.Calls) != 0 || connected.Question != nil {
+		t.Errorf("карточка JSON задачи без попытки = %+v; want очередь без PR, истории, CI и вызовов", connected)
 	}
 }
 
+// TestUnknownTaskIsNotFoundAndAbsentStorageIsUnavailable covers a task that does not exist and
+// a storage that cannot be opened: 404 and 503 with the texts — at the addresses of the pages
+// as at the addresses of the models, without the document —, on every page; the stub of the new
+// project reads the tree too.
 func TestUnknownTaskIsNotFoundAndAbsentStorageIsUnavailable(t *testing.T) {
 	handler, path := panelFixture(t)
-	for _, target := range []string{"/tasks/999", "/tasks/x", "/tasks/999/state.json", "/nowhere"} {
+	for _, target := range []string{"/tasks/999", "/tasks/999/state.json"} {
+		assertText(t, get(handler, target, owner, password), http.StatusNotFound, "Задача отсутствует")
+	}
+	for _, target := range []string{"/tasks/x", "/nowhere"} {
 		if got := get(handler, target, owner, password); got.Code != http.StatusNotFound {
 			t.Errorf("GET %s = %d, %q; want 404", target, got.Code, got.Body.String())
 		}
@@ -1039,46 +770,34 @@ func TestUnknownTaskIsNotFoundAndAbsentStorageIsUnavailable(t *testing.T) {
 	}
 }
 
-// TestCardPageShowsTheQuestionAndTheDiscussionLink covers the card of the task that waits for
-// the decision of the owner: the page shows the question, the possible decisions and the link
-// to the discussion with the line the owner answers by, and the model of the card carries the
-// same. The card of a task that waits for no decision has no question.
-func TestCardPageShowsTheQuestionAndTheDiscussionLink(t *testing.T) {
+// TestTheCardCarriesTheQuestionAndTheDiscussionLink covers the model of the card of the task
+// that waits for the decision of the owner — the page is the document, the application draws
+// the question, the possible decisions, the link to the discussion and the line the owner
+// answers by (TaskCard.test.ts of ui/) —: the model carries the question with its options and
+// the link to the discussion, and the source of the decision with the same link; the model of a
+// task that waits for no decision has no question.
+func TestTheCardCarriesTheQuestionAndTheDiscussionLink(t *testing.T) {
 	st, path := waitingStore(t)
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
 	}
 	handler := panelOver(t, path)
-	got := get(handler, "/tasks/3", owner, password)
-	body := got.Body.String()
-	if got.Code != http.StatusOK {
-		t.Fatalf("GET /tasks/3 = %d; want 200:\n%s", got.Code, body)
-	}
-	escape := func(text string) string {
-		return strings.ReplaceAll(strings.ReplaceAll(text, "<", "&lt;"), ">", "&gt;")
-	}
-	for _, want := range []string{
-		"Задача #17: Задача 17", "Ожидание решения владельца", "Вопрос владельцу", "#1 (exception)",
-		escape(wait17), escape(question17), "<code>approve</code> — Продолжить;", "<code>reject</code> — Прекратить;",
-		head, `<a href="https://github.com/example/tp/issues/17" target="_blank" rel="noopener noreferrer">ответить в обсуждении GitHub</a>`,
-		"<code>kilo-man decision: 1 approve &lt;версия объекта&gt;</code>",
-	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("карточка не содержит %q:\n%s", want, body)
-		}
-	}
-	assertNoSecrets(t, body)
-	if plain := get(handler, "/tasks/1", owner, password).Body.String(); strings.Contains(plain, "Вопрос владельцу") {
-		t.Errorf("карточка задачи без ожидания содержит вопрос:\n%s", plain)
-	}
+	assertDocument(t, get(handler, "/tasks/3", owner, password))
 	state := get(handler, "/tasks/3/state.json", owner, password)
 	var card Card
 	if state.Code != http.StatusOK || json.Unmarshal(state.Body.Bytes(), &card) != nil || card.Question == nil ||
-		card.Question.Question != question17 || card.Question.Discussion != "https://github.com/example/tp/issues/17" ||
-		len(card.Question.Options) != 2 {
-		t.Errorf("state.json карточки = %s; want вопрос со ссылкой на обсуждение и двумя решениями", state.Body.String())
+		card.Question.Kind != "exception" || card.Question.Reason != wait17 || card.Question.Question != question17 ||
+		card.Question.Discussion != "https://github.com/example/tp/issues/17" || card.Question.Version != head ||
+		len(card.Question.Options) != 2 || card.Question.Options[0].Action != "approve" ||
+		card.Question.Options[1].Title != "Прекратить" || card.Resolution == nil ||
+		card.Resolution.Link != "https://github.com/example/tp/issues/17" {
+		t.Errorf("state.json карточки = %s; want вопрос с двумя решениями и ссылкой на обсуждение", state.Body.String())
 	}
 	assertNoSecrets(t, state.Body.String())
+	if plain := get(handler, "/tasks/1/state.json", owner, password); json.Unmarshal(plain.Body.Bytes(), &card) != nil ||
+		card.Question != nil {
+		t.Errorf("state.json карточки задачи без ожидания несёт вопрос: %s", plain.Body.String())
+	}
 }
 
 // A database of the former schema is answered with 503 and the cause — not with a page of
@@ -1091,20 +810,28 @@ func TestFormerSchemaAnswers503WithTheCause(t *testing.T) {
 		body := got.Body.String()
 		if got.Code != http.StatusServiceUnavailable || !strings.Contains(body, "прежней схемой") ||
 			!strings.Contains(body, "attempts.merge_sha") || !strings.Contains(body, "запустите координатор") ||
-			strings.Contains(body, "<!DOCTYPE") || strings.Contains(body, "Задача 15") {
+			strings.Contains(body, "<!DOCTYPE") {
 			t.Errorf("GET %s прежней схемы = %d, %q; want 503 с причиной и указанием на координатора", target, got.Code, body)
 		}
 	}
 
-	// Координатор открывает базу: схема дополняется, следующий запрос отвечает страницей.
+	// Координатор открывает базу: схема дополняется, следующий запрос отвечает документом и моделью.
 	coordinator, err := store.Open(path)
 	if err != nil {
 		t.Fatalf("store.Open() прежней базы error = %v", err)
 	}
 	coordinator.Close()
-	if got := get(handler, tpTasks, owner, password); got.Code != http.StatusOK ||
-		!strings.Contains(got.Body.String(), "#15 Задача 15") {
-		t.Errorf("GET %s после миграции = %d; want 200 с задачами:\n%s", tpTasks, got.Code, got.Body.String())
+	assertDocument(t, get(handler, tpTasks, owner, password))
+	assertModelOfTasks(t, handler, tpState, 4)
+}
+
+// assertModelOfTasks checks that the address answers the model of the overview with number tasks.
+func assertModelOfTasks(t *testing.T, handler http.Handler, target string, number int) {
+	t.Helper()
+	var overview Overview
+	got := get(handler, target, owner, password)
+	if got.Code != http.StatusOK || json.Unmarshal(got.Body.Bytes(), &overview) != nil || len(overview.Tasks) != number {
+		t.Errorf("GET %s = %d, %s; want 200 с моделью из %d задач", target, got.Code, got.Body.String(), number)
 	}
 }
 
@@ -1132,9 +859,8 @@ func TestStorageThatAppearsLaterIsReadOnTheNextRequest(t *testing.T) {
 	if moved.Code != http.StatusPermanentRedirect || moved.Header().Get("Location") != tpTasks {
 		t.Errorf("GET / после создания базы = %d, Location %q; want 308 на %s", moved.Code, moved.Header().Get("Location"), tpTasks)
 	}
-	if got = get(handler, tpTasks, owner, password); got.Code != http.StatusOK || !strings.Contains(got.Body.String(), "#15 Задача 15") {
-		t.Errorf("GET %s после создания базы = %d; want 200 с задачами:\n%s", tpTasks, got.Code, got.Body.String())
-	}
+	assertDocument(t, get(handler, tpTasks, owner, password))
+	assertModelOfTasks(t, handler, tpState, 4)
 }
 
 // between returns the part of the body from the first start to the end after it; the test
@@ -1162,266 +888,36 @@ func firstLine(text string) string {
 	return text
 }
 
-// navItem returns the item of the navigation leading to the address of the page: whether it is
-// marked as the open page, and the counter it shows — hasCount is false when it shows none.
-func navItem(t *testing.T, body, href string) (active, hasCount bool, count string) {
-	t.Helper()
-	nav := between(t, body, `<nav aria-label="Навигация">`, `</nav>`)
-	found := regexp.MustCompile(`<a href="` + regexp.QuoteMeta(href) + `"([^>]*)>(.*?)</a>`).FindStringSubmatch(nav)
-	if found == nil {
-		t.Fatalf("навигация не содержит пункт с адресом %s:\n%s", href, nav)
-	}
-	active = strings.Contains(found[1], `aria-current="page"`)
-	if shown := regexp.MustCompile(`<span class="count">(\d+)</span>`).FindStringSubmatch(found[2]); shown != nil {
-		hasCount, count = true, shown[1]
-	}
-	return active, hasCount, count
-}
-
-// opened counts the items of the navigation marked as the open page.
-func opened(t *testing.T, body string) int {
-	t.Helper()
-	return strings.Count(between(t, body, `<nav aria-label="Навигация">`, `</nav>`), `aria-current="page"`)
-}
-
-// TestPagesAreBuiltByOneLayout covers the layout: every page — the list of a project, the list
-// of the tasks without a project and the card — is built by one layout with the top menu, the
-// tree of the navigation and the working area; the page sets only the content of the working
-// area. The tree begins with the caption «Проекты», the name of the program is not in the panel
-// — it stands in the top menu, covered by its own test —; the titles of the pages stay. The
-// pages of tasks are the root of the panel: they begin with their heading and have no
-// breadcrumbs. There is no form of the exit and no word «Выйти»: the entry stays the dialogue
-// of the browser.
-func TestPagesAreBuiltByOneLayout(t *testing.T) {
-	handler, _ := panelFixture(t)
-	for _, tc := range []struct{ target, title, heading string }{
-		{tpTasks, "<title>kilo-man — задачи — example/tp</title>", "<h1>Задачи — example/tp</h1>"},
-		{"/tasks/1", "<title>kilo-man — задача #15</title>", ""},
-	} {
-		body := get(handler, tc.target, owner, password).Body.String()
-		if !strings.Contains(body, tc.title) {
-			t.Errorf("GET %s не содержит %q", tc.target, tc.title)
-		}
-		if !strings.Contains(body, `<link rel="stylesheet" href="/assets/panel.css">`) {
-			t.Errorf("GET %s не связывает таблицу стилей", tc.target)
-		}
-		for _, unwanted := range []string{"<form", "Выйти"} {
-			if strings.Contains(body, unwanted) {
-				t.Errorf("GET %s содержит %q; want без формы выхода и слова «Выйти»", tc.target, unwanted)
-			}
-		}
-		nav := between(t, body, `<nav aria-label="Навигация">`, `</nav>`)
-		if line := firstLine(nav); !strings.Contains(line, "Проекты") || strings.Contains(line, "<li") || strings.Contains(line, "kilo-man") {
-			t.Errorf("GET %s: первая строка навигации %q; want подпись «Проекты» над пунктами, без названия программы", tc.target, line)
-		}
-		work := between(t, body, "<main>", "</main>")
-		if navAt, mainAt := strings.Index(body, `<nav aria-label="Навигация">`), strings.Index(body, "<main>"); navAt < 0 || mainAt < 0 || navAt > mainAt {
-			t.Errorf("GET %s: навигация не идёт перед рабочей областью", tc.target)
-		}
-		switch tc.target {
-		case tpTasks:
-			if line := firstLine(work); line != tc.heading {
-				t.Errorf("GET %s: первая строка рабочей области %q; want %s", tc.target, line, tc.heading)
-			}
-			if strings.Contains(work, "kilo-man") {
-				t.Errorf("GET %s: рабочая область повторяет название программы", tc.target)
-			}
-			if strings.Contains(body, `aria-label="Хлебные крошки"`) {
-				t.Errorf("GET %s содержит хлебные крошки; want без них на корне панели", tc.target)
-			}
-		case "/tasks/1":
-			if line := firstLine(work); !strings.HasPrefix(line, "<nav") || !strings.Contains(line, `aria-label="Хлебные крошки"`) {
-				t.Errorf("GET %s: первая строка рабочей области %q; want хлебные крошки", tc.target, line)
-			}
-		}
-	}
-	// Страница задач без проекта — тоже корневая, со своим заголовком и названием в <title>.
-	loose, _ := looseFixture(t)
-	body := get(loose, looseTasks, owner, password).Body.String()
-	work := between(t, body, "<main>", "</main>")
-	if !strings.Contains(body, "<title>kilo-man — задачи без проекта</title>") || firstLine(work) != "<h1>Задачи без проекта</h1>" ||
-		strings.Contains(body, `aria-label="Хлебные крошки"`) {
-		t.Errorf("GET /tasks: заголовок или крошки не те; want корневая страница «Задачи без проекта»:\n%s", body)
-	}
-}
-
-// TestTheTopMenuIsTheFirstElementOfTheBodyOnEveryPage covers the top menu on every page of the
-// panel: <header> is the first element of the body and stands before the navigation panel and
-// the working area; on the left it holds the name of the program — the link to / —, after it
-// the menu «Проекты» — a details without JavaScript with the one item «Добавить новый проект»,
-// the link to /projects/new —, and on the right the text «Login». The top menu is not the top
-// bar of the record of the entry: it holds no breadcrumbs.
-func TestTheTopMenuIsTheFirstElementOfTheBodyOnEveryPage(t *testing.T) {
-	for _, fixture := range panelPages(t) {
-		t.Run(fixture.name, func(t *testing.T) {
-			got := get(panelOver(t, fixture.path), fixture.target, owner, password)
-			if got.Code != http.StatusOK {
-				t.Fatalf("GET %s = %d; want 200", fixture.target, got.Code)
-			}
-			assertTopMenu(t, got.Body.String())
-		})
-	}
-}
-
-// assertTopMenu checks the top menu of the page and returns it: <header> is the first element
-// of the body — only the line break stands between it and <body> — and the only one; it stands
-// before the navigation panel and the working area. From the left: the name of the program as
-// the link to /, the menu «Проекты» — a details whose submenu holds the one link «Добавить
-// новый проект» to /projects/new —, the text «Login» to the right of the menu. The two links
-// are the only ones of the menu, and it holds no breadcrumbs — neither the element, nor the
-// separator and the class of the last crumb.
-func assertTopMenu(t *testing.T, body string) string {
-	t.Helper()
-	if at := strings.Index(body, "<body>"); at < 0 || !strings.HasPrefix(body[at:], "<body>\n<header>") {
-		t.Errorf("тело страницы не начинается с <header>:\n%s", body)
-	}
-	if got := strings.Count(body, "<header"); got != 1 {
-		t.Errorf("элементов <header> на странице %d; want один", got)
-	}
-	top, nav, main := strings.Index(body, "<header>"), strings.Index(body, `<nav aria-label="Навигация">`), strings.Index(body, "<main>")
-	if top < 0 || nav < top || main < nav {
-		t.Errorf("<header>, навигация и рабочая область стоят на %d, %d и %d; want верхнее меню раньше навигации и рабочей области",
-			top, nav, main)
-	}
-	menu := between(t, body, "<header>", "</header>")
-	name, details, login := strings.Index(menu, `<a href="/">kilo-man</a>`), strings.Index(menu, "<details>"), strings.Index(menu, "Login")
-	if name < 0 || details < name || login < details {
-		t.Errorf("название программы, меню «Проекты» и «Login» стоят на %d, %d и %d; want слева название, за ним меню, справа «Login»:\n%s",
-			name, details, login, menu)
-	}
-	if item := between(t, menu, "<details>", "</details>"); !strings.Contains(item, "<summary>Проекты</summary>") ||
-		!strings.Contains(item, `<a href="/projects/new">Добавить новый проект</a>`) {
-		t.Errorf("подменю «Проекты» не содержит summary и ссылку «Добавить новый проект» на /projects/new:\n%s", item)
-	}
-	if got := strings.Count(menu, "<a "); got != 2 {
-		t.Errorf("ссылок в верхнем меню %d; want две — название программы и «Добавить новый проект»:\n%s", got, menu)
-	}
-	for _, unwanted := range []string{`aria-label="Хлебные крошки"`, "›", `class="current"`} {
-		if strings.Contains(menu, unwanted) {
-			t.Errorf("верхнее меню содержит %q; want без хлебных крошек:\n%s", unwanted, menu)
-		}
-	}
-	return menu
-}
-
 // TestTheNewProjectIsAStubThatNamesTheConnectCommand covers the address of the item «Добавить
-// новый проект» of the top menu: the page is the stub in the layout — behind the credentials,
-// as every route —, it says that the panel creates no project yet and names the command
-// connect and the record that brings the creation, M4-08; it holds no form of the creation.
-// The page stands in the layout with the tree of the registered projects and is outside the
-// tree: no item is marked on it, whatever projects are registered, and it has no breadcrumbs —
-// like the page that says no project is registered.
+// новый проект» of the top menu: the page is the document — behind the credentials, as every
+// route —; the application draws the stub that says the panel creates no project yet and names
+// the command connect and the record that brings the creation, M4-08, with the tree of the
+// registered projects and no item of it marked — the page stands outside the tree
+// (NewProject.test.ts and NavTree.test.ts of ui/). The document holds no form of the creation.
 func TestTheNewProjectIsAStubThatNamesTheConnectCommand(t *testing.T) {
 	handler, _ := projectsFixture(t)
-	got := get(handler, newProjectAddress, owner, password)
-	body := got.Body.String()
-	if got.Code != http.StatusOK || !strings.HasPrefix(got.Header().Get("Content-Type"), "text/html") {
-		t.Fatalf("GET %s = %d, %q; want 200 text/html:\n%s", newProjectAddress, got.Code, got.Header().Get("Content-Type"), body)
-	}
-	for _, want := range []string{
-		"<title>kilo-man — добавление проекта</title>", `<link rel="stylesheet" href="/assets/panel.css">`,
-		"<h1>Добавление проекта</h1>",
-		"Создание проекта в панели пока не реализовано. Чтобы подключить ТП, подготовьте файл политики и выполните команду " +
-			"<code>kilo-man connect --db … --policy …</code> — порядок в docs/deploy.md. Создание проекта в панели — задача M4-08.",
-	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("заглушка не содержит %q:\n%s", want, body)
-		}
-	}
-	assertTopMenu(t, body)
-	if line := firstLine(between(t, body, "<main>", "</main>")); line != "<h1>Добавление проекта</h1>" {
-		t.Errorf("первая строка рабочей области %q; want <h1>Добавление проекта</h1>", line)
-	}
-	if strings.Contains(body, `aria-label="Хлебные крошки"`) {
-		t.Errorf("заглушка содержит хлебные крошки; want корневая страница")
-	}
+	page := get(handler, newProjectAddress, owner, password)
+	assertDocument(t, page)
 	for _, unwanted := range []string{"<form", "<input", "<button"} {
-		if strings.Contains(body, unwanted) {
-			t.Errorf("заглушка содержит %q; want без формы создания — проект регистрирует команда connect", unwanted)
+		if strings.Contains(page.Body.String(), unwanted) {
+			t.Errorf("документ содержит %q; want без формы создания — проект регистрирует команда connect", unwanted)
 		}
 	}
-	// Дерево навигации — проекты фикстуры; страница вне дерева, отмеченного пункта нет.
-	tree := between(t, body, `<nav aria-label="Навигация">`, `</nav>`)
-	for _, want := range []string{kmName, tpName, "Без проекта"} {
-		if !strings.Contains(tree, want) {
-			t.Errorf("дерево навигации заглушки не содержит %q:\n%s", want, tree)
-		}
-	}
-	if marked := opened(t, body); marked != 0 {
-		t.Errorf("открытых пунктов навигации на заглушке %d; want ни одного", marked)
-	}
-	// Страница перезагружается, как остальные: дерево навигации на ней следует базе.
-	if seconds := refresh.FindStringSubmatch(body); seconds == nil {
-		t.Errorf("на заглушке нет автообновления:\n%s", body)
-	}
-	assertNoSecrets(t, body)
-}
-
-// TestCardPageShowsTheBreadcrumbsBeforeTheTask covers the breadcrumbs of the card: the first
-// line of the working area, before the heading of the task, with the link to the tasks of the
-// project of the task and the task as the last link — text; the former link «← Все задачи» is
-// gone.
-func TestCardPageShowsTheBreadcrumbsBeforeTheTask(t *testing.T) {
-	handler, _ := panelFixture(t)
-	body := get(handler, "/tasks/1", owner, password).Body.String()
-	work := between(t, body, "<main>", "</main>")
-	crumbs := between(t, body, `<nav aria-label="Хлебные крошки">`, `</nav>`)
-	if !strings.Contains(crumbs, `<a href="`+tpTasks+`">example/tp</a> › <span class="current">#15 Задача 15`) {
-		t.Errorf("крошки = %q; want «example/tp» ссылкой на задачи проекта и задача последним звеном-текстом", crumbs)
-	}
-	if heading := strings.Index(work, "<h1>"); heading < 0 || strings.Index(work, "Хлебные крошки") > heading {
-		t.Errorf("крошки идут после заголовка задачи; want первой строкой рабочей области")
-	}
-	if strings.Contains(body, "← Все задачи") {
-		t.Errorf("карточка содержит прежнюю ссылку «← Все задачи»")
+	// Дерево навигации — проекты фикстуры: приложение рисует его по модели.
+	tree := get(handler, "/api/tree.json", owner, password)
+	var shown Tree
+	if tree.Code != http.StatusOK || json.Unmarshal(tree.Body.Bytes(), &shown) != nil || len(shown.Projects) != 2 ||
+		shown.Loose != 1 || shown.Project != "" {
+		t.Errorf("GET /api/tree.json = %d, %s; want дерево двух проектов и задача без проекта, без проекта страницы",
+			tree.Code, tree.Body.String())
 	}
 }
 
-// TestCardPageShowsTheTableOfContentsOfItsSections covers the table of contents at the start
-// of the card: it lists only the sections the card has, by the fragments of the same page —
-// every fragment has its section and every section is in the table; the sections have no
-// addresses of their own.
-func TestCardPageShowsTheTableOfContentsOfItsSections(t *testing.T) {
-	handler, _ := panelFixture(t)
-	contents := func(body string) []string {
-		t.Helper()
-		var links []string
-		for _, link := range regexp.MustCompile(`href="([^"]+)"`).FindAllStringSubmatch(
-			between(t, body, `<nav aria-label="Оглавление">`, `</nav>`), -1) {
-			links = append(links, link[1])
-		}
-		return links
-	}
-	plain := get(handler, "/tasks/1", owner, password).Body.String()
-	if got := contents(plain); strings.Join(got, " ") != "#ci #calls #history" {
-		t.Errorf("оглавление карточки без вопроса = %q; want CI, запуски ролей и история", got)
-	}
-	st, path := waitingStore(t)
-	if err := st.Close(); err != nil {
-		t.Fatalf("Close() error = %v", err)
-	}
-	waiting := panelOver(t, path)
-	body := get(waiting, "/tasks/3", owner, password).Body.String()
-	if got := contents(body); strings.Join(got, " ") != "#question #resolution #ci #calls #history" {
-		t.Errorf("оглавление карточки с вопросом = %q; want пять разделов", got)
-	}
-	for _, target := range []string{plain, body} {
-		for _, fragment := range contents(target) {
-			if !strings.HasPrefix(fragment, "#") || !strings.Contains(target, `id="`+strings.TrimPrefix(fragment, "#")+`"`) {
-				t.Errorf("ссылка оглавления %q ведёт не в раздел той же страницы", fragment)
-			}
-		}
-		if sections, links := strings.Count(target, `<section id="`), len(contents(target)); sections != links {
-			t.Errorf("разделов %d, ссылок оглавления %d; want поровну", sections, links)
-		}
-	}
-}
-
-// TestStyleSheetIsServedByThePanelBehindTheCredentials covers the one style sheet of the pages:
-// it is answered by the panel with the headers of the pages and carries the states of the links
-// and the items of the navigation, the scale of the values and the rule for a narrow window;
-// another name under /assets is 404. The pages carry no style of their own, no external
-// resource and no script.
+// TestTheStyleSheetIsServedByThePanelBehindTheCredentials covers the one style sheet of the pages
+// of the settings (record 008-5): it is answered by the panel with the headers of the pages and
+// carries the states of the links and the items of the navigation, the scale of the values and
+// the rule for a narrow window; another name under /assets is 404. The document of the pages
+// carries no style of its own and no external resource; its one script is the bundle.
 func TestStyleSheetIsServedByThePanelBehindTheCredentials(t *testing.T) {
 	handler, _ := panelFixture(t)
 	got := get(handler, "/assets/panel.css", owner, password)
@@ -1446,10 +942,14 @@ func TestStyleSheetIsServedByThePanelBehindTheCredentials(t *testing.T) {
 	}
 	for _, target := range []string{tpTasks, "/tasks", "/tasks/1", "/projects/new"} {
 		body := get(handler, target, owner, password).Body.String()
-		for _, unwanted := range []string{"<style", "style=", "<script", "src=\"http", `url(`} {
+		for _, unwanted := range []string{"<style", "style=", "src=\"http", `url(`, "<script src=\"http"} {
 			if strings.Contains(body, unwanted) {
-				t.Errorf("GET %s содержит %q; want без своего стиля, внешних ресурсов и скриптов", target, unwanted)
+				t.Errorf("GET %s содержит %q; want без своего стиля, внешних ресурсов и чужих скриптов", target, unwanted)
 			}
+		}
+		// Единственный скрипт документа — бандл приложения, тот же на каждом адресе страниц.
+		if got := strings.Count(body, "<script"); got != 1 || !strings.Contains(body, `<script type="module" src="/assets/main.js"></script>`) {
+			t.Errorf("GET %s: скриптов %d; want один — бандл /assets/main.js", target, got)
 		}
 		for _, link := range regexp.MustCompile(`<link[^>]*href="([^"]+)"`).FindAllStringSubmatch(body, -1) {
 			if strings.HasPrefix(link[1], "http:") || strings.HasPrefix(link[1], "https:") {
@@ -1593,65 +1093,6 @@ func TestTheEmbeddedDocumentLoadsTheBundleAndNamesTheAddressesOfTheModels(t *tes
 	}
 }
 
-// mediaBlocks returns the bodies of the blocks @media of the style sheet — from the brace that
-// opens the block to the one that closes it.
-func mediaBlocks(css string) []string {
-	var bodies []string
-	for at := 0; ; {
-		open := strings.Index(css[at:], "@media")
-		if open < 0 {
-			return bodies
-		}
-		from := strings.Index(css[at+open:], "{")
-		if from < 0 {
-			return bodies
-		}
-		from += at + open
-		depth := 0
-		for i := from; i < len(css); i++ {
-			switch css[i] {
-			case '{':
-				depth++
-			case '}':
-				depth--
-				if depth == 0 {
-					bodies = append(bodies, css[from+1:i])
-					at = i + 1
-				}
-			}
-			if depth == 0 {
-				break
-			}
-		}
-		if depth > 0 {
-			return bodies
-		}
-	}
-}
-
-// TestTheStyleSheetLaysOutTheTopMenu covers the style sheet of the top menu: the rules of the
-// menu, of its submenu and of the hint of «Login», shown on hover and on focus; the rule
-// @media for <header> — from 360 CSS-pixels the menu needs no horizontal scrolling and the
-// submenu opens downwards. The view itself is taken by the owner on the stand.
-func TestTheStyleSheetLaysOutTheTopMenu(t *testing.T) {
-	css := string(styleSheet)
-	// Правило @media для <header>: селектор header стоит в теле блока, открывающегося @media.
-	rule := false
-	for _, block := range mediaBlocks(css) {
-		if strings.Contains(block, "header") {
-			rule = true
-		}
-	}
-	if !rule {
-		t.Errorf("в таблице стилей нет правила @media для <header>:\n%s", css)
-	}
-	for _, want := range []string{"header {", "header details ul", ".login:hover .hint", ".login:focus .hint"} {
-		if !strings.Contains(css, want) {
-			t.Errorf("таблица стилей не содержит %q — правило верхнего меню", want)
-		}
-	}
-}
-
 // TestEveryAnswerCarriesTheContentSecurityPolicy covers the header of the policy on every answer
 // — the pages, the data, the style sheet, the bundle and the errors, with the credentials and
 // without them: the style, the script and the connections of the panel come from the panel
@@ -1747,8 +1188,9 @@ func TestTreeJSONCarriesTheTreeOfTheNavigation(t *testing.T) {
 		})
 	}
 
-	// То же дерево, из которого страницы строят навигацию: проекты по именам в том же порядке и
-	// с теми же счётчиками, задачи без проекта — их числом; проект страницы не назван.
+	// То же дерево, из которого приложение строит навигацию (NavTree.test.ts of ui/): проекты по
+	// именам в том же порядке и с теми же счётчиками, задачи без проекта — их числом; проект
+	// страницы не назван.
 	handler, path := projectsFixture(t)
 	tree, err := readerOf(path).Tree(context.Background())
 	if err != nil {
@@ -1756,18 +1198,8 @@ func TestTreeJSONCarriesTheTreeOfTheNavigation(t *testing.T) {
 	}
 	var model Tree
 	if got := get(handler, "/api/tree.json", owner, password); json.Unmarshal(got.Body.Bytes(), &model) != nil ||
-		!reflect.DeepEqual(model, tree) {
+		!reflect.DeepEqual(model, tree) || model.Project != "" || len(model.Projects) != 2 || model.Loose != 1 {
 		t.Errorf("GET /api/tree.json = %s; want дерево чтения %+v", got.Body.String(), tree)
-	}
-	nav := navigationOf(tree, "")
-	if len(model.Projects) != len(nav.Projects) || (nav.Loose != nil) != (model.Loose > 0) {
-		t.Fatalf("дерево JSON %+v не сходится с навигацией %+v", model, nav)
-	}
-	for i, project := range nav.Projects {
-		if project.Name != model.Projects[i].Name || project.Tasks.Count != model.Projects[i].Tasks {
-			t.Errorf("проект навигации %q с %d задачами; want %q с %d — как в дереве JSON", project.Name,
-				project.Tasks.Count, model.Projects[i].Name, model.Projects[i].Tasks)
-		}
 	}
 
 	// Базы нет: 503 с причиной и следующим шагом — как на страницах, текстом без разметки.

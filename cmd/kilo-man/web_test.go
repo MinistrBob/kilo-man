@@ -3,18 +3,19 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/web"
 )
 
 // webPassword writes the password of the owner into a file outside the repository and returns
@@ -116,19 +117,16 @@ func TestWebServesTheStoredStateUntilStopped(t *testing.T) {
 	})
 	awaitText(t, service.stderr, "Панель слушает")
 	// База фикстуры не регистрирует проект — установка режима M1: прежний адрес списка ведёт на
-	// задачи без проекта, и страница приходит с того адреса.
+	// задачи без проекта. Страница приходит с того адреса встроенным документом приложения —
+	// с бандлом и без автообновления: модель перечитывает приложение (запись 008).
 	moved := awaitPanel(t, address, "/", true)
 	moved.Body.Close()
 	if moved.StatusCode != http.StatusPermanentRedirect || moved.Header.Get("Location") != "/tasks" {
 		t.Errorf("GET / = %d, Location %q; want 308 на /tasks", moved.StatusCode, moved.Header.Get("Location"))
 	}
-	page := awaitPanel(t, address, "/tasks", true)
-	body, _ := io.ReadAll(page.Body)
-	page.Body.Close()
-	if page.StatusCode != http.StatusOK || !strings.Contains(string(body), "#"+strconv.Itoa(reserved.Task.Number)) ||
-		!strings.Contains(string(body), `<meta http-equiv="refresh" content="20">`) {
-		t.Errorf("GET /tasks = %d, %s; want 200 с задачей и автообновлением", page.StatusCode, body)
-	}
+	assertPanelDocument(t, awaitPanel(t, address, "/tasks", true))
+	model := awaitPanel(t, address, "/tasks/state.json", true)
+	assertPanelModel(t, model, reserved.Task.Number)
 	denied := awaitPanel(t, address, "/tasks", false)
 	denied.Body.Close()
 	if denied.StatusCode != http.StatusUnauthorized {
@@ -136,6 +134,37 @@ func TestWebServesTheStoredStateUntilStopped(t *testing.T) {
 	}
 	if code := service.stop(t, cancel); code != 0 {
 		t.Errorf("web завершился с кодом %d; want 0 после отмены", code)
+	}
+}
+
+// assertPanelDocument checks that the answer of the panel is the embedded document of the
+// application (запись 008): 200 text/html with the bundle and without the tag of the reload.
+func assertPanelDocument(t *testing.T, page *http.Response) {
+	t.Helper()
+	body, err := io.ReadAll(page.Body)
+	page.Body.Close()
+	if err != nil {
+		t.Errorf("тело страницы: %v", err)
+	}
+	if page.StatusCode != http.StatusOK || !strings.HasPrefix(page.Header.Get("Content-Type"), "text/html") ||
+		!strings.Contains(string(body), `/assets/main.js`) || !strings.Contains(string(body), `/assets/main.css`) ||
+		strings.Contains(string(body), `http-equiv="refresh"`) {
+		t.Errorf("GET %s = %d, %q, %s; want 200 text/html — документ с бандлом и без автообновления",
+			page.Request.URL.Path, page.StatusCode, page.Header.Get("Content-Type"), body)
+	}
+}
+
+// assertPanelModel checks that the answer of the panel is the model of the overview with the
+// task of the number — what the application draws the page by (запись 008).
+func assertPanelModel(t *testing.T, page *http.Response, number int) {
+	t.Helper()
+	body, err := io.ReadAll(page.Body)
+	page.Body.Close()
+	var overview web.Overview
+	if err != nil || page.StatusCode != http.StatusOK || json.Unmarshal(body, &overview) != nil ||
+		len(overview.Tasks) != 1 || overview.Tasks[0].Number != number {
+		t.Errorf("GET %s = %d, %s, %v; want 200 с моделью списка из задачи %d",
+			page.Request.URL.Path, page.StatusCode, body, err, number)
 	}
 }
 
@@ -159,7 +188,7 @@ func TestWebAnswers503UntilTheCoordinatorOpensTheDatabase(t *testing.T) {
 	}
 
 	// Координатор открывает базу: следующий запрос панели отвечает сохранённым состоянием —
-	// прежний адрес списка перенаправляет на задачи без проекта, там та же задача.
+	// прежний адрес списка перенаправляет на задачи без проекта, там документ и модель с задачей.
 	if err := os.MkdirAll(filepath.Dir(absent), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -178,12 +207,8 @@ func TestWebAnswers503UntilTheCoordinatorOpensTheDatabase(t *testing.T) {
 	if moved.StatusCode != http.StatusPermanentRedirect || moved.Header.Get("Location") != "/tasks" {
 		t.Errorf("GET / после создания базы = %d, Location %q; want 308 на /tasks", moved.StatusCode, moved.Header.Get("Location"))
 	}
-	page := awaitPanel(t, address, "/tasks", true)
-	body, err = io.ReadAll(page.Body)
-	page.Body.Close()
-	if page.StatusCode != http.StatusOK || !strings.Contains(string(body), "#"+strconv.Itoa(reserved.Task.Number)) {
-		t.Errorf("GET /tasks после создания базы = %d, %s; want 200 с задачей", page.StatusCode, body)
-	}
+	assertPanelDocument(t, awaitPanel(t, address, "/tasks", true))
+	assertPanelModel(t, awaitPanel(t, address, "/tasks/state.json", true), reserved.Task.Number)
 	if code := service.stop(t, cancel); code != 0 {
 		t.Errorf("web завершился с кодом %d; want 0 после отмены", code)
 	}

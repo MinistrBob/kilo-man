@@ -35,8 +35,8 @@ export function CallStateLabel(state: string): string {
 	return label('CallState', state, state)
 }
 
-/** Нулевое время Go — каким оно приходит из JSON. */
-const zeroTime = '0001-01-01T00:00:00Z'
+/** Нулевое время Go — каким оно приходит из JSON: времени ещё не было. */
+export const zeroTime = '0001-01-01T00:00:00Z'
 
 const pad = (n: number) => String(n).padStart(2, '0')
 

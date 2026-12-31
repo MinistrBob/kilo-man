@@ -1092,8 +1092,10 @@ func TestDispatchShowsTheRepeatsOfTheWaitForASlot(t *testing.T) {
 		t.Fatalf("Close() error = %v", err)
 	}
 
-	// The panel reads the same database: the card names the stage and the reason, as the
-	// reason of the attempt and in its history.
+	// The panel reads the same database: the address of the card answers the embedded document
+	// of the application (запись 008) — with the bundle and without the tag of the reload —, and
+	// the model of the card names the stage and the reason, as the reason of the attempt and in
+	// its history; the application draws the card by it.
 	const password = "secret-пароль"
 	passwordFile := filepath.Join(root, "web.passwd")
 	if err := os.WriteFile(passwordFile, []byte(password+"\n"), 0600); err != nil {
@@ -1113,10 +1115,11 @@ func TestDispatchShowsTheRepeatsOfTheWaitForASlot(t *testing.T) {
 		return recorder
 	}
 	card := get("/tasks/" + task)
-	if body := card.Body.String(); card.Code != http.StatusOK || !strings.Contains(body, "Ожидание ревью") ||
-		!strings.Contains(body, want.Reason) {
-		t.Errorf("GET /tasks/%s = %d; want карточка со стадией «Ожидание ревью» и причиной %q:\n%s",
-			task, card.Code, want.Reason, card.Body.String())
+	if body := card.Body.String(); card.Code != http.StatusOK || !strings.HasPrefix(card.Header().Get("Content-Type"), "text/html") ||
+		!strings.Contains(body, `/assets/main.js`) || !strings.Contains(body, `/assets/main.css`) ||
+		strings.Contains(body, `http-equiv="refresh"`) || strings.Contains(body, want.Reason) {
+		t.Errorf("GET /tasks/%s = %d; want встроенный документ с бандлом, без автообновления и без данных карточки:\n%s",
+			task, card.Code, card.Body.String())
 	}
 	state := get("/tasks/" + task + "/state.json")
 	var shown web.Card

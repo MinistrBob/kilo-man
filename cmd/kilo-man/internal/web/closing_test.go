@@ -2,8 +2,8 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
-	"strings"
 	"testing"
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/dispatch"
@@ -51,24 +51,30 @@ func TestCardShowsTheWaitForTheClosingOfTheIssue(t *testing.T) {
 		t.Fatalf("NewAuth() error = %v", err)
 	}
 	handler := Handler(readerOf(path), auth)
-	page := get(handler, "/tasks/3", owner, password)
-	if page.Code != http.StatusOK {
-		t.Fatalf("GET /tasks/3 = %d; want 200", page.Code)
+	// Страница карточки — документ; модель несёт вопрос вида close со ссылкой на issue — по ней
+	// приложение рисует «открыть issue в GitHub» и ответ — само закрытие issue (TaskCard.test.ts
+	// of ui/).
+	assertDocument(t, get(handler, "/tasks/3", owner, password))
+	state := get(handler, "/tasks/3/state.json", owner, password)
+	var shown Card
+	if err := json.Unmarshal(state.Body.Bytes(), &shown); state.Code != http.StatusOK || err != nil || shown.Question == nil ||
+		shown.Question.Kind != dispatch.CloseKind || shown.Question.Discussion != link ||
+		shown.Question.Version != head || len(shown.Question.Options) != 1 ||
+		shown.Question.Options[0].Title != "Закрыть issue как выполненная" || shown.Resolution == nil ||
+		shown.Resolution.Link != link {
+		t.Errorf("GET /tasks/3/state.json = %d, %s; want вопрос вида close со ссылкой на issue и источником ожидания",
+			state.Code, state.Body.String())
 	}
-	body := page.Body.String()
-	for _, want := range []string{"Ожидание решения владельца", "#1 (close_issue)",
-		"Закрыть issue #17 как выполненную после результата на",
-		`<a href="` + link + `" target="_blank" rel="noopener noreferrer">открыть issue в GitHub</a>`, "Ответ — само закрытие issue как выполненной"} {
-		if !strings.Contains(body, want) {
-			t.Errorf("карточка не содержит %q:\n%s", want, body)
-		}
+	assertNoSecrets(t, state.Body.String())
+	// Стадия closing имеет свой пункт счётчиков фильтра — из него приложение строит вкладку
+	// фильтра со ссылкой …?stage=closing (addresses.test.ts of ui/).
+	overview := overviewOf(t, handler, tpState)
+	found := false
+	for _, counter := range overview.Nav.Stages {
+		found = found || counter.Stage == store.StageClosing
 	}
-	if strings.Contains(body, "Ответ — комментарий в обсуждении строкой вида") {
-		t.Errorf("карточка вида close просит строку решения; want ответ — само закрытие issue:\n%s", body)
+	if !found {
+		t.Errorf("GET %s: в счётчиках стадий нет пункта %s; want вкладка фильтра списка строится из него", tpState, store.StageClosing)
 	}
-	assertNoSecrets(t, body)
-	if list := get(handler, tpTasks, owner, password); list.Code != http.StatusOK ||
-		!strings.Contains(list.Body.String(), `href="`+tpTasks+`?stage=closing"`) {
-		t.Errorf("GET %s = %d; want 200 с фильтром стадии %s в списке", tpTasks, list.Code, store.StageClosing)
-	}
+	assertDocument(t, get(handler, tpTasks+"?stage=closing", owner, password))
 }

@@ -1,22 +1,27 @@
 import { expect, it } from 'vitest'
+import type { Card } from './api'
 import * as models from './fixtures'
 import {
 	cardCrumbs,
 	cardAddress,
 	filterLink,
 	filterLinkOf,
+	milestoneTabs,
 	openAddress,
+	orderTabs,
 	parseRoute,
 	projectAddress,
 	projectOfCard,
 	scopeFirst,
+	sectionsOf,
+	stageTabs,
 	stateAddress,
 	tasksAddress,
 } from './addresses'
 
 // Адреса фильтров — в порядке milestone, stage, sort, как filterLink сервера; адрес страницы читается
 // при старте и при переходе (запись 008, раздел 3, пункт 7): прямая ссылка и закладка открывают ту же
-// страницу.
+// страницу. Вкладки фильтров и порядка, оглавление — производные модели (запись 008, раздел 3, пункт 4).
 it('адреса фильтров: параметры в порядке milestone, stage, sort; пустые пропущены; порядок — только по номеру', () => {
 	expect(filterLink('/tasks', 'M1', 'queue', 'number')).toBe('/tasks?milestone=M1&stage=queue&sort=number')
 	expect(filterLink('/projects/example/tp/tasks', '', 'queue', 'number')).toBe('/projects/example/tp/tasks?stage=queue&sort=number')
@@ -109,4 +114,69 @@ it('корень ведёт на первый по имени проект, ин
 	expect(scopeFirst(models.tree)).toEqual({ project: 'MinistrBob/kilo-man', ok: true })
 	expect(scopeFirst({ Projects: [], Loose: 4, Project: '' })).toEqual({ project: '', ok: true })
 	expect(scopeFirst(models.emptyTree)).toEqual({ project: '', ok: false })
+})
+
+const tpTasks = '/projects/example/tp/tasks'
+
+it('переключатель порядка — две вкладки с прежними адресами и текстами; активная — по порядку фильтра', () => {
+	// По умолчанию (свежие сверху): «Сначала новые» активна, «По номеру» несёт sort=number.
+	expect(orderTabs(tpTasks, { Milestone: '', Stage: '', Sort: 'newest' })).toEqual([
+		{ label: 'По номеру', href: tpTasks + '?sort=number', active: false },
+		{ label: 'Сначала новые', href: tpTasks, active: true },
+	])
+	// По номеру: активна «По номеру», «Сначала новые» — адрес без sort.
+	expect(orderTabs(tpTasks, { Milestone: 'M1', Stage: 'queue', Sort: 'number' })).toEqual([
+		{ label: 'По номеру', href: tpTasks + '?milestone=M1&stage=queue&sort=number', active: true },
+		{ label: 'Сначала новые', href: tpTasks + '?milestone=M1&stage=queue', active: false },
+	])
+	// Задачи без проекта стоят на /tasks.
+	expect(orderTabs('/tasks', { Milestone: '', Stage: '', Sort: 'number' })[1]).toEqual({
+		label: 'Сначала новые', href: '/tasks', active: false,
+	})
+})
+
+it('вкладки вехи: «Все вехи» и вехи набора, сохраняют стадию и порядок; активная — по фильтру', () => {
+	expect(milestoneTabs(tpTasks, { Milestone: 'M1', Stage: 'target-ci', Sort: 'number' }, ['M1'])).toEqual([
+		{ label: 'Все вехи', href: tpTasks + '?stage=target-ci&sort=number', active: false },
+		{ label: 'M1', href: tpTasks + '?milestone=M1&stage=target-ci&sort=number', active: true },
+	])
+	expect(milestoneTabs(tpTasks, { Milestone: '', Stage: '', Sort: 'newest' }, ['M1', 'M2'])).toEqual([
+		{ label: 'Все вехи', href: tpTasks, active: true },
+		{ label: 'M1', href: tpTasks + '?milestone=M1', active: false },
+		{ label: 'M2', href: tpTasks + '?milestone=M2', active: false },
+	])
+})
+
+it('вкладки стадии: «Все стадии» и тринадцать пунктов в порядке модели с подписями таблицы; сохраняют веху и порядок', () => {
+	const tabs = stageTabs(tpTasks, { Milestone: 'M1', Stage: 'target-ci', Sort: 'newest' }, models.overview.Nav.Stages)
+	expect(tabs.map((tab) => tab.label)).toEqual(['Все стадии', 'Очередь', 'Выполнение', 'Ожидание PR',
+		'Ожидание CI в PR', 'Ожидание ревью', 'На ревью', 'Доработка', 'Ревью пройдено, ожидание мержа',
+		'Ожидание решения владельца', 'Ожидание CI в целевой ветке', 'Ожидание закрытия issue',
+		'Завершена без успеха', 'Завершено'])
+	expect(tabs[1]).toEqual({ label: 'Очередь', href: tpTasks + '?milestone=M1&stage=queue', active: false })
+	expect(tabs[10]).toEqual({ label: 'Ожидание CI в целевой ветке', href: tpTasks + '?milestone=M1&stage=target-ci', active: true })
+	expect(tabs.filter((tab) => tab.active)).toHaveLength(1)
+	// Без стадии активна связка «Все стадии».
+	expect(stageTabs('/tasks', { Milestone: '', Stage: '', Sort: 'number' }, models.overview.Nav.Stages)[0])
+		.toEqual({ label: 'Все стадии', href: '/tasks?sort=number', active: true })
+})
+
+it('оглавление: только существующие разделы, порядок #question, #resolution, #ci, #calls, #history', () => {
+	const ids = (card: Card) => sectionsOf(card).map((section) => '#' + section.id)
+	// Без вопроса и исключения — CI, запуски ролей и история.
+	expect(ids(models.card)).toEqual(['#ci', '#calls', '#history'])
+	// С вопросом — «Вопрос владельцу» первым; источник решения — пока попытка ждёт.
+	const question = { ...models.card, Question: { ID: 1, Kind: 'exception', Reason: 'причина', Question: 'вопрос',
+		Options: [], Version: 'v1', Discussion: 'https://github.com/example/tp/issues/17', PolicyVersion: 'p', Refusal: '',
+		CreatedAt: '2026-12-17T09:00:00Z' } }
+	expect(ids(question)).toEqual(['#question', '#ci', '#calls', '#history'])
+	// С источником решения и счётом повторов — «Решение по исключению» после вопроса.
+	const resolution = { Source: 'ожидание решения владельца: обращение #1, политика p', Link: '' }
+	expect(ids({ ...question, Resolution: resolution })).toEqual(['#question', '#resolution', '#ci', '#calls', '#history'])
+	// Попытка, завершённая без успеха: вопроса нет, решение и счёт повторов остаются.
+	const ended = { ...models.card, Question: null, Resolution: { Source: 'решение КМ по правилу human.exception = false политики ТП', Link: '' },
+		Attempts: { Spent: 1, Repeats: 3, Left: 2, DueAt: '2026-12-17T09:30:00Z', Cause: 'сбой' } }
+	expect(ids(ended)).toEqual(['#resolution', '#ci', '#calls', '#history'])
+	expect(sectionsOf(ended).map((section) => section.title))
+		.toEqual(['Решение по исключению', 'CI', 'Запуски ролей', 'История'])
 })

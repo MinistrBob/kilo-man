@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"strings"
 	"testing"
 	"time"
 
@@ -12,12 +11,13 @@ import (
 )
 
 // ended is a way the attempt of task 17 ended without success in the tests of the panel, with
-// what the page names for it.
+// the source of the decision and its link that the model names for it.
 type ended struct {
 	name    string
 	refused bool
 	reason  string
-	shown   []string
+	source  string
+	link    string
 }
 
 // These are the records of an exception of task 17 in the tests of the panel.
@@ -92,21 +92,20 @@ func TestCardShowsTheResolutionAndTheAttemptsLeft(t *testing.T) {
 	}
 	ways := []ended{
 		{name: "by the refusal of the owner", refused: true, reason: stopped17,
-			shown: []string{"решение владельца MinistrBob: reject", refused17}},
-		{name: "by the rule of the policy", reason: stopped17,
-			shown: []string{"решение КМ по правилу human.exception = false политики ТП", "https://github.com/example/tp/issues/17"}},
+			source: "решение владельца MinistrBob: reject", link: refused17},
+		{name: "by the rule of the policy", reason: stopped17, source: "решение КМ по правилу human.exception = false политики ТП",
+			link: "https://github.com/example/tp/issues/17"},
 		{name: "by the rule of the defaults of the application", reason: stoppedByTheDefaults17,
-			shown: []string{"решение КМ по правилу human.exception = false умолчаний приложения",
-				"https://github.com/example/tp/issues/17"}},
+			source: "решение КМ по правилу human.exception = false умолчаний приложения", link: "https://github.com/example/tp/issues/17"},
 	}
 	for _, tc := range ways {
 		t.Run(tc.name, func(t *testing.T) {
 			_, path := endedStore(t, tc.refused, tc.reason)
 			card, err := readerOf(path).Card(ctx, 3)
 			if err != nil || card.Stage != store.StageUnsuccessful || card.Reason != tc.reason || card.Question != nil ||
-				card.Resolution == nil || card.Resolution.Source != tc.shown[0] || card.Resolution.Link != tc.shown[1] {
+				card.Resolution == nil || card.Resolution.Source != tc.source || card.Resolution.Link != tc.link {
 				t.Fatalf("Card(17) = стадия %q, вопрос %+v, разрешение %+v, %v; want без успеха с источником %q и ссылкой %q",
-					card.Stage, card.Question, card.Resolution, err, tc.shown[0], tc.shown[1])
+					card.Stage, card.Question, card.Resolution, err, tc.source, tc.link)
 			}
 			if card.Attempts == nil || card.Attempts.Left != 2 {
 				t.Errorf("Card(17).Attempts = %+v; want счёт, оставшийся с попыткой: 2 из 3", card.Attempts)
@@ -148,42 +147,32 @@ func TestCardPageShowsWhyTheAnswerWasNotTaken(t *testing.T) {
 		t.Fatalf("NewAuth() error = %v", err)
 	}
 	handler := Handler(readerOf(path), auth)
-	got := get(handler, "/tasks/3", owner, password)
-	body := got.Body.String()
-	if got.Code != http.StatusOK {
-		t.Fatalf("GET /tasks/3 = %d; want 200:\n%s", got.Code, body)
-	}
-	for _, want := range []string{"Вопрос владельцу", "Ответ не принят", refused17} {
-		if !strings.Contains(body, want) {
-			t.Errorf("карточка не содержит %q:\n%s", want, body)
-		}
-	}
-	assertNoSecrets(t, body)
+	// Страница карточки — документ; причину отказа приложение показывает из модели
+	// (TaskCard.test.ts of ui/, «Ответ не принят»).
+	assertDocument(t, get(handler, "/tasks/3", owner, password))
 	state := get(handler, "/tasks/3/state.json", owner, password)
 	var model Card
 	if state.Code != http.StatusOK || json.Unmarshal(state.Body.Bytes(), &model) != nil || model.Question == nil ||
-		model.Question.Refusal != refused17 {
+		model.Question.Refusal != refused17 || model.Question.Discussion != "https://github.com/example/tp/issues/17" {
 		t.Errorf("state.json карточки = %s; want вопрос с причиной отказа", state.Body.String())
 	}
+	assertNoSecrets(t, state.Body.String())
 }
 
-// TestCardPageShowsTheStageWithoutSuccessWithTheResolutionAndTheAttempts covers the seventh
-// criterion for the page: the card of the task that ended without success names the stage, the
+// TestTheModelCarriesTheStageWithoutSuccessWithTheResolutionAndTheAttempts covers the seventh
+// criterion for the card: the model of the task that ended without success names the stage, the
 // source of the decision with the link and the attempts left with the term of the next repeat
-// and the cause; the model of the card carries the same; the list has the stage among its
-// filters. The refusal of the owner is named with the comment and the entry of the approval
-// that came before it.
-func TestCardPageShowsTheStageWithoutSuccessWithTheResolutionAndTheAttempts(t *testing.T) {
+// and the cause — the application draws them by it (TaskCard.test.ts of ui/); the list has the
+// stage among its counters of the filter. The refusal of the owner is named with the comment
+// and the entry of the approval that came before it — a record of the decision in the history.
+func TestTheModelCarriesTheStageWithoutSuccessWithTheResolutionAndTheAttempts(t *testing.T) {
 	ways := []ended{
-		{name: "by the rule of the policy", reason: stopped17, shown: []string{
-			"решение КМ по правилу human.exception = false политики ТП",
-			`<a href="https://github.com/example/tp/issues/17" target="_blank" rel="noopener noreferrer">открыть в GitHub</a>`}},
-		{name: "by the rule of the defaults of the application", reason: stoppedByTheDefaults17, shown: []string{
-			"решение КМ по правилу human.exception = false умолчаний приложения",
-			`<a href="https://github.com/example/tp/issues/17" target="_blank" rel="noopener noreferrer">открыть в GitHub</a>`}},
-		{name: "by the refusal of the owner", refused: true, reason: stopped17, shown: []string{
-			"решение владельца MinistrBob: reject", `<a href="` + refused17 + `" target="_blank" rel="noopener noreferrer">открыть в GitHub</a>`,
-			"На ревью (решение владельца)"}},
+		{name: "by the rule of the policy", reason: stopped17, source: "решение КМ по правилу human.exception = false политики ТП",
+			link: "https://github.com/example/tp/issues/17"},
+		{name: "by the rule of the defaults of the application", reason: stoppedByTheDefaults17,
+			source: "решение КМ по правилу human.exception = false умолчаний приложения", link: "https://github.com/example/tp/issues/17"},
+		{name: "by the refusal of the owner", refused: true, reason: stopped17, source: "решение владельца MinistrBob: reject",
+			link: refused17},
 	}
 	for _, tc := range ways {
 		t.Run(tc.name, func(t *testing.T) {
@@ -196,40 +185,24 @@ func TestCardPageShowsTheStageWithoutSuccessWithTheResolutionAndTheAttempts(t *t
 				t.Fatalf("NewAuth() error = %v", err)
 			}
 			handler := Handler(readerOf(path), auth)
-			got := get(handler, "/tasks/3", owner, password)
-			body := got.Body.String()
-			if got.Code != http.StatusOK {
-				t.Fatalf("GET /tasks/3 = %d; want 200:\n%s", got.Code, body)
-			}
-			for _, want := range append([]string{"Завершена без успеха", "Решение по исключению", "Источник решения",
-				"Оставшиеся попытки", "2 из 3 (потрачено 1)", "следующий повтор не раньше", cause17, tc.reason}, tc.shown...) {
-				if !strings.Contains(body, want) {
-					t.Errorf("карточка не содержит %q:\n%s", want, body)
-				}
-			}
-			if strings.Contains(body, "Вопрос владельцу") {
-				t.Errorf("карточка задачи без ожидания содержит вопрос:\n%s", body)
-			}
-			assertNoSecrets(t, body)
+			assertDocument(t, get(handler, "/tasks/3", owner, password))
 			state := get(handler, "/tasks/3/state.json", owner, password)
 			var card Card
 			if state.Code != http.StatusOK || json.Unmarshal(state.Body.Bytes(), &card) != nil ||
-				card.Stage != store.StageUnsuccessful || card.Resolution == nil || card.Attempts == nil ||
-				card.Attempts.Left != 2 || card.Question != nil {
-				t.Errorf("state.json карточки = %s; want стадия без успеха с источником решения и оставшимися попытками",
-					state.Body.String())
+				card.Stage != store.StageUnsuccessful || card.Reason != tc.reason || card.Resolution == nil ||
+				card.Resolution.Source != tc.source || card.Resolution.Link != tc.link || card.Attempts == nil ||
+				card.Attempts.Left != 2 || card.Attempts.Spent != 1 || card.Attempts.Repeats != 3 || card.Attempts.Cause != cause17 ||
+				card.Question != nil {
+				t.Errorf("state.json карточки = %s; want стадия без успеха с источником решения %q и оставшимися попытками",
+					state.Body.String(), tc.source)
 			}
-			list := get(handler, tpTasks+"?stage=unsuccessful", owner, password).Body.String()
-			for _, want := range []string{"#17 Задача 17", `href="` + tpTasks + `?stage=unsuccessful"`} {
-				if !strings.Contains(list, want) {
-					t.Errorf("список по стадии unsuccessful не содержит %q", want)
-				}
+			assertNoSecrets(t, state.Body.String())
+			// Список по стадии unsuccessful: задача 17 одна; вкладку фильтра приложение строит
+			// из счётчиков стадий модели (addresses.test.ts of ui/).
+			if numbers := issueNumbers(overviewOf(t, handler, tpState+"?stage=unsuccessful").Tasks); len(numbers) != 1 || numbers[0] != 17 {
+				t.Errorf("список по стадии unsuccessful: задачи %v; want одна — 17", numbers)
 			}
-			for _, unwanted := range []string{`pull/35" target="_blank" rel="noopener noreferrer">#35`, "#18"} {
-				if strings.Contains(list, unwanted) {
-					t.Errorf("список по стадии unsuccessful содержит %q", unwanted)
-				}
-			}
+			assertDocument(t, get(handler, tpTasks+"?stage=unsuccessful", owner, password))
 		})
 	}
 }
