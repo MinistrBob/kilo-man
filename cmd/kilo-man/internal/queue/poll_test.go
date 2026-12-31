@@ -596,17 +596,19 @@ func TestPollRefusesTheIssueWithAPredecessorInTheWay(t *testing.T) {
 		{name: "state of the predecessor not named", blocker: github.Issue{IssueID: "I_59", Number: 59}, want: "не названо"},
 		{name: "predecessor closed as completed outside the coordinator",
 			blocker: github.Issue{RepoID: "R_kgDOB", IssueID: "I_59", Number: 59, State: "closed",
-				StateReason: github.IssueCompleted}, want: OutcomeReserved},
+				StateReason: github.IssueCompleted},
+			want: OutcomeReserved},
 		{name: "predecessor closed outside the coordinator without a reason",
 			blocker: github.Issue{RepoID: "R_kgDOB", IssueID: "I_59", Number: 59, State: "closed"},
-			want: "причина закрытия не названа"},
+			want:    "причина закрытия не названа"},
 		{name: "predecessor closed as cancelled",
 			blocker: github.Issue{RepoID: "R_kgDOB", IssueID: "I_59", Number: 59, State: "closed",
-				StateReason: github.IssueNotPlanned}, want: "закрыт как отменённый (not_planned)"},
+				StateReason: github.IssueNotPlanned},
+			want: "закрыт как отменённый (not_planned)"},
 		{name: "closed predecessor whose result is not confirmed",
 			blocker: github.Issue{RepoID: "R_kgDOB", IssueID: "I_59", Number: 59, State: "closed",
 				StateReason: github.IssueCompleted},
-			want:    "результат не подтверждён", preparing: func(t *testing.T, f *fixture) {
+			want: "результат не подтверждён", preparing: func(t *testing.T, f *fixture) {
 				other, err := Reserve(context.Background(), f.st, f.gh, Input{Project: "example/tp", Issue: 59, Slots: 1})
 				if err != nil {
 					t.Fatalf("Reserve(59) error = %v", err)
@@ -618,7 +620,7 @@ func TestPollRefusesTheIssueWithAPredecessorInTheWay(t *testing.T) {
 		{name: "closed predecessor confirmed by the coordinator",
 			blocker: github.Issue{RepoID: "R_kgDOB", IssueID: "I_59", Number: 59, State: "closed",
 				StateReason: github.IssueCompleted},
-			want:    OutcomeReserved, preparing: func(t *testing.T, f *fixture) {
+			want: OutcomeReserved, preparing: func(t *testing.T, f *fixture) {
 				other, err := Reserve(context.Background(), f.st, f.gh, Input{Project: "example/tp", Issue: 59, Slots: 1})
 				if err != nil {
 					t.Fatalf("Reserve(59) error = %v", err)
