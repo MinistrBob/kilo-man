@@ -99,7 +99,7 @@ func fakeKiloMain(dir string) int {
 		if err := child.Start(); err != nil {
 			return 98
 		}
-		os.WriteFile(filepath.Join(dir, "pids"), []byte(strconv.Itoa(child.Process.Pid)), 0644)
+		namePid(dir, child.Process.Pid)
 		for start := time.Now(); time.Since(start) < 2*time.Minute; {
 			time.Sleep(time.Minute)
 		}
@@ -162,6 +162,18 @@ func setting(dir, name string) string {
 	return strings.TrimSpace(string(content))
 }
 
+// namePid writes the pid of the descendant into the scenario directory in one step: a reader
+// finds either no file or the whole number, never the empty file of a write under way. The
+// descendant writes its pulse on its own, so under load the pulse may be seen before the role
+// got to the pid; a pid cut by the kill of the group stays in the part file and names the
+// descendant as not started.
+func namePid(dir string, pid int) {
+	file := filepath.Join(dir, "pids")
+	if os.WriteFile(file+".part", []byte(strconv.Itoa(pid)), 0644) == nil {
+		_ = os.Rename(file+".part", file)
+	}
+}
+
 func fakeRun(dir string, args []string) int {
 	session := fmt.Sprintf("ses_%d", os.Getpid())
 	for i, arg := range args {
@@ -222,7 +234,7 @@ func fakeRun(dir string, args []string) int {
 		if err := child.Start(); err != nil {
 			return 98
 		}
-		os.WriteFile(filepath.Join(dir, "pids"), []byte(strconv.Itoa(child.Process.Pid)), 0644)
+		namePid(dir, child.Process.Pid)
 		// The descendant must be running before the role ends by itself or settles down to wait
 		// for the timeout of the call, which counts from the start of the call and waits for nobody.
 		for start := time.Now(); ; time.Sleep(5 * time.Millisecond) {
@@ -451,7 +463,11 @@ func TestCheckReadsProfileOfTheWorktree(t *testing.T) {
 func TestRunStopsProcessGroupOnTimeout(t *testing.T) {
 	dir := fakeKilo(t)
 	scenario(t, dir, "mode", "sleep")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	// The timeout counts from the start of the call and waits for nobody: on a loaded runner
+	// the role gets to its descendant later than in 2 s, and a call ended before that has no
+	// descendant to stop. So the timeout is the headroom, as in every scenario below that reads
+	// the descendant after a call ended by the timeout.
+	ctx, cancel := context.WithTimeout(context.Background(), headroom)
 	defer cancel()
 
 	var output bytes.Buffer
@@ -486,7 +502,7 @@ func TestRunStopsDescendantsLeftBehind(t *testing.T) {
 func TestRunKeepsCallUnconfirmedWhileDescendantLeftTheGroup(t *testing.T) {
 	dir := fakeKilo(t)
 	scenario(t, dir, "mode", "setsid")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), headroom)
 	defer cancel()
 
 	var output bytes.Buffer
@@ -517,7 +533,7 @@ func TestRunKeepsCallUnconfirmedWhileDescendantLeftTheGroup(t *testing.T) {
 func TestRunStaysUnconfirmedWhileVanishedDescendantRuns(t *testing.T) {
 	dir := fakeKilo(t)
 	scenario(t, dir, "mode", "vanish")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), headroom)
 	defer cancel()
 
 	var output bytes.Buffer
@@ -586,11 +602,11 @@ func TestRunReturnsWhileDescendantKeepsTheOutputPipes(t *testing.T) {
 	dir := fakeKilo(t)
 	scenario(t, dir, "mode", "hold")
 	stopEscaped(t, dir)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), headroom)
 	defer cancel()
 
 	var output bytes.Buffer
-	got := bounded(t, 15*time.Second, func() outcomeOf {
+	got := bounded(t, hangBound, func() outcomeOf {
 		outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(ctx, testMark, dir, []string{"run", "--format", "json"}, &output, nil)
 		return outcomeOf{outcome: outcome, err: err}
 	})
@@ -609,11 +625,11 @@ func TestRunReturnsWhileVanishedDescendantKeepsTheOutputPipes(t *testing.T) {
 	dir := fakeKilo(t)
 	scenario(t, dir, "mode", "vanish-hold")
 	stopEscaped(t, dir)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), headroom)
 	defer cancel()
 
 	var output bytes.Buffer
-	got := bounded(t, 15*time.Second, func() outcomeOf {
+	got := bounded(t, hangBound, func() outcomeOf {
 		outcome, err := NewKilo(filepath.Join(dir, "kilo")).Run(ctx, testMark, dir, []string{"run", "--format", "json"}, &output, nil)
 		return outcomeOf{outcome: outcome, err: err}
 	})
