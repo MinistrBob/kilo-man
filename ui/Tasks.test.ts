@@ -176,7 +176,7 @@ it('полоса свежести — на странице под шапкой;
 	const { container, unmount } = renderTasks(models.overview, 'example/tp')
 	const sync = container.querySelector('.sync') as HTMLElement
 	expect(sync).not.toBeNull()
-	expect(container.querySelector('.page-header')?.compareDocumentPosition(sync) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+	expect((container.querySelector('.page-header') as HTMLElement).compareDocumentPosition(sync) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
 	for (const pill of container.querySelectorAll('.pill')) {
 		expect(text(pill)).not.toBe('')
 	}

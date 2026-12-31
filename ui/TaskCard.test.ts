@@ -92,8 +92,8 @@ it('сводка «метка — значение»: issue ссылкой на�
 	expect(issue.getAttribute('rel')).toBe('noopener noreferrer')
 	expect(summary['Веха']).toBe('M1')
 	expect(summary['Проверяемый SHA']).toBe(head + ' последний известный')
-	const sha = within(container).getByText(head).closest('code') as HTMLElement
-	expect(sha.className).toBe('sha')
+	const sha = [...container.querySelectorAll('.card:not(.notice):not([id]) dd code.sha')][0] as HTMLElement
+	expect(sha.className.trim()).toBe('sha')
 	const lastKnown = [...container.querySelectorAll('.card dl .pill')].map(pill)
 	expect(lastKnown).toEqual([{ text: 'последний известный', class: 'pill pill--action pill--warning' }])
 	expect(summary['PR']).toBe('#35 в GitHub (feature/15-owner-web-panel → develop)')
@@ -179,7 +179,7 @@ it('«Решение по исключению» — заметная панел
 	expect(section.className).toBe('card notice notice--info')
 	expect(section.querySelector('h2')?.textContent).toBe('Решение по исключению')
 	expect(props(container, '#resolution')).toEqual({
-		'Источник решения': 'решение КМ по правилу human.exception = false политики ТП открыть в GitHub',
+		'Источник решения': 'решение КМ по правилу human.exception = false политики ТП · открыть в GitHub',
 		'Оставшиеся попытки': '2 из 3 (потрачено 1); следующий повтор не раньше 2026-12-17 09:30:00 UTC; ' +
 			'последний сбой: CI ' + head + ': GitHub недоступен: статус 502',
 	})
@@ -193,7 +193,7 @@ it('«Решение по исключению» — заметная панел
 it('пока попытка ждёт владельца, источник решения — ожидание с версией политики; без попыток повтора строки счёта нет', () => {
 	const { container, unmount } = renderCard(models.waiting)
 	expect(props(container, '#resolution')).toEqual({
-		'Источник решения': 'ожидание решения владельца: обращение #1, политика policy-1 открыть в GitHub',
+		'Источник решения': 'ожидание решения владельца: обращение #1, политика policy-1 · открыть в GitHub',
 	})
 	unmount()
 })
@@ -207,12 +207,12 @@ it('CI: наблюдение «пилюлей» состояния, провер
 	expect(within(ci).getByRole('link', { name: 'проверки коммита в GitHub' }).getAttribute('href'))
 		.toBe('https://github.com/example/tp/commit/' + head + '/checks')
 	const checks = [...ci.querySelectorAll('.checks li')]
-	expect(checks.map(text)).toEqual(['check: идёт или не запущен', 'lint: успешен задание CI'])
+	expect(checks.map(text)).toEqual(['check: идёт или не запущен', 'lint: успешен · задание CI'])
 	expect([...ci.querySelectorAll('.checks .pill')].map(pill)).toEqual([
 		{ text: 'идёт или не запущен', class: 'pill pill--outline pill--info' },
 		{ text: 'успешен', class: 'pill pill--filled pill--success' },
 	])
-	expect(ci.querySelector('.observation .pill')?.className).toBe('pill pill--outline pill--info')
+	expect(classes(ci.querySelector('.observation .pill') as HTMLElement)).toBe('pill pill--outline pill--info')
 	expect(within(ci).getByRole('link', { name: 'задание CI' }).getAttribute('href')).toBe(models.card.Checks[0].Checks[1].URL)
 	unmount()
 	// После мержа — ожидание CI в целевой ветке на коммите мержа.
@@ -259,14 +259,17 @@ it('история — <ol> у вертикальной линии: время, 
 	expect(list).not.toBeNull()
 	const entries = [...list.querySelectorAll('li')]
 	expect(entries).toHaveLength(3)
-	expect(text(entries[0])).toBe('2026-12-26 10:18:00 UTC Ожидание решения владельца две правки оставили ошибку повторного импорта <script>alert(1)</script> bbb0000 developer')
+	expect(text(entries[0])).toBe('2026-12-26 10:18:00 UTC Ожидание решения владельца две правки оставили ошибку повторного импорта <script>alert(1)</script> bbbb000 developer')
 	// Вид записи — «пилюля» neutral без скобок: «На ревью» и «решение владельца» рядом, не «(решение владельца)».
-	expect(text(entries[1])).toBe('2026-12-26 10:20:00 UTC На ревью решение владельца решение MinistrBob: продолжить работу над задачей bbb0000 developer')
+	expect(text(entries[1])).toBe('2026-12-26 10:20:00 UTC На ревью решение владельца решение MinistrBob: продолжить работу над задачей bbbb000 developer')
 	expect([...entries[1].querySelectorAll('.pill')].map(pill)).toEqual([
 		{ text: 'На ревью', class: 'pill pill--outline pill--info' },
 		{ text: 'решение владельца', class: 'pill pill--outline pill--neutral' },
 	])
-	expect(text(history)).not.toContain('(')
+	// Ни одна «пилюля» вида записи не несёт скобок.
+	for (const element of history.querySelectorAll('.pill')) {
+		expect(text(element)).not.toMatch(/[()]/)
+	}
 	expect(entries[0].querySelector('code.sha')?.textContent).toBe('bbbb000')
 	// Прежние строки истории сохраняются: прерывание и продолжение — на карточке задачи 15.
 	unmount()

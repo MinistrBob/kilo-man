@@ -29,9 +29,8 @@ function serving(routes: Record<string, Route | ((call: number) => Route)>) {
 		return new Response(answered.body, { status: answered.status ?? 200,
 			headers: { 'Content-Type': ok ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8' } })
 	})
-	fetchMock.reads = (address: string) => calls[address] ?? 0
 	vi.stubGlobal('fetch', fetchMock)
-	return fetchMock
+	return Object.assign(fetchMock, { reads: (address: string) => calls[address] ?? 0 })
 }
 
 const tree = json(models.tree)
@@ -45,7 +44,9 @@ function at(path: string) {
 
 const where = () => window.location.pathname + window.location.search
 const text = (element: Element | null | undefined) => element?.textContent?.replace(/\s+/g, ' ').trim() ?? ''
-const marked = (container: HTMLElement) => [...container.querySelectorAll('[aria-current]')].map((e) => e.getAttribute('href'))
+const marked = (container: HTMLElement) => [...container.querySelectorAll('[aria-current="page"]')].map((e) => e.getAttribute('href'))
+/** taskRows — строки таблицы задач: последняя таблица страницы (первая — «Текущие запуски»). */
+const taskRows = (container: HTMLElement) => [...container.querySelectorAll('main table')].at(-1)?.querySelectorAll('tbody tr').length ?? 0
 
 /** onlyIntervals — поддельные часы для перечитывания: интервалы идут вперёд, таймауты waitFor — настоящие. */
 function onlyIntervals() {
@@ -97,7 +98,8 @@ it('прямая ссылка на карточку: адрес читается
 
 it('закладка после 308 открывает задачи первого проекта с параметрами: крошек нет, открыты «Задачи» проекта, список по модели', async () => {
 	at('/projects/MinistrBob/kilo-man/tasks?milestone=M1&stage=queue&sort=number')
-	const fetchMock = serving({ '/api/tree.json': tree, '/projects/MinistrBob/kilo-man/state.json': json(models.overview) })
+	const filtered = { ...models.overview, Filter: { Milestone: 'M1', Stage: 'queue', Sort: 'number' } }
+	const fetchMock = serving({ '/api/tree.json': tree, '/projects/MinistrBob/kilo-man/state.json': json(filtered) })
 	const { container } = render(App)
 	await waitFor(() => expect(marked(container)).toEqual(['/projects/MinistrBob/kilo-man/tasks']))
 	expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual(['/api/tree.json', '/projects/MinistrBob/kilo-man/state.json'])
@@ -216,12 +218,13 @@ it('переход список → карточка → список: моде�
 	at('/projects/example/tp/tasks')
 	const fetchMock = serving({ '/api/tree.json': tree, [tpState]: json(models.overview), '/tasks/1/state.json': card })
 	const { container } = render(App)
-	await waitFor(() => expect(container.querySelectorAll('main table tbody tr')).toHaveLength(5))
+	await waitFor(() => expect(taskRows(container)).toBe(5))
 	// Клик по задаче в таблице — карточка без перезагрузки.
 	await fireEvent.click(container.querySelector('main table a[href="/tasks/1"]') as HTMLElement)
 	await waitFor(() => expect(container.querySelector('main h1')?.textContent).toBe('Задача #15: ' + models.card.Title))
 	expect(where()).toBe('/tasks/1')
-	expect(container.querySelector('main table tbody tr')).toBeNull()
+	expect(container.querySelector('main table a[href="/tasks/1"]')).toBeNull()
+	expect(container.querySelector('main .timeline')).toBeTruthy()
 	// Крошка «Задачи» — назад к списку проекта; модель списка прочитана заново.
 	await fireEvent.click(container.querySelector('nav[aria-label="Хлебные крошки"] a') as HTMLElement)
 	await waitFor(() => expect(container.querySelector('main h1')?.textContent).toBe('Задачи — example/tp'))
@@ -236,7 +239,7 @@ it('перечитывание: модель списка читается ка�
 	const changed = { ...models.overview, Tasks: models.overview.Tasks.map((task, index) => index === 0 ? { ...task, Title: 'Задача 7 ТП (переименована)' } : task) }
 	const fetchMock = serving({ '/api/tree.json': tree, [tpState]: (call) => json(call === 1 ? models.overview : changed) })
 	const { container } = render(App)
-	await waitFor(() => expect(container.querySelectorAll('main table tbody tr')).toHaveLength(5))
+	await waitFor(() => expect(taskRows(container)).toBe(5))
 	// Подменю «Проекты» раскрыто до перечитывания.
 	await fireEvent.click(screen.getByRole('button', { name: 'Проекты' }))
 	expect(screen.getByRole('button', { name: 'Проекты' }).getAttribute('aria-expanded')).toBe('true')
@@ -248,7 +251,7 @@ it('перечитывание: модель списка читается ка�
 	await vi.advanceTimersByTimeAsync(10_000)
 	expect(fetchMock.reads(tpState)).toBe(1)
 	await vi.advanceTimersByTimeAsync(10_000)
-	await waitFor(() => expect(text(container.querySelector('main table tbody tr td'))).toBe('#7 Задача 7 ТП (переименована)'))
+	await waitFor(() => expect(text([...container.querySelectorAll('main table')].at(-1)?.querySelector('tbody tr td'))).toBe('#7 Задача 7 ТП (переименована)'))
 	expect(fetchMock.reads(tpState)).toBe(2)
 	expect(fetchMock.reads('/api/tree.json')).toBe(1)
 	// Узлы заменены на месте: те же элементы заголовка, таблицы и строки; подменю осталось раскрытым.
@@ -318,20 +321,25 @@ it('/tasks/1#ci открывается у раздела CI — один раз;
 	expect(where() + window.location.hash).toBe('/tasks/1#ci')
 })
 
-it('карточка без фрагмента адреса не прокручивается; клик по оглавлению браузер прокручивает сам', async () => {
+it('карточка без фрагмента адреса не прокручивается; клик по оглавлению приложение не перехватывает и не прокручивает само', async () => {
 	at('/tasks/1')
 	onlyIntervals()
 	const scrollIntoView = vi.fn()
 	Element.prototype.scrollIntoView = scrollIntoView
+	const pushState = vi.spyOn(window.history, 'pushState')
 	const fetchMock = serving({ '/api/tree.json': tree, '/tasks/1/state.json': card })
 	const { container } = render(App)
 	await waitFor(() => expect(container.querySelector('#ci')).toBeTruthy())
-	// Клик по оглавлению — фрагмент той же страницы, браузер прокручивает сам (router.test.ts); адрес меняется.
-	await fireEvent.click(container.querySelector('nav[aria-label="Оглавление"] a[href="#history"]') as HTMLElement)
-	await waitFor(() => expect(window.location.hash).toBe('#history'))
+	// Клик по оглавлению — фрагмент той же страницы: браузер прокручивает сам (router.test.ts), приложение
+	// адрес не меняет; и после перечитывания владелец остаётся там, куда прокрутил.
+	const toc = container.querySelector('nav[aria-label="Оглавление"] a[href="#history"]') as HTMLElement
+	expect(toc.getAttribute('href')).toBe('#history')
+	await fireEvent.click(toc)
 	await vi.advanceTimersByTimeAsync(20_000)
 	await waitFor(() => expect(fetchMock.reads('/tasks/1/state.json')).toBe(2))
+	expect(pushState).not.toHaveBeenCalled()
 	expect(scrollIntoView).not.toHaveBeenCalled()
+	expect(container.querySelector('#history')).toBeTruthy()
 })
 
 it('дерево недоступно (503): текст причины — состоянием страницы, макет на месте', async () => {

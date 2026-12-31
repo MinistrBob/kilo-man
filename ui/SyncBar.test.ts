@@ -28,9 +28,9 @@ it('сверка не удалась: «пилюля» danger с причино�
 		'Последняя успешная сверка с GitHub: 2026-12-26 09:30:00 UTC ' +
 		'Сведения GitHub могут быть устаревшими стадия и SHA — последние известные.')
 	expect(tones(bar)).toEqual(['pill pill--action pill--danger', 'pill pill--action pill--warning'])
-	// Неудача показывается и тогда, когда отметка сверки в ходу стоит одновременно.
+	// Идущая сверка, как и в шаблоне Go, показывается раньше неудачи — одна «пилюля» состояния.
 	const both = render(SyncBar, { sync: { ...failedSync, Syncing: true } })
-	expect(text(both.container.querySelector('p.sync'))).not.toContain('Идёт сверка')
+	expect(tones(both.container.querySelector('p.sync') as HTMLElement)).toEqual(['pill pill--outline pill--info', 'pill pill--action pill--warning'])
 	both.unmount()
 })
 
