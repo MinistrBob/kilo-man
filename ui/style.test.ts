@@ -120,7 +120,7 @@ it('вне блоков темы нет литералов цвета, rem и em
 	const named = /(?<![\w-])(white|black|red|green|blue|yellow|orange|purple|gray|grey|silver|maroon|navy|teal|olive|lime|aqua|fuchsia|cyan|magenta|indigo|violet|pink|brown|beige|ivory|khaki|gold|coral|crimson|azure|snow)(?![\w-])/i
 	const withoutMedia = outsideTheme.replace(/@media\s*\([^)]*\)/g, '')
 	expect(withoutMedia, 'литерал #').not.toMatch(/#[0-9a-f]{3,8}\b/i)
-	expect(withoutMedia, 'цветовая функция').not.toMatch(/\b(rgb|hsl|hwb|lab|oklab|lch|oklch)\(/i)
+	expect(withoutMedia, 'цветовая функция').not.toMatch(/\b(rgb|hsl|hwb|lab|oklab|lch|oklch)a?\(/i)
 	expect(named.test(withoutMedia), 'именованный цвет').toBe(false)
 	expect(withoutMedia, 'rem или em').not.toMatch(/\d(?:rem|em)\b/)
 	for (const [, px] of withoutMedia.matchAll(/(\d+)px/g)) {
