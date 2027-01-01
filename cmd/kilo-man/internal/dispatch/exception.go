@@ -215,8 +215,8 @@ func (d *Dispatcher) needsHuman(ctx context.Context, attempt store.Attempt, call
 	if d.config.Exception != nil && !d.config.Exception.Human {
 		return d.unsuccessful(ctx, attempt, call, cause+d.config.Exception.coordinatorDecision())
 	}
-	if err := d.github.AddLabels(ctx, d.config.Repo, task.Number, []string{store.LabelNeedsHuman}); err != nil {
-		return Result{}, fmt.Errorf("переход к ожиданию человека не сохранён, задача %d: %w", task.ID, err)
+	if err := d.toHumanLabel(ctx, task); err != nil {
+		return Result{}, err
 	}
 	if d.config.Exception != nil {
 		if _, _, err := d.store.WaitForDecision(ctx, d.exceptionNotice(task, attempt, cause)); err != nil {
@@ -258,14 +258,15 @@ func (d *Dispatcher) exceptionNotice(task store.Task, attempt store.Attempt, cau
 
 // unsuccessful ends the attempt without success with the reason: the materials — the journal,
 // the checks, the verdicts, the snapshot of the worktree and the calls — stay as they are,
-// nothing is issued, the result is not confirmed, and the slot is free for another task. The
-// label of the wait always leaves the issue first: the attempt may have got it on the way here —
-// by the wait for the unconfirmed stop of a call —, and nobody is asked any more. An open
-// notice is withdrawn. A call whose stop nobody confirmed keeps the slot, as any unknown stop
-// does, until a check confirms it.
+// nothing is issued, the result is not confirmed, and the slot is free for another task. Every
+// label of status leaves the issue first (clearStatus): the attempt may have got the label of
+// the wait on the way here — by the wait for the unconfirmed stop of a call —, the ready label
+// may have stayed since the issue was issued, and nobody is asked any more. An open notice is
+// withdrawn. A call whose stop nobody confirmed keeps the slot, as any unknown stop does,
+// until a check confirms it.
 func (d *Dispatcher) unsuccessful(ctx context.Context, attempt store.Attempt, call store.Call,
 	reason string) (Result, error) {
-	if err := d.unlabel(ctx, attempt); err != nil {
+	if err := d.clearStatus(ctx, attempt); err != nil {
 		return Result{}, err
 	}
 	opened, err := d.store.AttemptNotices(ctx, attempt.ID, store.NoticeOpen)

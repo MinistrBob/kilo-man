@@ -265,8 +265,8 @@ func judgeClosing(task store.Task, issue github.Issue, events []github.Event, cl
 func (d *Dispatcher) askClosing(ctx context.Context, attempt store.Attempt, task store.Task,
 	decision *Decision) (MergeResult, error) {
 	n := d.closingNotice(task, attempt)
-	if err := d.github.AddLabels(ctx, d.config.Repo, task.Number, []string{store.LabelNeedsHuman}); err != nil {
-		return MergeResult{}, fmt.Errorf("переход к ожиданию человека не сохранён, задача %d: %w", task.ID, err)
+	if err := d.toHumanLabel(ctx, task); err != nil {
+		return MergeResult{}, err
 	}
 	if _, _, err := d.store.WaitForDecision(ctx, n); err != nil {
 		return MergeResult{}, err
@@ -369,8 +369,9 @@ func (d *Dispatcher) closeNotice(ctx context.Context, latest store.Notice) error
 
 // closedIssue completes the task: the event of the closing is recorded as what confirmed it,
 // the open notice of the wait — if the task waited for a human — is resolved by the closing
-// itself, the label leaves the issue and the journal gets the stage done. A step that is cut
-// off in between finds the same event again and completes the task without asking anything.
+// itself, every label of status leaves the issue (clearStatus) and the journal gets the stage
+// done. A step that is cut off in between finds the same event again and completes the task
+// without asking anything.
 func (d *Dispatcher) closedIssue(ctx context.Context, attempt store.Attempt, task store.Task,
 	event github.Event) (Result, error) {
 	if err := d.store.ClosingConfirmed(ctx, attempt.ID, event.ID, event.At, event.Actor); err != nil {
@@ -398,7 +399,7 @@ func (d *Dispatcher) closedIssue(ctx context.Context, attempt store.Attempt, tas
 		}
 	}
 	if d.config.Exception != nil {
-		if err := d.unlabel(ctx, attempt); err != nil {
+		if err := d.clearStatus(ctx, attempt); err != nil {
 			return Result{}, err
 		}
 	}

@@ -966,8 +966,10 @@ func TestDispatchRecoverAndRecheck(t *testing.T) {
 		!strings.Contains(result.Reason, "не подтверждена") || !strings.Contains(result.Reason, "нет контейнера") {
 		t.Errorf("result = %+v; want needs-human с причиной сверки", result)
 	}
-	// The check read the state of the issue first, then set the label: no pull request was looked for.
-	if want := issueState11 + "|POST /repos/example/tp/issues/11/labels"; len(requests) != 2 || strings.Join(requests, "|") != want {
+	// The check read the state of the issue first, then set the label and read the labels of the
+	// issue after it — the other statuses leave: no pull request was looked for.
+	if want := issueState11 + "|POST /repos/example/tp/issues/11/labels|GET /repos/example/tp/issues/11/labels?page=1&per_page=100"; len(requests) != 3 ||
+		strings.Join(requests, "|") != want {
 		t.Errorf("GitHub = %q; want %q", requests, want)
 	}
 	// A repeated check and the step without a flag change nothing and turn to nobody but for the

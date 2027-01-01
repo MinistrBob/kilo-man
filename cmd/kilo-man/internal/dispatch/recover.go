@@ -261,8 +261,8 @@ func (d *Dispatcher) toHuman(ctx context.Context, attempt store.Attempt, call st
 	if err != nil {
 		return Result{}, err
 	}
-	if err := d.github.AddLabels(ctx, d.config.Repo, task.Number, []string{store.LabelNeedsHuman}); err != nil {
-		return Result{}, fmt.Errorf("переход к ожиданию человека не сохранён, задача %d: %w", task.ID, err)
+	if err := d.toHumanLabel(ctx, task); err != nil {
+		return Result{}, err
 	}
 	if _, err := d.store.ToHuman(ctx, attempt.ID, call.ID, cause); err != nil {
 		return Result{}, err
@@ -532,16 +532,4 @@ func (d *Dispatcher) returning(ctx context.Context, attempt store.Attempt, recor
 		return nil
 	}
 	return d.unlabel(ctx, attempt)
-}
-
-// unlabel takes the label of the human off the issue of the task.
-func (d *Dispatcher) unlabel(ctx context.Context, attempt store.Attempt) error {
-	task, err := d.store.TaskByID(ctx, attempt.TaskID)
-	if err != nil {
-		return err
-	}
-	if err := d.github.RemoveLabels(ctx, d.config.Repo, task.Number, []string{store.LabelNeedsHuman}); err != nil {
-		return fmt.Errorf("возврат из ожидания человека не сохранён, задача %d: %w", task.ID, err)
-	}
-	return nil
 }

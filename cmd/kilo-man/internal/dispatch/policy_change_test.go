@@ -457,10 +457,11 @@ func TestTheWaitForTheMergeApprovalSurvivesTheChangeOfThePolicy(t *testing.T) {
 // 26.12.2026: the attempt waits for the decision under version A of the policy, the owner
 // changes the policy to version B, and the round without an answer issues the notice anew under
 // B — the same question and object version, a new identifier —; the rejection by the new
-// identifier ends the attempt without success and takes the label status:needs-human off. The
-// label status:ready that stayed on does not issue the task again; the owner takes it off and
-// puts it again, and the next round issues the task anew — a new attempt that the service leads
-// from the developer's call in the former worktree, with the former pull request.
+// identifier ends the attempt without success and takes every label of status off the issue:
+// status:needs-human and the status:ready that stood next to it. The stand of the poll still
+// lists the issue by status:ready, and the label does not issue the task again; the owner takes
+// it off and puts it again, and the next round issues the task anew — a new attempt that the
+// service leads from the developer's call in the former worktree, with the former pull request.
 func TestTheServiceLeadsTheTaskThroughTheChangedPolicyToItsNewIssueByTheLabel(t *testing.T) {
 	s := serviceFixtureOf(t, nil, true)
 	f := s.fixture
@@ -509,7 +510,10 @@ func TestTheServiceLeadsTheTaskThroughTheChangedPolicyToItsNewIssueByTheLabel(t 
 	}
 	reissued := list[1]
 
-	// Отказ по новому идентификатору: попытка без успеха, метка status:needs-human снята, решение не отозвано.
+	// Отказ по новому идентификатору: попытка без успеха, с issue сняты обе метки статуса —
+	// status:needs-human и status:ready, стоявшая рядом (стенд показывает её всё ещё на месте),
+	// — решение не отозвано.
+	f.gh.unlabeled, f.gh.removed = nil, nil
 	f.gh.discussion = []github.Comment{answer(reissued.ID, notice.ActionReject, reissued.Version, "MinistrBob",
 		laterThanEveryCall(f))}
 	got := stepOf(t, s.round())
@@ -517,8 +521,10 @@ func TestTheServiceLeadsTheTaskThroughTheChangedPolicyToItsNewIssueByTheLabel(t 
 		t.Fatalf("шаг после отказа по новому идентификатору = %+v; want %s по отказу владельца", got,
 			store.StageUnsuccessful)
 	}
-	if len(f.gh.unlabeled) != 1 || labelled(f) {
-		t.Errorf("снятий %d, метка на месте %t; want метка снята", len(f.gh.unlabeled), labelled(f))
+	if len(f.gh.unlabeled) != 2 || labelled(f) || !reflect.DeepEqual(f.gh.removed,
+		[]string{store.LabelNeedsHuman, queue.DefaultLabel}) {
+		t.Errorf("снятий %d (%v), метка на месте %t; want сняты %s, затем %s", len(f.gh.unlabeled), f.gh.removed,
+			labelled(f), store.LabelNeedsHuman, queue.DefaultLabel)
 	}
 	if decision, err := s.st.Decision(ctx, reissued.ID); err != nil || decision.Action != notice.ActionReject ||
 		!decision.RevokedAt.IsZero() || decision.PolicyVersion != settings.Version {
@@ -529,7 +535,8 @@ func TestTheServiceLeadsTheTaskThroughTheChangedPolicyToItsNewIssueByTheLabel(t 
 		t.Fatalf("попытка = %+v; want %s", former, store.StageUnsuccessful)
 	}
 
-	// Метка status:ready, оставшаяся на issue, не выдаёт задачу снова.
+	// Метка status:ready, которую стенд опроса ещё показывает на issue, не выдаёт задачу снова:
+	// её событие раньше конца попытки.
 	if round := s.round(); round.Poll == nil || len(round.Poll.Outcomes) != 1 ||
 		round.Poll.Outcomes[0].State != queue.OutcomeRepeated || round.Poll.Outcomes[0].Attempt != former.ID {
 		t.Errorf("опрос с оставшейся меткой = %+v; want повтор попытки %d", round.Poll, former.ID)
