@@ -1,7 +1,8 @@
 # Сверка после перезапуска судит о вызове по записям вызовов, а не только по журналу
 
 Компоненты и пути: Диспетчер — `cmd/kilo-man/internal/dispatch/recover.go` (`Recover`, `Recheck`,
-`unsettled`, `waitedCall`, `settle`), `dispatch.go` (`Step`, `failedBeforeStart`, `failedFirstCall`,
+`unsettled`, `undecided`, `lastInterrupt`, `waitedCall`, `settle`, `settled`, `returning`),
+`dispatch.go` (`Step`, `failedBeforeStart`, `failedFirstCall`,
 `unverifiedReview`, `unentered`, `rework`); хранилище — `cmd/kilo-man/internal/store/history.go`
 (`Interrupt`, `Resume`, `PendingResume`, `UnjournaledCall`, `migrate`, вид записей журнала `kind`) и
 `store.go` (`Call`, `SettleCall`, `PostCall`, `SaveCallReport`, время сверки `stop_checked_at`,
@@ -29,11 +30,20 @@
 задача оставалась бы в прежней стадии без записи о прерывании, а попытка в `needs-human` — без
 возврата.
 
+Третья ловушка — окно из одной записи внутри самого решения (#99): сверка записала
+`Interrupt`, а на записи стадии КМ остановился. Попытка осталась в `developing` с записью о
+вызове, но `UnjournaledCall` ищет вызов **без** записей и уже не находит его: `Step` идёт в
+`develop()` и выдаёт второго developer, `Recover` молча возвращает `developing`, `Recheck`
+отвечает `ErrNoInterruptedCall`. Существовало до PR #96; PR #96 вынес из окна снимок, но между
+двумя записями осталась сама запись стадии.
+
 ## Как распознать
 
 `Recover` возвращает сохранённое состояние без ошибки, но в журнале нет записи о прерывании
 вызова; `Recheck` для попытки в `needs-human` отвечает `ErrNoInterruptedCall`, хотя метка стоит и
-возврат не завершён; в `reviewing` запускается второй reviewer при уже опубликованном вердикте.
+возврат не завершён; в `reviewing` запускается второй reviewer при уже опубликованном вердикте;
+в `developing` с записью о прерывании последней записью следующий `Step` запускает второго
+developer.
 
 ## Как правильно
 
@@ -213,7 +223,43 @@
      передачи), `TestContainerCallRunsThroughExecutorAndRemovesContainer`,
      `TestContainerCallKeepsTheReportOfARoleThatEndedBeforeItsProcess` (время передачи и отчёта
      ставятся), `TestContainerCallKeepsNoReportWhenTheExecutorLostTheCall`,
-     `TestContainerCallEndsAtOnceWhenTheContainerVanishesDuringThePoll` и
-     `TestContainerCallEndsAfterBoundedSilenceOfTheExecutor` (время передачи без отчёта),
-     `TestContainerCallEndsWhenThePostCannotBeRecorded` (ветка ошибки `PostCall`),
-     `TestRecheckKeepsTheTimeOfItsConfirmation` (`internal/runner/container_calls_test.go`).
+      `TestContainerCallEndsAtOnceWhenTheContainerVanishesDuringThePoll` и
+      `TestContainerCallEndsAfterBoundedSilenceOfTheExecutor` (время передачи без отчёта),
+      `TestContainerCallEndsWhenThePostCannotBeRecorded` (ветка ошибки `PostCall`),
+      `TestRecheckKeepsTheTimeOfItsConfirmation` (`internal/runner/container_calls_test.go`).
+8. Окно между записью о прерывании и записью стадии (#99) закрывается третьим путём поиска в
+   `unsettled` — по последней записи журнала. В `developing` запись о прерывании не бывает
+   последней: за ней всегда идёт запись ожидания PR или цикла открытого PR. Поэтому, когда
+   `UnjournaledCall` не нашёл вызов без записи, а попытка стоит в `developing`, читается
+   последняя запись (`lastInterrupt`): вид `interrupt`, роль developer, стадия `developing` —
+   значит КМ остановился между этой записью и записью решения. Вызов берётся из неё
+   (`undecided`), а `settled` для `developing` ставит `recovery.recorded`, когда эта запись
+   называет тот же вызов, — `Interrupt` не повторяется (иначе `ErrInvalid`: прерывание уже
+   записано), снимок и GitHub повторяются, запись стадии пишется. Без исправления все девять
+   комбинаций «обрыв в `Recover`/`Recheck`/`Step`, затем каждая из трёх команд» выдают второго
+   developer или оставляют `developing`.
+   - Почему только `developing`. В `rework` запись о прерывании — последнее слово журнала:
+     `recoveredRework` при неподвижном HEAD на ней и заканчивает, и следующий шаг продолжает
+     вызов (`PendingResume`); поиск по ней приводил бы каждый следующий шаг снова в сверку
+     вместо продолжения. В `reviewing` вызов без вердикта ищет `unverifiedReview` своим путём
+     (пункт 3), и окно между записью о прерывании и записью решения там этой правкой не
+     закрывалось — отдельная задача.
+   - «Возврат из ожидания человека» теперь читается по стадии попытки, а не по `recorded`:
+     `returning` снимает метку только попытке в `needs-human`, `failedFirstCall` идёт в
+     `needsHuman`, когда попытка не в `needs-human`. В окне `recorded` у попытки в `developing`
+     означает лишь «запись уже есть» — метки на issue не было, и запроса на её снятие нет.
+   - Обрыв на любом шаге сверки (снятие метки → запись о прерывании → запись стадии) оставляет
+     состояние, из которого сверка приходит к тому же ожиданию PR: после снятия метки — попытка
+     в `needs-human` без метки, возврат завершает только `Recheck` (`Recover` в ожидании
+     человека возвращает сохранённое состояние по контракту); после записи о прерывании —
+     попытка в `developing` с одной записью, вызов по ней находят `Recover`, `Recheck` и `Step`;
+     после записи стадии — обычное ожидание PR. Вызов во всех случаях находится журналом, без
+     сверки исполнителем.
+   - Проверка (`cmd/kilo-man/internal/dispatch/dispatch_test.go`):
+     `TestACutOffBetweenTheInterruptionAndTheWaitIssuesNoSecondDeveloper` (девять комбинаций,
+     с утверждением, что `UnjournaledCall` после обрыва отвечает `ErrNotFound`),
+     `TestACutOffAtAnyStepOfTheCheckLeavesOneStateToRecover` (три точки обрыва — одно
+     состояние, с промежуточными утверждениями о том, что осталось после обрыва). Обрыв перед
+     записью стадии в тестах делает триггер `BEFORE INSERT ON events WHEN NEW.kind = ''`
+     (`refusedStageEntry`): записи других видов, включая `interrupt`, проходят — как при
+     реальном обрыве, когда транзакция `Interrupt` уже зафиксирована.

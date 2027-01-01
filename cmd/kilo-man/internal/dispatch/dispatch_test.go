@@ -2,9 +2,11 @@ package dispatch
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -934,6 +936,234 @@ func TestACallWithTheSessionOfAPollIsNoCallThatFailedBeforeTheStart(t *testing.T
 			if got := failedBeforeStart(tc.call); got != tc.want {
 				t.Errorf("failedBeforeStart(%+v) = %t; want %t", tc.call, got, tc.want)
 			}
+		})
+	}
+}
+
+// stageRefused is the text of the refusal of the entry of a stage that refusedStageEntry installs.
+const stageRefused = "запись стадии недоступна"
+
+// refusedStageEntry makes the database refuse every plain entry of a stage in the journal, as a
+// coordinator that stopped right before that entry does: the attempt and the journal stay as
+// they were after the entry before it. The entries of other kinds — the entry about the
+// interruption among them — pass. end removes the refusal.
+func refusedStageEntry(t *testing.T, f *fixture) func() {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+url.PathEscape(f.dbPath)+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("open %s: %v", f.dbPath, err)
+	}
+	drop := func() {
+		if _, err := db.Exec(`DROP TRIGGER IF EXISTS refuse_stage_entry`); err != nil {
+			t.Errorf("DROP TRIGGER error = %v", err)
+		}
+	}
+	if _, err := db.Exec(`CREATE TRIGGER refuse_stage_entry BEFORE INSERT ON events
+		WHEN NEW.kind = '' BEGIN SELECT RAISE(ABORT, '` + stageRefused + `'); END`); err != nil {
+		t.Fatalf("CREATE TRIGGER error = %v", err)
+	}
+	t.Cleanup(func() {
+		drop()
+		db.Close()
+	})
+	return drop
+}
+
+// expectTheWaitForThePullRequest checks the state every way out of the cut-off check ends in:
+// the attempt waits for the pull request of the one call of the developer, the journal names
+// the interruption of the call once in the developing and the wait after it — the entries of
+// the wait for the human apart —, the label of the human is off the issue after unlabeled
+// requests to take it off, and the local diff of the call is kept.
+func expectTheWaitForThePullRequest(t *testing.T, f *fixture, call store.Call, unlabeled int) {
+	t.Helper()
+	f.expectStage(store.StageWaitingPR, "", "не найден")
+	if len(f.roles.commands) != 0 || f.interruptions(call.ID) != 1 {
+		t.Errorf("команд %d, записей о прерывании %d; want без второй выдачи и с одной записью",
+			len(f.roles.commands), f.interruptions(call.ID))
+	}
+	entries := journal(t, f)
+	var kept, waited int
+	for _, entry := range entries {
+		if entry.CallID != call.ID {
+			t.Errorf("запись журнала = %+v; want с вызовом %d", entry, call.ID)
+			continue
+		}
+		switch {
+		case entry.Kind == store.EventInterrupt && entry.Stage == store.StageDeveloping:
+			kept++
+		case entry.Kind == "" && entry.Stage == store.StageWaitingPR:
+			waited++
+		}
+	}
+	if kept != 1 || waited != 1 || len(entries) == 0 || entries[len(entries)-1].Stage != store.StageWaitingPR {
+		t.Errorf("журнал = %+v; want запись о прерывании в developing и последняя запись ожидания PR, по одной с вызовом %d",
+			entries, call.ID)
+	}
+	if len(f.gh.labels) != 0 || len(f.gh.unlabeled) != unlabeled {
+		t.Errorf("метки %v, снятий %v; want метки нет и %d снятий", f.gh.labels, f.gh.unlabeled, unlabeled)
+	}
+	if diff, err := f.st.Snapshot(context.Background(), f.attempt.ID); err != nil || diff.CallID != call.ID {
+		t.Errorf("Snapshot() = %+v, %v; want снимок вызова %d", diff, err, call.ID)
+	}
+}
+
+// waitedForTheHuman leaves the attempt of the first call of the developer waiting for the human:
+// the call was active, the check after the restart could not confirm its stop, the label is on
+// the issue, and the journal keeps the entry about the interruption in the developing and the
+// entry of the wait. The executor confirms the stop from now on, as after the operator stopped
+// the container.
+func waitedForTheHuman(t *testing.T, f *fixture) store.Call {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := f.roles.Assign(ctx, f.task.ID, f.config.Worktree, branch); err != nil {
+		t.Fatalf("Assign() error = %v", err)
+	}
+	if _, err := f.st.TakeSlot(ctx, f.attempt.ID, 1); err != nil {
+		t.Fatalf("TakeSlot() error = %v", err)
+	}
+	call := f.interrupt(runner.RoleDeveloper)
+	f.roles.recheckErr = fmt.Errorf("попытка %d: %w: контейнер вызова %d продолжает работать",
+		f.attempt.ID, store.ErrCallActive, call.ID)
+	if _, err := f.d.Recover(ctx, f.task.ID); err != nil {
+		t.Fatalf("Recover() error = %v", err)
+	}
+	f.expectStage(store.StageNeedsHuman, "", "не подтверждена")
+	if len(f.gh.labels) != 1 {
+		t.Fatalf("метки = %v; want метка ожидания человека", f.gh.labels)
+	}
+	f.roles.recheckErr = nil
+	return call
+}
+
+// TestACutOffBetweenTheInterruptionAndTheWaitIssuesNoSecondDeveloper pins the window of the
+// settled check between the entry about the interruption and the entry of the wait for the pull
+// request: a coordinator that stopped there leaves the attempt in the developing with the entry
+// about the call, and UnjournaledCall no longer knows the call. The next check — the one after
+// the restart, the one on request of the operator or the next step — finds the call by that
+// entry: the entry is not written twice, the label is not touched and no second developer is
+// issued. Without the fix every of the nine ways issues the second developer or keeps the
+// attempt in the developing.
+func TestACutOffBetweenTheInterruptionAndTheWaitIssuesNoSecondDeveloper(t *testing.T) {
+	for _, first := range firstCallWays {
+		for _, next := range firstCallWays {
+			t.Run(first.name+" cut off, then "+next.name, func(t *testing.T) {
+				f := newFixture(t, 0)
+				call := f.stoppedCall(refusal)
+				end := refusedStageEntry(t, f)
+				if _, err := first.again(f); err == nil || !strings.Contains(err.Error(), stageRefused) {
+					t.Fatalf("%s() до записи стадии error = %v; want отказ записи стадии", first.name, err)
+				}
+				// Что осталось после обрыва: попытка в developing с одной записью о прерывании вызова.
+				f.expectStage(store.StageDeveloping, "", "")
+				if entries := journal(t, f); len(entries) != 1 || entries[0].Kind != store.EventInterrupt ||
+					entries[0].Stage != store.StageDeveloping || entries[0].CallID != call.ID {
+					t.Fatalf("журнал после обрыва = %+v; want одна запись о прерывании вызова %d в developing", entries, call.ID)
+				}
+				if _, err := f.st.UnjournaledCall(context.Background(), f.attempt.ID, runner.RoleDeveloper); !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("UnjournaledCall() после обрыва error = %v; want %v: у вызова уже есть запись", err, store.ErrNotFound)
+				}
+				end()
+
+				result, err := next.again(f)
+				if err != nil || result.Stage != store.StageWaitingPR {
+					t.Fatalf("%s() после обрыва = %+v, %v; want ожидание PR", next.name, result, err)
+				}
+				expectTheWaitForThePullRequest(t, f, call, 0)
+
+				// Штатный шаг продолжает ожидание, ничего не выдавая.
+				if kept := f.step(); kept != result {
+					t.Errorf("Step() после сверки = %+v; want %+v", kept, result)
+				}
+				expectTheWaitForThePullRequest(t, f, call, 0)
+			})
+		}
+	}
+}
+
+// TestACutOffAtAnyStepOfTheCheckLeavesOneStateToRecover goes over the sequence of the settled
+// check of the first call of the developer — on the way back from the human the label comes off
+// first, then the entry about the interruption is written where it was not there yet, then the
+// entry of the stage follows — and stops the coordinator after each of its steps. The check
+// after the restart brings every state to the same one — the wait for the pull request of the
+// one call, with one entry about its interruption, the label off and no second developer —,
+// finds the call by the journal and not by the executor, and the step after it keeps the state.
+// The check is the one on request of the operator for an attempt that waits for the human, as
+// only it repeats the check there, and the one after the restart otherwise.
+func TestACutOffAtAnyStepOfTheCheckLeavesOneStateToRecover(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		waited  bool     // the attempt waited for the human before the check: its label is on
+		refused bool     // the entry of the stage is refused: the coordinator stopped before it
+		stage   string   // where the attempt stands after the cut
+		kinds   []string // the kinds of the entries of the journal after the cut
+		off     int      // the requests to take the label off made before the cut
+	}{
+		{name: "after the label came off", waited: true, refused: true, stage: store.StageNeedsHuman,
+			kinds: []string{store.EventInterrupt, store.EventInterrupt}, off: 1},
+		{name: "after the entry about the interruption", refused: true, stage: store.StageDeveloping,
+			kinds: []string{store.EventInterrupt}},
+		{name: "after the entry of the stage", stage: store.StageWaitingPR,
+			kinds: []string{store.EventInterrupt, ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, 0)
+			ctx := context.Background()
+			onRequest := func() (Result, error) { return f.d.Recheck(ctx, f.task.ID) }
+			afterRestart := func() (Result, error) { return f.d.Recover(ctx, f.task.ID) }
+			cut, again := afterRestart, afterRestart
+			var call store.Call
+			if tc.waited {
+				call = waitedForTheHuman(t, f)
+				cut, again = onRequest, onRequest
+			} else {
+				call = f.stoppedCall(refusal)
+			}
+			var end func() = func() {}
+			if tc.refused {
+				end = refusedStageEntry(t, f)
+			}
+			result, err := cut()
+			end()
+			if tc.refused {
+				if err == nil || !strings.Contains(err.Error(), stageRefused) {
+					t.Fatalf("сверка до записи стадии error = %v; want отказ записи стадии", err)
+				}
+			} else if err != nil || result.Stage != store.StageWaitingPR {
+				t.Fatalf("сверка = %+v, %v; want ожидание PR", result, err)
+			}
+
+			// Что осталось после обрыва на этом шаге.
+			f.expectStage(tc.stage, "", "")
+			entries := journal(t, f)
+			kinds := make([]string, len(entries))
+			for i, entry := range entries {
+				kinds[i] = entry.Kind
+			}
+			if !slices.Equal(kinds, tc.kinds) || len(f.gh.labels) != 0 || len(f.gh.unlabeled) != tc.off {
+				t.Fatalf("после обрыва журнал = %+v, метки %v, снятий %v; want записи видов %q, метки нет, снятий %d",
+					entries, f.gh.labels, f.gh.unlabeled, tc.kinds, tc.off)
+			}
+			checks := len(f.roles.rechecks)
+
+			// Сверка завершает решение по журналу, без сверки вызова исполнителем.
+			after, err := again()
+			if err != nil || after.Stage != store.StageWaitingPR {
+				t.Fatalf("сверка после обрыва = %+v, %v; want ожидание PR", after, err)
+			}
+			if len(f.roles.rechecks) != checks {
+				t.Errorf("сверок вызова исполнителем %d, было %d; want вызов найден журналом, без сверки",
+					len(f.roles.rechecks), checks)
+			}
+			off := tc.off
+			if tc.waited {
+				// The label that was taken off before the cut is asked off again on the way back.
+				off++
+			}
+			expectTheWaitForThePullRequest(t, f, call, off)
+			if kept := f.step(); kept != after {
+				t.Errorf("Step() после сверки = %+v; want %+v", kept, after)
+			}
+			expectTheWaitForThePullRequest(t, f, call, off)
 		})
 	}
 }
