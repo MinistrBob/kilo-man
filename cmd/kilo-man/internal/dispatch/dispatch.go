@@ -299,9 +299,10 @@ func (d *Dispatcher) develop(ctx context.Context, attempt store.Attempt, handed 
 // refused the label, or the process was cut off after the call ended —, so the settled check
 // that finds the call again comes here too. That check may come to an attempt that waits for the
 // human already because the stop of the call was not confirmed: without a policy the label
-// stands then, and only the cause changes, as long as it changed. With the policy of a project
-// the exception goes its way again: by the flag human.exception the attempt ends without
-// success, or the notice is stored for the cause and the label stands as it is.
+// stands then, and only the cause changes, as long as it changed. An attempt that did not wait
+// for the human gets the label and the entry, whatever the journal says of the call. With the
+// policy of a project the exception goes its way again: by the flag human.exception the attempt
+// ends without success, or the notice is stored for the cause and the label stands as it is.
 func (d *Dispatcher) failedFirstCall(ctx context.Context, attempt store.Attempt, r recovery) (Result, error) {
 	cause := "вызов developer первой выдачи завершён с ошибкой: " + r.call.Err
 	if d.config.Exception != nil && !d.config.Exception.Human {
@@ -309,7 +310,7 @@ func (d *Dispatcher) failedFirstCall(ctx context.Context, attempt store.Attempt,
 		// leaves the issue inside unsuccessful.
 		return d.unsuccessful(ctx, attempt, r.call, cause+d.config.Exception.coordinatorDecision())
 	}
-	if d.config.Exception != nil || !r.recorded {
+	if d.config.Exception != nil || attempt.Stage != store.StageNeedsHuman {
 		return d.needsHuman(ctx, attempt, r.call, cause)
 	}
 	waited := Result{Stage: store.StageNeedsHuman, Reason: cause, SHA: attempt.SHA}

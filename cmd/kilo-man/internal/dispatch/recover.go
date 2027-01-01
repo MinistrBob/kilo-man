@@ -85,11 +85,13 @@ func (d *Dispatcher) recheck(ctx context.Context, taskID int64) (Result, error) 
 
 // recovery is what the settled check knows about the call of the attempt: the call as the store
 // keeps it; whether the journal already names its interruption, as for an attempt that comes
-// back from the wait for the human; whether this very check confirmed the stop of the call; and
-// whether the check runs after a restart of the coordinator, as Recover and Recheck do. Without
-// checked the call ended before and nothing says the restart cut it off: after a restart another
-// process of the coordinator confirmed its stop, and in a plain Step the call ended and the
-// step that followed it failed before it saved the entry.
+// back from the wait for the human and for one in the developing whose journal ends with that
+// entry because the coordinator stopped before the entry of the decision; whether this very
+// check confirmed the stop of the call; and whether the check runs after a restart of the
+// coordinator, as Recover and Recheck do. Without checked the call ended before and nothing says
+// the restart cut it off: after a restart another process of the coordinator confirmed its stop,
+// and in a plain Step the call ended and the step that followed it failed before it saved the
+// entry.
 type recovery struct {
 	call      store.Call
 	recorded  bool
@@ -103,10 +105,12 @@ type recovery struct {
 // before it saved its decision, the call ended and the step that followed it failed before
 // its entry, or the executor was handed the call over and its run ended it (Launched) — the
 // step takes that one up as the result of a call it made. The call is then the last one of
-// its role that started after the last entry of the journal and got no entry. A call without
-// a confirmed stop is looked for in every stage; a confirmed one only where the dispatcher
-// issues the role of the stage, since the reviewer without an entry is checked with its
-// verdict. A call of ID 0 means the attempt has none.
+// its role that started after the last entry of the journal and got no entry, or — in the
+// developing only — the one whose entry about the interruption is the last entry of the
+// journal: the coordinator stopped between it and the entry of the decision that ends the
+// developing. A call without a confirmed stop is looked for in every stage; a confirmed one
+// only where the dispatcher issues the role of the stage, since the reviewer without an entry
+// is checked with its verdict. A call of ID 0 means the attempt has none.
 func (d *Dispatcher) unsettled(ctx context.Context, attempt store.Attempt) (store.Call, bool, error) {
 	call, err := d.store.UnconfirmedCall(ctx, attempt.ID)
 	if err == nil {
@@ -133,7 +137,13 @@ func (d *Dispatcher) unsettled(ctx context.Context, attempt store.Attempt) (stor
 	}
 	lost, err := d.store.UnjournaledCall(ctx, attempt.ID, role)
 	if errors.Is(err, store.ErrNotFound) {
-		return store.Call{}, false, nil
+		if attempt.Stage != store.StageDeveloping {
+			// In the rework the entry about the interruption is the last word of the journal:
+			// the next step continues the call from there.
+			return store.Call{}, false, nil
+		}
+		call, err := d.undecided(ctx, attempt)
+		return call, false, err
 	}
 	if err != nil {
 		return store.Call{}, false, err
@@ -149,6 +159,38 @@ func (d *Dispatcher) unsettled(ctx context.Context, attempt store.Attempt) (stor
 		}
 	}
 	return lost, false, nil
+}
+
+// undecided returns the call of the developer whose entry about the interruption is the last
+// entry of the journal of the attempt in the developing. Every way out of the developing ends
+// with an entry — the wait for the pull request or the cycle of the open one —, so an attempt
+// that still stands there with that entry as the last one was cut off between the two: the
+// call is still the one to settle, and its entry is not written again. A call of ID 0 means
+// the journal ends with another entry, or has none.
+func (d *Dispatcher) undecided(ctx context.Context, attempt store.Attempt) (store.Call, error) {
+	last, found, err := d.lastInterrupt(ctx, attempt)
+	if err != nil || !found {
+		return store.Call{}, err
+	}
+	return d.store.Call(ctx, last.CallID)
+}
+
+// lastInterrupt is the last entry of the journal of the attempt in the developing when it is
+// the entry about the interruption of a call of the developer there; found says there is one.
+func (d *Dispatcher) lastInterrupt(ctx context.Context, attempt store.Attempt) (store.Event, bool, error) {
+	events, err := d.store.Events(ctx, attempt.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return store.Event{}, false, nil
+	}
+	if err != nil {
+		return store.Event{}, false, err
+	}
+	last := events[len(events)-1]
+	if last.Kind != store.EventInterrupt || last.CallID == 0 || last.Role != runner.RoleDeveloper ||
+		last.Stage != store.StageDeveloping {
+		return store.Event{}, false, nil
+	}
+	return last, true, nil
 }
 
 // waitedCall returns the call the attempt waits for the human for because its stop is not
@@ -207,7 +249,9 @@ func (d *Dispatcher) settle(ctx context.Context, attempt store.Attempt, call sto
 
 // settled decides what becomes of the attempt whose call is confirmed stopped. The decision is
 // taken for the stage the attempt stands in, or for the one it came to the human from, where
-// its interrupted call already has its entry. Every request to GitHub is made before the
+// its interrupted call already has its entry; the developing has it too when the coordinator
+// stopped between that entry and the entry of the decision, which leaves it as the last entry
+// of the journal. Every request to GitHub is made before the
 // attempt changes: an attempt that waits for the human gets the label off the issue only once
 // nothing else can fail, right before its entries, and keeps the label when the decision keeps
 // it waiting for the human.
@@ -219,6 +263,12 @@ func (d *Dispatcher) settled(ctx context.Context, attempt store.Attempt, r recov
 			return Result{}, err
 		}
 		from, r.recorded = former, true
+	} else if from == store.StageDeveloping {
+		last, found, err := d.lastInterrupt(ctx, attempt)
+		if err != nil {
+			return Result{}, err
+		}
+		r.recorded = found && last.CallID == r.call.ID
 	}
 	switch from {
 	case store.StageDeveloping:
@@ -278,7 +328,11 @@ func (d *Dispatcher) toHuman(ctx context.Context, attempt store.Attempt, call st
 // snapshot is kept before any entry is written, so that a snapshot that fails leaves the
 // attempt and its journal as they stood and the next check finds the call by its records
 // instead of issuing a second developer: once the entry about the interruption names the call,
-// only the entry of the wait may follow, as before. A failure
+// only the entry of the wait may follow, as before. A coordinator that stops between the two
+// leaves the attempt in the developing with that entry as the last one of the journal: the
+// next check finds the call by it (unsettled) and writes the entry of the wait without a
+// second entry about the interruption and without a request for the label, which was never
+// put. A failure
 // of GitHub ends the check before anything changes: it does not say that there is no pull
 // request. A first call that failed before the role
 // started goes to the human instead, as on the step that saw it: that step may have failed on
@@ -306,7 +360,7 @@ func (d *Dispatcher) recoveredDeveloping(ctx context.Context, attempt store.Atte
 			return Result{}, err
 		}
 	}
-	if err := d.returning(ctx, attempt, r.recorded); err != nil {
+	if err := d.returning(ctx, attempt); err != nil {
 		return Result{}, err
 	}
 	if err := d.interrupted(ctx, attempt.ID, r.call, r.recorded,
@@ -371,7 +425,7 @@ func (d *Dispatcher) recoveredRework(ctx context.Context, attempt store.Attempt,
 	if !moved {
 		cause = d.cutOff(what, verb, r, "HEAD PR не изменился, продолжится в той же ветке, PR и сессии")
 	}
-	if err := d.returning(ctx, attempt, r.recorded); err != nil {
+	if err := d.returning(ctx, attempt); err != nil {
 		return Result{}, err
 	}
 	if err := d.interrupted(ctx, attempt.ID, call, r.recorded, cause); err != nil {
@@ -424,7 +478,7 @@ func (d *Dispatcher) recoveredReviewing(ctx context.Context, attempt store.Attem
 	// The label leaves only on a way that leads the attempt away from the human: a new cycle or
 	// a wait for a new reviewer. A verdict keeps it until the verdict says where the attempt goes.
 	if moved || check.reason != "" {
-		if err := d.returning(ctx, attempt, r.recorded); err != nil {
+		if err := d.returning(ctx, attempt); err != nil {
 			return Result{}, err
 		}
 	}
@@ -525,10 +579,13 @@ func (d *Dispatcher) formerStage(ctx context.Context, attempt store.Attempt) (st
 }
 
 // returning takes the label of the human off the issue of an attempt that comes back from the
-// wait for the human. It is called once every request to GitHub is made: while the label stays,
-// the attempt stays in needs-human, and a later Recheck ends the return.
-func (d *Dispatcher) returning(ctx context.Context, attempt store.Attempt, recorded bool) error {
-	if !recorded {
+// wait for the human, as its stage says. It is called once every request to GitHub is made:
+// while the label stays, the attempt stays in needs-human, and a later Recheck ends the return.
+// An attempt that did not wait for the human gets no request: the label was never put on its
+// issue, as for one in the developing that the coordinator stopped before the entry of the
+// decision.
+func (d *Dispatcher) returning(ctx context.Context, attempt store.Attempt) error {
+	if attempt.Stage != store.StageNeedsHuman {
 		return nil
 	}
 	return d.unlabel(ctx, attempt)
