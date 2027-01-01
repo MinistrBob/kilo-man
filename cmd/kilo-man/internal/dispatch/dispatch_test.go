@@ -62,9 +62,9 @@ type fakeGitHub struct {
 	// compared is what Compare answers of the working branch and the commit of the merge it is
 	// compared with — the branch is that commit when none is set —; compareErr refuses the
 	// comparison, and compares collects the ones asked for as "<repo> <base>...<head>".
-	compared  github.Comparison
+	compared   github.Comparison
 	compareErr error
-	compares  []string
+	compares   []string
 	// branch is the commit of the working branch as GitHub reports it now.
 	branch     string
 	branchErr  error

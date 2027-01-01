@@ -402,8 +402,8 @@ func TestTheServiceCompletesTheAttemptTheCoordinatorFinishedByHandAndIssuesTheDe
 	}
 	open, _, err := s.st.WaitForDecision(ctx, store.Notice{RepoID: "R_kgDOB", AttemptID: reserved.Attempt.ID,
 		Kind: ExceptionKind, Object: "issue #21", Version: headA, Reason: cause, Question: "Продолжить или прекратить?",
-		Options:  []store.Option{{Action: notice.ActionApprove, Title: "продолжить"}, {Action: notice.ActionReject, Title: "прекратить"}},
-		Number: 21, Discussion: "https://github.com/example/tp/issues/21", PolicyVersion: "policy-21"})
+		Options: []store.Option{{Action: notice.ActionApprove, Title: "продолжить"}, {Action: notice.ActionReject, Title: "прекратить"}},
+		Number:  21, Discussion: "https://github.com/example/tp/issues/21", PolicyVersion: "policy-21"})
 	if err != nil {
 		t.Fatalf("WaitForDecision() error = %v", err)
 	}

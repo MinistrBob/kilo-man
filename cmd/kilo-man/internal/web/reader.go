@@ -413,8 +413,8 @@ func (r *Reader) overview(ctx context.Context, st *store.Store, scope Scope, fil
 		}
 		row := TaskRow{TaskID: task.ID, Number: task.Number, Title: task.Title, URL: task.URL,
 			Milestone: milestoneOf(task.Body), CreatedAt: task.CreatedAt, Stage: where.stage,
-			Status:    where.status,
-			Reason:    where.reason, SHA: where.sha, ChangedAt: where.changed, Pull: where.pull, PullURL: where.pullURL}
+			Status: where.status,
+			Reason: where.reason, SHA: where.sha, ChangedAt: where.changed, Pull: where.pull, PullURL: where.pullURL}
 		if row.Milestone != "" && !contains(overview.Milestones, row.Milestone) {
 			overview.Milestones = append(overview.Milestones, row.Milestone)
 			if newest.IsZero() || row.ChangedAt.After(newest) {
