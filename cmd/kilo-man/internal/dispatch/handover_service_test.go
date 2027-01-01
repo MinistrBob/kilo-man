@@ -18,14 +18,19 @@ import (
 // the number of the issue of the task; labeled holds the issues the poll lists.
 type manyGitHub struct {
 	*serviceGitHub
-	labeled []int
-	issues  map[int]github.Issue
-	pulls   map[int]github.PullRequest
+	labeled  []int
+	issues   map[int]github.Issue
+	pulls    map[int]github.PullRequest
+	blockers map[int][]github.Issue // the predecessors of an issue by its number
+	bodies   map[int]string         // the body of an issue by its number, before the body of all
 }
 
 func (m *manyGitHub) issue(number int) github.Issue {
 	issue := github.Issue{RepoID: "R_kgDOB", IssueID: fmt.Sprintf("I_%d", number), Number: number,
 		Title: fmt.Sprintf("Задача %d", number), Body: issueBody}
+	if body, ok := m.bodies[number]; ok {
+		issue.Body = body
+	}
 	issue.URL = fmt.Sprintf("https://github.com/example/tp/issues/%d", number)
 	issue.State, issue.Author, issue.UpdatedAt = "open", "MinistrBob", labeledAt
 	return issue
@@ -66,6 +71,14 @@ func (m *manyGitHub) IssueEvents(context.Context, string, int) ([]github.Event, 
 
 func (m *manyGitHub) IssueLabels(context.Context, string, int) ([]string, error) {
 	return []string{queue.DefaultLabel}, nil
+}
+
+// BlockedBy answers the predecessors the test named by the number of the issue.
+func (m *manyGitHub) BlockedBy(_ context.Context, _ string, number int) ([]github.Issue, error) {
+	if m.asked != nil {
+		m.asked()
+	}
+	return m.blockers[number], nil
 }
 
 func (m *manyGitHub) PullRequestByHead(_ context.Context, _ string, head, base string) (github.PullRequest, error) {

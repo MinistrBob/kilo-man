@@ -78,7 +78,9 @@ type Report struct {
 // predecessor stands in the way. The reserve then reads the issue, its labels and its
 // predecessors again and issues only what stands as this verified reading. An issue that does
 // not pass is not issued and its input keeps the cause in SQLite, as an issue that finds the
-// slots busy; a label taken off before the reserve cancels the start with its cause kept. A
+// slots busy or a path or a shared resource of its section "Затрагивает" held by the active
+// attempt of another task — the poll goes on to the next issue, and the free slot goes to an
+// independent one; a label taken off before the reserve cancels the start with its cause kept. A
 // task with an active attempt is left as it is: after a reserve the label no longer concerns
 // the work. One exception returns a task to work: the label put on the issue again after its
 // attempt ended without success issues the task anew. When GitHub cannot be asked the poll

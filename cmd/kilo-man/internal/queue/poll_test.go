@@ -35,6 +35,7 @@ func unlabeled(id int, actor, label string, at time.Time) github.Event {
 type pollStandIn struct {
 	*standIn
 	body          string
+	bodies        map[int]string // the body of one issue by its number, before the body of all
 	listed        []github.Issue
 	listErr       error
 	asked         string
@@ -61,6 +62,9 @@ func (s *pollStandIn) Issue(ctx context.Context, repo string, number int) (githu
 	}
 	if s.body != "" {
 		issue.Body = s.body
+	}
+	if body, ok := s.bodies[number]; ok {
+		issue.Body = body
 	}
 	if s.issueReads >= 2 && s.again != nil {
 		issue = s.again(issue)
@@ -577,7 +581,9 @@ func TestPollLeavesTheAttemptAloneWhenTheLabelIsTakenOffAfterTheReserve(t *testi
 
 // TestPollRefusesTheIssueWithAPredecessorInTheWay covers the predecessors: an open one and one
 // whose state GitHub does not name stand in the way; a closed one stands in the way only while
-// the coordinator has not confirmed its result.
+// the coordinator has not confirmed its result, and one done outside the coordinator is
+// confirmed by the closing as completed — the evidence GitHub keeps. A closing without a reason
+// is no evidence, and a closing as cancelled waits for the analysis.
 func TestPollRefusesTheIssueWithAPredecessorInTheWay(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -588,11 +594,21 @@ func TestPollRefusesTheIssueWithAPredecessorInTheWay(t *testing.T) {
 		{name: "open predecessor", blocker: github.Issue{IssueID: "I_59", Number: 59, State: "open"},
 			want: "активный предшественник #59"},
 		{name: "state of the predecessor not named", blocker: github.Issue{IssueID: "I_59", Number: 59}, want: "не названо"},
-		{name: "closed predecessor unknown to the coordinator",
-			blocker: github.Issue{RepoID: "R_kgDOB", IssueID: "I_59", Number: 59, State: "closed"}, want: OutcomeReserved},
-		{name: "closed predecessor whose result is not confirmed",
+		{name: "predecessor closed as completed outside the coordinator",
+			blocker: github.Issue{RepoID: "R_kgDOB", IssueID: "I_59", Number: 59, State: "closed",
+				StateReason: github.IssueCompleted},
+			want: OutcomeReserved},
+		{name: "predecessor closed outside the coordinator without a reason",
 			blocker: github.Issue{RepoID: "R_kgDOB", IssueID: "I_59", Number: 59, State: "closed"},
-			want:    "результат не подтверждён", preparing: func(t *testing.T, f *fixture) {
+			want:    "причина закрытия не названа"},
+		{name: "predecessor closed as cancelled",
+			blocker: github.Issue{RepoID: "R_kgDOB", IssueID: "I_59", Number: 59, State: "closed",
+				StateReason: github.IssueNotPlanned},
+			want: "закрыт как отменённый (not_planned)"},
+		{name: "closed predecessor whose result is not confirmed",
+			blocker: github.Issue{RepoID: "R_kgDOB", IssueID: "I_59", Number: 59, State: "closed",
+				StateReason: github.IssueCompleted},
+			want: "результат не подтверждён", preparing: func(t *testing.T, f *fixture) {
 				other, err := Reserve(context.Background(), f.st, f.gh, Input{Project: "example/tp", Issue: 59, Slots: 1})
 				if err != nil {
 					t.Fatalf("Reserve(59) error = %v", err)
@@ -602,8 +618,9 @@ func TestPollRefusesTheIssueWithAPredecessorInTheWay(t *testing.T) {
 				}
 			}},
 		{name: "closed predecessor confirmed by the coordinator",
-			blocker: github.Issue{RepoID: "R_kgDOB", IssueID: "I_59", Number: 59, State: "closed"},
-			want:    OutcomeReserved, preparing: func(t *testing.T, f *fixture) {
+			blocker: github.Issue{RepoID: "R_kgDOB", IssueID: "I_59", Number: 59, State: "closed",
+				StateReason: github.IssueCompleted},
+			want: OutcomeReserved, preparing: func(t *testing.T, f *fixture) {
 				other, err := Reserve(context.Background(), f.st, f.gh, Input{Project: "example/tp", Issue: 59, Slots: 1})
 				if err != nil {
 					t.Fatalf("Reserve(59) error = %v", err)
@@ -805,8 +822,10 @@ func TestPollRefusesTheIssueChangedBetweenTheReadings(t *testing.T) {
 // verified one; otherwise the issue is blocked with the cause kept and no task is created. The
 // same list in another order is issued, and a predecessor opened again stands in the way.
 func TestPollRefusesThePredecessorsChangedBetweenTheReadings(t *testing.T) {
-	closed := github.Issue{RepoID: "R_kgDOB", IssueID: "I_59", Number: 59, State: "closed"}
-	other := github.Issue{RepoID: "R_kgDOB", IssueID: "I_63", Number: 63, State: "closed"}
+	closed := github.Issue{RepoID: "R_kgDOB", IssueID: "I_59", Number: 59, State: "closed",
+		StateReason: github.IssueCompleted}
+	other := github.Issue{RepoID: "R_kgDOB", IssueID: "I_63", Number: 63, State: "closed",
+		StateReason: github.IssueCompleted}
 	for _, tc := range []struct {
 		name          string
 		verified      []github.Issue

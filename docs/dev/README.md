@@ -49,6 +49,7 @@ Developer указывает новую заметку в описании св�
 - [recover-after-restart.md](recover-after-restart.md) — сверка остановок и прерванные вызовы.
 - [remark-outcome-by-stored-records.md](remark-outcome-by-stored-records.md) — исход замечаний по сохранённым записям.
 - [reserve-repeat-keeps-identifiers.md](reserve-repeat-keeps-identifiers.md) — повтор резервирования и ключи политики.
+- [resource-holds.md](resource-holds.md) — пересекающиеся пути из раздела «Затрагивает» и общий ресурс сериализуют задачи: удержания выводятся из записей попыток, проверка в транзакции резерва; предшественник вне КМ подтверждается закрытием как `completed`, отменённый держит потомков.
 - [review-without-verdict.md](review-without-verdict.md) — вызов reviewer без вердикта.
 - [role-prompt-outside-its-commands.md](role-prompt-outside-its-commands.md) — задание роли вышло за пределы её команд.
 - [second-round-verdict.md](second-round-verdict.md) — вердикт повторного раунда со ссылкой на прежний комментарий: ключ пункта читается по обсуждению PR, FAIL прежнего HEAD не удерживает мерж, «продолжить» не повторяет ревью того же HEAD.

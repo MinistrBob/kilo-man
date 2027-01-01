@@ -91,7 +91,11 @@ type Reservation struct {
 // reading, so that the attempt keeps exactly the body that was confirmed; with Checked.Reissue
 // the attempt that ended without success gives the task away to a new attempt instead of a
 // repeated answer. A refusal names its cause and reserves nothing, and a busy slot leaves no
-// partial reservation. When the task has an active attempt already — a repeated command or a
+// partial reservation. A path or a shared resource of the section "Затрагивает" of the issue
+// that an active attempt of another task holds — the very key, or a file inside a declared
+// directory — refuses the reserve with store.ErrResourceHeld naming the holder: crossing tasks
+// go one after another, while an independent task takes the free slot. When the task has an
+// active attempt already — a repeated command or a
 // race with the background poll —, the identifiers of that attempt are returned: no second
 // attempt is created, and the slot is reported as absent when the attempt released it for a
 // wait.
@@ -312,14 +316,22 @@ func listOf(blockers []github.Issue) string {
 }
 
 // predecessorStands reports why a predecessor of the issue still stands in the way, or empty
-// when it does not: an open predecessor, one whose state GitHub does not name, or a closed one
-// whose result the coordinator has not confirmed — its attempt is active and has not reached
-// the stage done with the commit of the merge.
+// when it does not: an open predecessor, one whose state GitHub does not name, or one closed
+// as cancelled — not planned —, whose result nobody accepts and whose descendants wait for the
+// analysis. A closed predecessor is confirmed by the coordinator when its attempt reached done
+// with the commit of the merge; one done outside the coordinator has no such record, and the
+// evidence of the acceptance of its result is the closing by GitHub as completed. A closing
+// without a reason named is no evidence: the issue waits for an explicit trusted decision on
+// the dependency.
 func predecessorStands(ctx context.Context, st *store.Store, blocker github.Issue) string {
 	switch blocker.State {
 	case "open":
 		return fmt.Sprintf("активный предшественник #%d", blocker.Number)
 	case "closed":
+		if blocker.StateReason == github.IssueNotPlanned {
+			return fmt.Sprintf("предшественник #%d закрыт как отменённый (%s): отменённый результат не принят, "+
+				"потомки ждут разбора", blocker.Number, github.IssueNotPlanned)
+		}
 	default:
 		return fmt.Sprintf("состояние предшественника #%d не названо", blocker.Number)
 	}
@@ -327,6 +339,16 @@ func predecessorStands(ctx context.Context, st *store.Store, blocker github.Issu
 		return ""
 	}
 	task, err := st.Task(ctx, blocker.RepoID, blocker.IssueID)
+	if errors.Is(err, store.ErrNotFound) {
+		// The predecessor was done outside the coordinator: its closing as completed is the
+		// evidence GitHub keeps; anything else keeps the issue waiting.
+		if blocker.StateReason == github.IssueCompleted {
+			return ""
+		}
+		return fmt.Sprintf("предшественник #%d закрыт вне КМ, а причина закрытия не названа (%q): нет проверяемого "+
+			"свидетельства принятия результата — нужно явное доверенное решение о зависимости", blocker.Number,
+			blocker.StateReason)
+	}
 	if err != nil {
 		return ""
 	}
