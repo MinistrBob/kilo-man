@@ -37,6 +37,21 @@ const SortNewest = "newest"
 // SortNumber is the order of the list by the number of the issue, the smallest first.
 const SortNumber = "number"
 
+// Statuses of an attempt the panel shows apart from the stage the dispatcher stores (issue
+// #251): the owner reads four outcomes of an ended attempt — done, done by the coordinator,
+// without success and cancelled —, and the dispatcher stores three stages for them. The status
+// is the key of the label, the tone, the filter and the counters of the navigation; the stage
+// stays in the model as the dispatcher stores it.
+const (
+	// StatusCancelled is an attempt that ended without success because the task was cancelled
+	// outside the service: the issue of the task is closed as not planned.
+	StatusCancelled = "cancelled"
+	// StatusDoneByCoordinator is an attempt that ended done outside the service: the coordinator
+	// merged the pull request and closed the issue by hand, and the service completed the
+	// attempt by the records of GitHub.
+	StatusDoneByCoordinator = "done-by-coordinator"
+)
+
 // Sync is what the panel knows about the sync of the coordinator with GitHub.
 type Sync struct {
 	// Syncing means an access to GitHub is in progress.
@@ -89,8 +104,9 @@ type Filter struct {
 }
 
 // TaskRow is one task of the list: the issue, the milestone the body of the issue names, the
-// time the task appeared in the database, the stage with its reason and its SHA, the time of
-// the last transition and the pull request.
+// time the task appeared in the database, the stage with its reason and its SHA, the status of
+// the attempt as the owner reads it (Status), the time of the last transition and the pull
+// request.
 type TaskRow struct {
 	TaskID    int64
 	Number    int
@@ -99,6 +115,7 @@ type TaskRow struct {
 	Milestone string
 	CreatedAt time.Time
 	Stage     string
+	Status    string
 	Reason    string
 	SHA       string
 	ChangedAt time.Time
@@ -224,6 +241,7 @@ type Card struct {
 	URL        string
 	Milestone  string
 	Stage      string
+	Status     string
 	Reason     string
 	SHA        string
 	MergeSHA   string
@@ -395,6 +413,7 @@ func (r *Reader) overview(ctx context.Context, st *store.Store, scope Scope, fil
 		}
 		row := TaskRow{TaskID: task.ID, Number: task.Number, Title: task.Title, URL: task.URL,
 			Milestone: milestoneOf(task.Body), CreatedAt: task.CreatedAt, Stage: where.stage,
+			Status: where.status,
 			Reason: where.reason, SHA: where.sha, ChangedAt: where.changed, Pull: where.pull, PullURL: where.pullURL}
 		if row.Milestone != "" && !contains(overview.Milestones, row.Milestone) {
 			overview.Milestones = append(overview.Milestones, row.Milestone)
@@ -563,6 +582,7 @@ func (r *Reader) card(ctx context.Context, st *store.Store, task store.Task) (Ca
 		return Card{}, err
 	}
 	card.Stage, card.Reason, card.SHA, card.MergeSHA = attempt.Stage, attempt.Reason, attempt.SHA, attempt.MergeSHA
+	card.Status = statusOf(attempt.Stage, attempt.Reason)
 	saved, err := st.PullRequest(ctx, attempt.ID)
 	if err == nil {
 		card.Pull = &Pull{Number: saved.Number, URL: saved.URL, HeadBranch: saved.HeadBranch,
@@ -643,6 +663,9 @@ func (r *Reader) resolution(ctx context.Context, st *store.Store, attempt store.
 		return nil, nil
 	}
 	switch {
+	case strings.HasPrefix(attempt.Reason, dispatch.TaskCancelled+":"):
+		return &Resolution{Source: "задача отменена — issue закрыта как отменённая (not planned) вне службы; попытку завершил КМ",
+			Link: issueURL}, nil
 	case strings.HasPrefix(attempt.Reason, dispatch.PullClosedOutside+":"):
 		return &Resolution{Source: "PR задачи закрыт вне службы без вливания — попытку завершил КМ", Link: pullURL}, nil
 	case strings.HasPrefix(attempt.Reason, dispatch.IssueClosedOutside+":"):
@@ -736,6 +759,7 @@ func (r *Reader) sync(ctx context.Context, st *store.Store) (Sync, error) {
 type progress struct {
 	changed time.Time
 	stage   string
+	status  string
 	reason  string
 	sha     string
 	pull    int
@@ -751,7 +775,8 @@ func (r *Reader) progress(ctx context.Context, st *store.Store, taskID int64) (p
 	if err != nil {
 		return progress{}, err
 	}
-	where := progress{changed: attempt.CreatedAt, stage: attempt.Stage, reason: attempt.Reason, sha: attempt.SHA}
+	where := progress{changed: attempt.CreatedAt, stage: attempt.Stage, status: statusOf(attempt.Stage, attempt.Reason),
+		reason: attempt.Reason, sha: attempt.SHA}
 	if events, err := st.Events(ctx, attempt.ID); err == nil && len(events) > 0 {
 		where.changed = events[len(events)-1].CreatedAt
 	} else if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -817,14 +842,29 @@ func milestoneOf(body string) string {
 }
 
 // matches reports whether the task passes the filter: the milestone as the body of its issue
-// names it, the stage as the dispatcher stores it, Queue for a task without an attempt.
+// names it, the stage as the status of the attempt — the stage the dispatcher stores, or the
+// status of an attempt the panel shows apart from it —, Queue for a task without an attempt.
 func matches(filter Filter, row TaskRow) bool {
 	stage := filter.Stage
 	if stage == Queue {
 		stage = ""
 	}
 	return (filter.Milestone == "" || filter.Milestone == row.Milestone) &&
-		(filter.Stage == "" || stage == row.Stage)
+		(filter.Stage == "" || stage == row.Status)
+}
+
+// statusOf returns the status of an attempt as the owner reads it: the stage the dispatcher
+// stores, apart from an attempt cancelled outside the service and one the service completed by
+// the records of GitHub after the coordinator finished the task by hand — the panel reads
+// both by the lead of the reason (dispatch.TaskCancelled, dispatch.CompletedByCoordinator).
+func statusOf(stage, reason string) string {
+	switch {
+	case stage == store.StageUnsuccessful && strings.HasPrefix(reason, dispatch.TaskCancelled+":"):
+		return StatusCancelled
+	case stage == store.StageDone && strings.HasPrefix(reason, dispatch.CompletedByCoordinator+":"):
+		return StatusDoneByCoordinator
+	}
+	return stage
 }
 
 // contains reports whether the list holds the value.
@@ -837,8 +877,10 @@ func contains(list []string, value string) bool {
 	return false
 }
 
-// StageLabel names the stage of the attempt for the owner. The empty stage is the queue: a
-// task without an attempt. A stage the panel does not know is named as it is stored.
+// StageLabel names the stage of the attempt for the owner, and the status of an attempt the
+// panel shows apart from its stage: cancelled, or completed by the coordinator outside the
+// service. The empty stage is the queue: a task without an attempt. A stage the panel does not
+// know is named as it is stored.
 func StageLabel(stage string) string {
 	switch stage {
 	case "":
@@ -865,8 +907,12 @@ func StageLabel(stage string) string {
 		return "Ожидание закрытия issue"
 	case store.StageUnsuccessful:
 		return "Завершена без успеха"
+	case StatusCancelled:
+		return "Отменена"
 	case store.StageDone:
 		return "Завершено"
+	case StatusDoneByCoordinator:
+		return "Завершено координатором"
 	}
 	return stage
 }

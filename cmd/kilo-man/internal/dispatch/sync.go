@@ -84,6 +84,17 @@ func (g *syncedGitHub) IssueState(ctx context.Context, repo string, number int) 
 	return issue, err
 }
 
+// Compare reads how a branch stands towards a commit with the marks of the sync.
+func (g *syncedGitHub) Compare(ctx context.Context, repo, base, head string) (github.Comparison, error) {
+	var compared github.Comparison
+	err := g.around(ctx, func() error {
+		var err error
+		compared, err = g.GitHub.Compare(ctx, repo, base, head)
+		return err
+	})
+	return compared, err
+}
+
 // PullRequestFiles reads the changed files with the marks of the sync.
 func (g *syncedGitHub) PullRequestFiles(ctx context.Context, repo string, number int) ([]github.File, error) {
 	var files []github.File

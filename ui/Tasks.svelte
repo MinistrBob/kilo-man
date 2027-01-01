@@ -67,10 +67,10 @@
 {#if overview.Tasks.length > 0}
 	<Table head={['Задача', 'Веха', 'Стадия', 'Изменение', 'PR', 'SHA']}>
 		{#each overview.Tasks as task (task.TaskID)}
-			<tr class="line line--{stageTone(task.Stage)}">
-				<td><a href="/tasks/{task.TaskID}">#{task.Number} {task.Title}</a></td>
-				<td>{task.Milestone || '—'}</td>
-				<td><Pill tone={stageTone(task.Stage)}>{StageLabel(task.Stage)}</Pill></td>
+		<tr class="line line--{stageTone(task.Status)}">
+			<td><a href="/tasks/{task.TaskID}">#{task.Number} {task.Title}</a></td>
+			<td>{task.Milestone || '—'}</td>
+			<td><Pill tone={stageTone(task.Status)}>{StageLabel(task.Status)}</Pill></td>
 				<td>{stamp(task.ChangedAt)}</td>
 				<td>
 					{#if task.Pull}

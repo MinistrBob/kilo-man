@@ -198,6 +198,29 @@ it('пока попытка ждёт владельца, источник реш
 	unmount()
 })
 
+it('статус попытки apart от стадии (#251): отменённая задача — «Отменена» neutral, завершённая координатором — «Завершено координатором» success', () => {
+	const issue = 'https://github.com/example/tp/issues/17'
+	// Задача отменена владельцем: стадия та же, что у попытки без успеха, а «пилюля» — своя.
+	const cancelled = renderCard({ ...models.ended, Stage: 'unsuccessful', Status: 'cancelled',
+		Reason: 'задача отменена: issue #17 закрыта как отменённая (not planned) вне службы; PR #37 не слит',
+		Attempts: null, Resolution: { Source: 'задача отменена — issue закрыта как отменённая (not planned) вне службы; попытку завершил КМ', Link: issue } })
+	expect(pill(cancelled.container.querySelector('.page-header .pill')))
+		.toEqual({ text: 'Отменена', class: 'pill pill--outline pill--neutral' })
+	expect(props(cancelled.container, '#resolution')['Источник решения'])
+		.toBe('задача отменена — issue закрыта как отменённая (not planned) вне службы; попытку завершил КМ · открыть в GitHub')
+	cancelled.unmount()
+	// Координатор влил PR и закрыл issue сам: попытка done со своим статусом.
+	const completed = renderCard({ ...models.card, Stage: 'done', Status: 'done-by-coordinator', MergeSHA: 'dddd0000',
+		Reason: 'завершено координатором: PR #35 слит вне службы с HEAD ' + head + ' (коммит dddd0000)' })
+	expect(pill(completed.container.querySelector('.page-header .pill')))
+		.toEqual({ text: 'Завершено координатором', class: 'pill pill--filled pill--success' })
+	completed.unmount()
+	// Попытка, завершённая службой, показывает стадию: Status совпадает со Stage.
+	const done = renderCard({ ...models.card, Stage: 'done', Status: 'done', Reason: 'CI целевой ветки успешен' })
+	expect(pill(done.container.querySelector('.page-header .pill'))).toEqual({ text: 'Завершено', class: 'pill pill--filled pill--success' })
+	done.unmount()
+})
+
 it('CI: наблюдение «пилюлей» состояния, проверки — «пилюлями» success/info/danger, ссылки на проверки коммита и задание', () => {
 	const { container, unmount } = renderCard(models.card)
 	const ci = container.querySelector('#ci') as HTMLElement

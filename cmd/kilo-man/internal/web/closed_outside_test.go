@@ -23,19 +23,29 @@ func TestTheListLosesTheTaskWhoseAttemptEndedByAClosingOutsideTheService(t *test
 		issue = "https://github.com/example/tp/issues/17"
 	)
 	for _, tc := range []struct {
-		name, reason, source, link string
+		name, reason, source, link, status string
 	}{
 		{
 			name:   "pull request closed by hand",
 			reason: dispatch.PullClosedOutside + ": PR #37 закрыт вне службы и не слит в develop (HEAD " + head + ")",
 			source: "PR задачи закрыт вне службы без вливания — попытку завершил КМ",
 			link:   pull,
+			status: store.StageUnsuccessful,
 		},
 		{
 			name:   "issue closed by hand",
-			reason: dispatch.IssueClosedOutside + ": issue #17 закрыта как отменённая (not planned) без результата службы; PR #37 не слит",
+			reason: dispatch.IssueClosedOutside + ": issue #17 закрыта как выполненная (completed) без результата службы; PR #37 не слит",
 			source: "issue задачи закрыта вне службы без результата — попытку завершил КМ",
 			link:   issue,
+			status: store.StageUnsuccessful,
+		},
+		{
+			// The owner cancelled the task: the stage is the same, the status apart (issue #251).
+			name:   "task cancelled by hand",
+			reason: dispatch.TaskCancelled + ": issue #17 закрыта как отменённая (not planned) вне службы; PR #37 не слит",
+			source: "задача отменена — issue закрыта как отменённая (not planned) вне службы; попытку завершил КМ",
+			link:   issue,
+			status: StatusCancelled,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -90,33 +100,42 @@ func TestTheListLosesTheTaskWhoseAttemptEndedByAClosingOutsideTheService(t *test
 					at = i
 				}
 			}
-			if at < 0 || whole.Tasks[at].Stage != store.StageUnsuccessful || whole.Tasks[at].Milestone != "" {
-				t.Errorf("список не показывает строку задачи завершённой без успеха: %+v", whole.Tasks)
+			if at < 0 || whole.Tasks[at].Stage != store.StageUnsuccessful || whole.Tasks[at].Status != tc.status ||
+				whole.Tasks[at].Milestone != "" {
+				t.Errorf("список не показывает строку задачи завершённой вне службы со статусом %s: %+v", tc.status, whole.Tasks)
 			}
-			if numbers := issueNumbers(overviewOf(t, handler, tpState+"?stage=unsuccessful").Tasks); len(numbers) != 1 || numbers[0] != 17 {
-				t.Errorf("список по стадии unsuccessful: задачи %v; want задача 17", numbers)
+			// Фильтр статуса находит строку; фильтр стадии без успеха — только пока статус не отменён.
+			if numbers := issueNumbers(overviewOf(t, handler, tpState+"?stage="+tc.status).Tasks); len(numbers) != 1 || numbers[0] != 17 {
+				t.Errorf("список по стадии %s: задачи %v; want задача 17", tc.status, numbers)
 			}
-			assertDocument(t, get(handler, tpTasks+"?stage=unsuccessful", owner, password))
+			want := 1
+			if tc.status != store.StageUnsuccessful {
+				want = 0
+			}
+			if numbers := issueNumbers(overviewOf(t, handler, tpState+"?stage=unsuccessful").Tasks); len(numbers) != want {
+				t.Errorf("список по стадии unsuccessful: задачи %v; want %d задач", numbers, want)
+			}
+			assertDocument(t, get(handler, tpTasks+"?stage="+tc.status, owner, password))
 
 			// Карточка ни о чём не спрашивает, называет закрытие источником решения со ссылкой на
 			// закрытое и хранит завершение записью истории — в модели, по которой приложение её
 			// рисует (TaskCard.test.ts of ui/); страница — документ.
 			card, err := readerOf(path).Card(ctx, 3)
-			if err != nil || card.Stage != store.StageUnsuccessful || card.Reason != tc.reason || card.Question != nil ||
-				card.Resolution == nil || card.Resolution.Source != tc.source || card.Resolution.Link != tc.link ||
-				len(card.Events) == 0 || card.Events[len(card.Events)-1].Reason != tc.reason {
-				t.Fatalf("Card(17) = стадия %q, вопрос %+v, разрешение %+v, %v; want без успеха с источником %q и ссылкой %q",
-					card.Stage, card.Question, card.Resolution, err, tc.source, tc.link)
+			if err != nil || card.Stage != store.StageUnsuccessful || card.Status != tc.status || card.Reason != tc.reason ||
+				card.Question != nil || card.Resolution == nil || card.Resolution.Source != tc.source ||
+				card.Resolution.Link != tc.link || len(card.Events) == 0 || card.Events[len(card.Events)-1].Reason != tc.reason {
+				t.Fatalf("Card(17) = стадия %q, статус %q, вопрос %+v, разрешение %+v, %v; want без успеха со статусом %q, источником %q и ссылкой %q",
+					card.Stage, card.Status, card.Question, card.Resolution, err, tc.status, tc.source, tc.link)
 			}
 			assertDocument(t, get(handler, "/tasks/3", owner, password))
 			state := get(handler, "/tasks/3/state.json", owner, password)
 			var shown Card
 			if err := json.Unmarshal(state.Body.Bytes(), &shown); state.Code != http.StatusOK || err != nil ||
-				shown.Stage != store.StageUnsuccessful || shown.Reason != tc.reason || shown.Question != nil ||
-				shown.Resolution == nil || shown.Resolution.Source != tc.source || shown.Resolution.Link != tc.link ||
-				len(shown.Events) != len(card.Events) || shown.SHA != head {
-				t.Errorf("GET /tasks/3/state.json = %d, %s; want карточка без успеха с источником %q, ссылкой %q и историей",
-					state.Code, state.Body.String(), tc.source, tc.link)
+				shown.Stage != store.StageUnsuccessful || shown.Status != tc.status || shown.Reason != tc.reason ||
+				shown.Question != nil || shown.Resolution == nil || shown.Resolution.Source != tc.source ||
+				shown.Resolution.Link != tc.link || len(shown.Events) != len(card.Events) || shown.SHA != head {
+				t.Errorf("GET /tasks/3/state.json = %d, %s; want карточка без успеха со статусом %q, источником %q, ссылкой %q и историей",
+					state.Code, state.Body.String(), tc.status, tc.source, tc.link)
 			}
 			assertNoSecrets(t, state.Body.String())
 		})

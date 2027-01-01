@@ -179,7 +179,9 @@ func (d *Dispatcher) WithExecutor(roles Roles) *Dispatcher {
 // A pull request closed without the merge, and an issue of the task closed before the result,
 // end the attempt without success before the admission judges anything. A new commit of the pull
 // request starts the checks of the new cycle: nothing of the commit the reviewer passed covers
-// it. Then the admission decides, and the policy of the project says of what it names: a change
+// it. A pull request closed without the merge, and an issue of the task closed before the result,
+// end the attempt without success before the admission judges anything, and an issue closed as
+// not planned ends it as cancelled (judgeOutside). Then the admission decides, and the policy of the project says of what it names: a change
 // of the gates the coordinator refuses by human.protected = false ends the attempt without
 // success; an approval of the owner that is missing — of the gates or of the pull request — is
 // asked for while nothing else holds the merge, otherwise the hold names every reason. A
@@ -208,25 +210,16 @@ func (d *Dispatcher) mergePull(ctx context.Context, attempt store.Attempt) (Merg
 		}
 		return d.merged(ctx, attempt, pull, current.MergeSHA, nil)
 	}
-	if closedUnmerged(current) {
-		// Closed outside the service and not merged — the task was given up by hand: nothing is
-		// left to merge, and nobody is asked, whatever human.exception says.
-		done, err := d.unsuccessful(ctx, attempt, store.Call{}, pullClosedOutside(pull, current, d.config.Base))
-		return MergeResult{Result: done}, err
-	}
 	task, err := d.store.TaskByID(ctx, attempt.TaskID)
 	if err != nil {
 		return MergeResult{}, err
 	}
-	closed, err := d.closedBeforeResult(ctx, task, pull.Number)
-	if err != nil {
-		return MergeResult{}, err
-	}
-	if closed != "" {
-		// The issue of the task is closed before any result: the task is no longer led, whether
-		// its pull request stands open or not.
-		done, err := d.unsuccessful(ctx, attempt, store.Call{}, closed)
-		return MergeResult{Result: done}, err
+	// A pull request closed without the merge, and an issue closed before any result, end the
+	// attempt before the admission judges anything — as every step ends it (judgeOutside); a
+	// merged one is read above, and a task cancelled by hand ends as cancelled.
+	ended, err := d.judgeOutside(ctx, attempt, task, pull, current, true)
+	if err != nil || ended.Stage != "" {
+		return MergeResult{Result: ended}, err
 	}
 	if current.HeadSHA != attempt.SHA {
 		result, err := d.newCycle(ctx, attempt, current, store.Call{})
@@ -359,18 +352,6 @@ func issueClosedOutside(task store.Task, issue github.Issue, pull int) string {
 	return reason
 }
 
-// closedBeforeResult reads the issue of the task with one request and is the reason of the
-// attempt that ends because it turned out closed before the service confirmed a result — empty
-// while the issue is open. pull is the number of the pull request of the attempt, 0 before the
-// service saw one. An error is GitHub not answering.
-func (d *Dispatcher) closedBeforeResult(ctx context.Context, task store.Task, pull int) (string, error) {
-	issue, err := d.github.IssueState(ctx, d.config.Repo, task.Number)
-	if err != nil || issue.State != github.IssueStateClosed {
-		return "", err
-	}
-	return issueClosedOutside(task, issue, pull), nil
-}
-
 // closedOutside ends the attempt without success when the task was given up outside the
 // service: its pull request is closed and not merged, or its issue is closed before the service
 // confirmed a result. It runs before anything else in every step of an attempt before the merge
@@ -378,17 +359,23 @@ func (d *Dispatcher) closedBeforeResult(ctx context.Context, task store.Task, pu
 // running call included (step, recover) —, so the next step after the closing ends the attempt
 // whatever it was about to do: no new cycle starts on a HEAD pushed before the closing, and no
 // question is asked anew. Nobody is asked and no flag of the policy is read: the owner decided
-// by closing. An attempt past the merge — the commit of the merge is recorded, or GitHub shows
+// by closing. An issue closed as not planned cancels the task, whatever became of its pull
+// request: the attempt ends as cancelled, with the lead of the reason the panel knows
+// (cancelled). An attempt past the merge — the commit of the merge is recorded, or GitHub shows
 // the pull request merged — is never closed this way: from the merge on, a closed issue is the
-// way of the stages target-ci, closing and the wait for it, and so is any stage past the merge.
-// An answer that does not come — GitHub unreachable or refusing, or showing no such object —
-// proves nothing: the attempt stands and the step goes on, and its own reads of GitHub fail as
-// they did; a step that needs no GitHub, such as one that reports a running call, does not begin
-// to fail for it. The result is zero when nothing ended.
+// way of the stages target-ci, closing and the wait for it, and so is any stage past the merge;
+// one exception is an attempt that waits for the human or ended without success with no commit
+// of the merge saved — for those a pull request merged by hand is the way to the completion of
+// the task by the records of GitHub (completedOutside), and the attempt that ended is read
+// again for it alone: nothing else ends it a second time. An answer that does not come — GitHub
+// unreachable or refusing, or showing no such object — proves nothing: the attempt stands and
+// the step goes on, and its own reads of GitHub fail as they did; a step that needs no GitHub,
+// such as one that reports a running call, does not begin to fail for it. The result is zero
+// when nothing ended.
 func (d *Dispatcher) closedOutside(ctx context.Context, attempt store.Attempt) (Result, error) {
 	switch attempt.Stage {
 	case store.StageDeveloping, store.StageWaitingPR, store.StageWaitingPRCI, store.StageWaitingReview,
-		store.StageReviewing, store.StageRework, store.StageReviewed, store.StageNeedsHuman:
+		store.StageReviewing, store.StageRework, store.StageReviewed, store.StageNeedsHuman, store.StageUnsuccessful:
 	default:
 		return Result{}, nil
 	}
@@ -403,28 +390,67 @@ func (d *Dispatcher) closedOutside(ctx context.Context, attempt store.Attempt) (
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return Result{}, err
 	}
-	reason := ""
+	var current github.PullRequest
 	if err == nil {
-		current, err := d.github.PullRequestState(ctx, saved.Repo, saved.Number)
-		switch {
-		case err != nil:
+		if current, err = d.github.PullRequestState(ctx, saved.Repo, saved.Number); err != nil {
 			// GitHub did not answer about the pull request: nothing is concluded of it.
-		case current.Merged:
-			return Result{}, nil
-		case closedUnmerged(current):
-			reason = pullClosedOutside(saved, current, d.config.Base)
+			current = github.PullRequest{}
 		}
 	}
-	if reason == "" {
-		if reason, err = d.closedBeforeResult(ctx, task, saved.Number); err != nil {
-			return Result{}, nil
-		}
-	}
-	if reason == "" {
+	return d.judgeOutside(ctx, attempt, task, saved, current, false)
+}
+
+// judgeOutside decides by the state of the pull request of the attempt — current, as GitHub
+// answers it now; zero when the service saw no pull request or GitHub did not answer — and by
+// the state of the issue of the task what a closing outside the service means for the attempt
+// before the merge: a merged pull request completes or cancels an attempt that waits for the
+// human or ended without success (completedOutside) and means nothing to any other stage; an
+// issue closed as not planned cancels the task, whatever became of its pull request; a pull
+// request closed without the merge, and an issue closed before any result, end the attempt
+// without success — unless it ended already, then nothing more is concluded of them. The result
+// is zero when nothing ended. With strict, an answer of GitHub about the issue that does not
+// come is the error of the caller — the merge step asks before it merges —; without it,
+// nothing is concluded, as closedOutside says.
+func (d *Dispatcher) judgeOutside(ctx context.Context, attempt store.Attempt, task store.Task, saved store.PullRequest,
+	current github.PullRequest, strict bool) (Result, error) {
+	stopped := attempt.Stage == store.StageUnsuccessful
+	if stopped && strings.HasPrefix(attempt.Reason, TaskCancelled+":") {
+		// The attempt ended as cancelled already: nothing changes it.
 		return Result{}, nil
 	}
-	done, err := d.unsuccessful(ctx, attempt, store.Call{}, reason)
-	return done, err
+	if current.Merged {
+		if !stopped && attempt.Stage != store.StageNeedsHuman {
+			return Result{}, nil
+		}
+		return d.completedOutside(ctx, attempt, task, saved, current)
+	}
+	issue, err := d.github.IssueState(ctx, d.config.Repo, task.Number)
+	if err != nil {
+		if strict {
+			return Result{}, err
+		}
+		return Result{}, nil
+	}
+	if issue.State == github.IssueStateClosed && issue.StateReason == github.IssueNotPlanned {
+		// The task was cancelled by hand — whatever became of its pull request.
+		return d.cancelled(ctx, attempt, task, issue, saved, current)
+	}
+	if stopped {
+		// The attempt ended already, by the closing of its pull request or by a decision: a
+		// closed issue without the merge confirms nothing.
+		return Result{}, nil
+	}
+	if saved.Number > 0 && closedUnmerged(current) {
+		// Closed outside the service and not merged — the task was given up by hand: nothing is
+		// left to merge, and nobody is asked, whatever human.exception says.
+		return d.unsuccessful(ctx, attempt, store.Call{}, pullClosedOutside(saved, current, d.config.Base))
+	}
+	if issue.State != github.IssueStateClosed {
+		return Result{}, nil
+	}
+	// The issue of the task is closed before any result: the task is no longer led, whether
+	// its pull request stands open or not.
+	return d.unsuccessful(ctx, attempt, store.Call{}, issueClosedOutside(task, issue, saved.Number))
 }
 
 // targetCI observes the required checks of the push to the working branch on the commit of the

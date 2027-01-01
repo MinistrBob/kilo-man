@@ -32,7 +32,7 @@
 </svelte:head>
 
 <PageHeader title={`Задача #${card.Number}: ${card.Title}`}>
-	<Pill tone={stageTone(card.Stage)}>{StageLabel(card.Stage)}</Pill>
+	<Pill tone={stageTone(card.Status)}>{StageLabel(card.Status)}</Pill>
 	{#if stash}
 		<Pill tone="warning">последняя известная</Pill>
 	{/if}

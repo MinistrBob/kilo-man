@@ -23,6 +23,7 @@ type manyGitHub struct {
 	pulls    map[int]github.PullRequest
 	blockers map[int][]github.Issue // the predecessors of an issue by its number
 	bodies   map[int]string         // the body of an issue by its number, before the body of all
+	events   map[int][]github.Event // the history of an issue by its number; without an entry — the label event alone
 }
 
 func (m *manyGitHub) issue(number int) github.Issue {
@@ -64,7 +65,10 @@ func (m *manyGitHub) IssueState(_ context.Context, _ string, number int) (github
 	return m.issues[number], nil
 }
 
-func (m *manyGitHub) IssueEvents(context.Context, string, int) ([]github.Event, error) {
+func (m *manyGitHub) IssueEvents(_ context.Context, _ string, number int) ([]github.Event, error) {
+	if events, ok := m.events[number]; ok {
+		return events, nil
+	}
 	return []github.Event{{ID: "LE_1", Kind: github.EventLabeled, Actor: "MinistrBob", Label: queue.DefaultLabel,
 		At: labeledAt}}, nil
 }
@@ -96,7 +100,7 @@ func handedFixture(t *testing.T, slots int, issues ...int) (*serviceFixture, *ma
 	t.Helper()
 	s := serviceFixtureOf(t, nil, false)
 	many := &manyGitHub{serviceGitHub: s.gh, labeled: issues, issues: map[int]github.Issue{},
-		pulls: map[int]github.PullRequest{}}
+		pulls: map[int]github.PullRequest{}, events: map[int][]github.Event{}}
 	for _, number := range issues {
 		many.issues[number] = many.issue(number)
 	}

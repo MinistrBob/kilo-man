@@ -60,6 +60,9 @@ export interface TaskRow {
 	CreatedAt: string
 	/** Пусто у задачи без попытки — очередь. */
 	Stage: string
+	/** Статус попытки, как его читает владелец: стадия, а для отменённой задачи — «cancelled», для
+	 * завершённой координатором вне службы — «done-by-coordinator» (#251); подпись, тон и фильтр — по нему. */
+	Status: string
 	Reason: string
 	SHA: string
 	ChangedAt: string
@@ -166,6 +169,8 @@ export interface Card {
 	URL: string
 	Milestone: string
 	Stage: string
+	/** Статус попытки, как у строки списка (TaskRow.Status). */
+	Status: string
 	Reason: string
 	SHA: string
 	/** Пусто, пока мерж не подтверждён. */

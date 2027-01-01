@@ -22,11 +22,12 @@ import (
 // the merge; it writes nothing. PullRequestState and IssueState read the state of one pull
 // request and of one issue with a request each — what every step of the dispatcher asks first,
 // to end an attempt whose pull request or issue was closed outside the service —; they write
-// nothing.
+// nothing. Compare reads how a branch stands towards the commit of a merge — whether the result
+// of a task merged outside the service still stands in the working branch —; it writes nothing.
 func TestTheAdapterHasNoWayToTagOrToRelease(t *testing.T) {
-	allowed := []string{"AddLabels", "BlockedBy", "BranchHead", "CloseIssue", "Comments", "Issue", "IssueEvents",
-		"IssueLabels", "IssueState", "LabeledIssues", "Merge", "PullRequest", "PullRequestByHead", "PullRequestCommits",
-		"PullRequestFiles", "PullRequestState", "RemoveLabels", "RequiredChecks", "WithToken"}
+	allowed := []string{"AddLabels", "BlockedBy", "BranchHead", "CloseIssue", "Comments", "Compare", "Issue",
+		"IssueEvents", "IssueLabels", "IssueState", "LabeledIssues", "Merge", "PullRequest", "PullRequestByHead",
+		"PullRequestCommits", "PullRequestFiles", "PullRequestState", "RemoveLabels", "RequiredChecks", "WithToken"}
 	typ := reflect.TypeOf(&Client{})
 	var methods []string
 	for i := 0; i < typ.NumMethod(); i++ {
