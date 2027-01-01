@@ -250,11 +250,11 @@ func (d *Dispatcher) settle(ctx context.Context, attempt store.Attempt, call sto
 // settled decides what becomes of the attempt whose call is confirmed stopped. The decision is
 // taken for the stage the attempt stands in, or for the one it came to the human from, where
 // its interrupted call already has its entry; the developing has it too when the coordinator
-// stopped between that entry and the entry of the decision, which leaves it as the last entry
-// of the journal. Every request to GitHub is made before the
-// attempt changes: an attempt that waits for the human gets the label off the issue only once
-// nothing else can fail, right before its entries, and keeps the label when the decision keeps
-// it waiting for the human.
+// stopped between that entry and the entry of the decision, which leaves the interruption as
+// the last entry of the journal. Every request to GitHub is made before the attempt changes:
+// an attempt that waits for the human gets the label off the issue only once nothing else can
+// fail, right before its entries, and keeps the label when the decision keeps it waiting for
+// the human.
 func (d *Dispatcher) settled(ctx context.Context, attempt store.Attempt, r recovery) (Result, error) {
 	from := attempt.Stage
 	if from == store.StageNeedsHuman {
