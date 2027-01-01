@@ -29,6 +29,7 @@ Developer указывает новую заметку в описании св�
 - [call-timeout-counts-from-start.md](call-timeout-counts-from-start.md) — таймаут вызова идёт с начала вызова: под нагрузкой стенд-роль не успевает запустить потомка.
 - [check-red-before-the-edit.md](check-red-before-the-edit.md) — make check красен до правок: на хосте заняты пути тестов deploy_test.go и нет docker.
 - [coordinator-token.md](coordinator-token.md) — токен координатора: у агентов нет учётных данных КМ.
+- [completed-outside-the-service.md](completed-outside-the-service.md) — задача завершена или отменена вне службы: попытка в `needs-human` и `unsuccessful` читает GitHub снова, слитый вручную PR завершает её по трём свидетельствам (Compare, CI push на коммите мержа, событие закрытия), `not planned` — отмена; панель различает стадию и статус.
 - [exception-and-limited-retry.md](exception-and-limited-retry.md) — флаг `human.exception`, ограниченный повтор, смысл `approve` и `reject`, комментарии вызовов ролей.
 - [exec-shared-writer.md](exec-shared-writer.md) — один буфер на Stdout и Stderr теряет вывод.
 - [human-decision-answer-format.md](human-decision-answer-format.md) — строка решения и её разбор.
