@@ -41,12 +41,19 @@ func (c *Calls) UpdateBranch(ctx context.Context, workspace store.Workspace, bas
 			ErrInvalid, path, branch, base)
 	}
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-		// The worktree was removed: the clone keeps the branch, and a new worktree is made on it.
-		if _, err := git(ctx, c.workspace.Repo, "worktree", "prune"); err != nil {
-			return "", fmt.Errorf("чистка рабочих копий в %s: %w", c.workspace.Repo, err)
-		}
-		if _, err := git(ctx, c.workspace.Repo, "worktree", "add", path, branch); err != nil {
-			return "", fmt.Errorf("worktree %s на ветке %s: %w", path, branch, err)
+		// The worktree was removed: the clone keeps the branch, and a new worktree is made on it —
+		// under the lock of the clone, as every preparation: a prune of another task must not
+		// take the admin directory of a worktree that is being made.
+		if err := c.workspace.exclusive(ctx, func() error {
+			if _, err := git(ctx, c.workspace.Repo, "worktree", "prune"); err != nil {
+				return fmt.Errorf("чистка рабочих копий в %s: %w", c.workspace.Repo, err)
+			}
+			if _, err := git(ctx, c.workspace.Repo, "worktree", "add", path, branch); err != nil {
+				return fmt.Errorf("worktree %s на ветке %s: %w", path, branch, err)
+			}
+			return nil
+		}); err != nil {
+			return "", err
 		}
 	}
 	if err := Verify(ctx, path, branch); err != nil {
@@ -57,8 +64,13 @@ func (c *Calls) UpdateBranch(ctx context.Context, workspace store.Workspace, bas
 	} else if status != "" {
 		return "", fmt.Errorf("%w: %s", ErrDirtyWorktree, path)
 	}
-	if _, err := git(ctx, c.workspace.Repo, "fetch", "origin"); err != nil {
-		return "", fmt.Errorf("fetch в %s: %w", c.workspace.Repo, err)
+	if err := c.workspace.exclusive(ctx, func() error {
+		if _, err := git(ctx, c.workspace.Repo, "fetch", "origin"); err != nil {
+			return fmt.Errorf("fetch в %s: %w", c.workspace.Repo, err)
+		}
+		return nil
+	}); err != nil {
+		return "", err
 	}
 	if _, err := gitOfTheCoordinator(ctx, path, "merge", "--no-edit", base); err != nil {
 		// git names its output in the error; a conflict says so in it.
