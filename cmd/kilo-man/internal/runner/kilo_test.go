@@ -118,6 +118,18 @@ func fakeKiloMain(dir string) int {
 		fmt.Fprintln(os.Stderr, "kilo: node: not found")
 		return 127
 	}
+	if args[0] == "--version" && setting(dir, "hold") != "" {
+		// The check of the CLI holds the call after the preparation and before the role until the
+		// scenario says release: the stand was restarted between the two. The number of the
+		// process goes into the scenario: the test waits for its end.
+		os.WriteFile(filepath.Join(dir, "prepared"), []byte(strconv.Itoa(os.Getpid())), 0644)
+		for start := time.Now(); setting(dir, "release") == ""; {
+			if time.Since(start) > 2*time.Minute {
+				return 0
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
 	switch args[0] {
 	case "--version":
 		if setting(dir, "version") != "" {

@@ -153,12 +153,22 @@ func gitLockOf(t *testing.T, repo, name string) string {
 	return lock
 }
 
+// countRepeats counts the repeats of the preparations of the test by onRepeat.
+func countRepeats(t *testing.T) *int {
+	t.Helper()
+	repeats := 0
+	former := onRepeat
+	onRepeat = func(string, int) { repeats++ }
+	t.Cleanup(func() { onRepeat = former })
+	return &repeats
+}
+
 // TestPrepareReadsTheResultOfTheRunThatFailedOnALockOfGit covers a lock of Git in the clone that
 // does not end: git creates the branch of the task and fails on the lock before the worktree is
 // made. Before the repeat the preparation reads what the failed run made — the branch stands,
 // so the worktree is added on it and no second branch is asked for, which needs no lock —, and
 // ends with one worktree on one branch from the current base while the lock of the other process
-// stays where that process left it.
+// stays where that process left it. Exactly one repeat tells that the first run failed.
 func TestPrepareReadsTheResultOfTheRunThatFailedOnALockOfGit(t *testing.T) {
 	ctx := context.Background()
 	origin, repo := project(t)
@@ -167,9 +177,14 @@ func TestPrepareReadsTheResultOfTheRunThatFailedOnALockOfGit(t *testing.T) {
 	workspace := Workspace{Repo: repo, Base: "origin/develop", Lock: shortLock}
 	worktree := filepath.Join(t.TempDir(), "issue-9")
 	lock := gitLockOf(t, repo, "config.lock")
+	repeats := countRepeats(t)
 
 	if err := workspace.Prepare(ctx, worktree, branch); err != nil {
 		t.Fatalf("Prepare() error = %v; want подготовка, прочитавшая результат сбоя", err)
+	}
+	if *repeats != 1 {
+		t.Errorf("повторов подготовки = %d; want 1: первый запуск отказал на блокировке, второй читает её результат",
+			*repeats)
 	}
 	if !present(lock) {
 		t.Errorf("блокировка %s другого процесса удалена; want сохранена", lock)
@@ -202,11 +217,15 @@ func TestPrepareReportsTheLockKeptAfterTheRepeats(t *testing.T) {
 		Lock: lockPace{wait: 5 * time.Second, retries: 2, pause: 10 * time.Millisecond}}
 	worktree := filepath.Join(t.TempDir(), "issue-9")
 	lock := gitLockOf(t, repo, "refs/remotes/origin/develop.lock")
+	repeats := countRepeats(t)
 
 	err := workspace.Prepare(ctx, worktree, branch)
 	if !errors.Is(err, ErrGitLocked) || !strings.Contains(err.Error(), "повторов 2 с паузой 10ms") ||
 		!strings.Contains(err.Error(), "cannot lock ref 'refs/remotes/origin/develop'") {
 		t.Errorf("Prepare() error = %v; want %v с числом повторов и причиной блокировки Git", err, ErrGitLocked)
+	}
+	if *repeats != 2 {
+		t.Errorf("повторов подготовки = %d; want 2, как говорит темп", *repeats)
 	}
 	if !present(lock) {
 		t.Errorf("блокировка %s другого процесса удалена; want сохранена", lock)
@@ -349,11 +368,14 @@ func TestTheCloneLockIsSharedByTheProcessesOfTheProject(t *testing.T) {
 }
 
 // TestPrepareOfManyTasksInOneClone covers the start of many tasks at once in one clone, as the
-// service starts them in parallel: every task gets its worktree on its own branch, and no run
-// fails on the lock another run left in the clone.
+// service starts them in parallel, with the base moved on origin: every fetch has a ref to
+// update, so runs without the lock of the clone would collide on it. Every task gets its
+// worktree on its own branch from the current base, and no run fails on the lock another run
+// left in the clone.
 func TestPrepareOfManyTasksInOneClone(t *testing.T) {
 	ctx := context.Background()
-	_, repo := project(t)
+	origin, repo := project(t)
+	base := baseMoved(t, origin, repo)
 	workspace := Workspace{Repo: repo, Base: "origin/develop"}
 	const tasks = 12
 	root := t.TempDir()
@@ -382,8 +404,12 @@ func TestPrepareOfManyTasksInOneClone(t *testing.T) {
 			tasks+1, listed)
 	}
 	for i := 0; i < tasks; i++ {
-		if err := Verify(ctx, filepath.Join(root, fmt.Sprintf("issue-%d", i)), fmt.Sprintf("feature/%d-issue", i)); err != nil {
+		path, branch := filepath.Join(root, fmt.Sprintf("issue-%d", i)), fmt.Sprintf("feature/%d-issue", i)
+		if err := Verify(ctx, path, branch); err != nil {
 			t.Errorf("Verify(задача %d) error = %v", i, err)
+		}
+		if got := gitFixture(t, path, "rev-parse", "HEAD"); got != base {
+			t.Errorf("ветка задачи %d начата от %s; want актуальный origin/develop %s", i, got, base)
 		}
 	}
 }

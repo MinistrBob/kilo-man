@@ -95,8 +95,13 @@ func (w Workspace) Prepare(ctx context.Context, path, branch string) error {
 		if err := wait(ctx, pace.pause); err != nil {
 			return err
 		}
+		onRepeat(path, attempt+1)
 	}
 }
+
+// onRepeat is told of every repeat of a preparation that git refused by a lock: the number of
+// the repeat and the worktree it is about. The tests count the repeats by it.
+var onRepeat = func(path string, repeat int) {}
 
 // exclusive runs the operation under the lock of the clone, as every process and container of
 // the project reads and changes the clone under it.
@@ -220,11 +225,27 @@ func Verify(ctx context.Context, path, branch string) error {
 	return nil
 }
 
-// git runs git in dir and returns its trimmed output.
+// git runs git in dir and returns its trimmed output. The language of its messages is fixed:
+// gitLocked reads the lock of another process in them.
 func git(ctx context.Context, dir string, args ...string) (string, error) {
-	out, err := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+	command := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	command.Env = gitEnvironment()
+	out, err := command.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+// gitEnvironment is the environment of the git commands of the runner with the language of the
+// messages fixed to C: git names the lock of another process "File exists" in English alone, and
+// the preparation reads it. LC_ALL of the environment goes first, so it is dropped here.
+func gitEnvironment() []string {
+	var env []string
+	for _, value := range os.Environ() {
+		if !strings.HasPrefix(value, "LC_ALL=") && !strings.HasPrefix(value, "LC_MESSAGES=") {
+			env = append(env, value)
+		}
+	}
+	return append(env, "LC_ALL=C")
 }

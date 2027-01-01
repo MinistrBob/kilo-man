@@ -9,6 +9,7 @@ import (
 
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/github"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/queue"
+	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/runner"
 	"github.com/MinistrBob/kilo-man/cmd/kilo-man/internal/store"
 )
 
@@ -233,5 +234,166 @@ func TestTheServiceSerializesTheTasksThatShareAResourceAndGivesTheSlotToAnIndepe
 	}
 	if len(s.roles.commands) != 3 {
 		t.Errorf("команды %d; want 3: вызов issue 32 выдан после мержа держателя", len(s.roles.commands))
+	}
+}
+
+// lockCause is the cause of a preparation that spent its repeats on a lock of Git in the clone:
+// the base moved on origin, and the ref of the base is locked by another process, as the runner
+// words it.
+const lockCause = "повторов 3 с паузой 1m0s: fetch в /work/tp: git fetch origin: exit status 1: " +
+	"error: cannot lock ref 'refs/remotes/origin/develop': Unable to create " +
+	"'/work/tp/.git/refs/remotes/origin/develop.lock': File exists."
+
+// lockedRoles is the executor of the roles whose preparation of the worktree of the task whose
+// path contains locked fails as the runner does when its repeats are spent on a lock of Git: the
+// local mode, where the coordinator prepares the worktree itself.
+type lockedRoles struct {
+	*fakeRoles
+	locked string
+}
+
+func (r *lockedRoles) Assign(ctx context.Context, taskID int64, path, branch string) (store.Workspace, error) {
+	if strings.Contains(path, r.locked) {
+		return store.Workspace{}, fmt.Errorf("%w: %s", runner.ErrGitLocked, lockCause)
+	}
+	return r.fakeRoles.Assign(ctx, taskID, path, branch)
+}
+
+// TestTheServiceGoesOnWithTheIndependentTaskWhileAGitLockStopsAnother covers the service with
+// two independent tasks when the preparation of the first one spends its repeats on a lock of
+// Git in the shared clone: its step names the lock with the repeats and leaves the attempt where
+// it stood — developing, without a call and without the human —, and the independent task is
+// issued in the same round. Once the lock is gone the next round issues the first task too.
+func TestTheServiceGoesOnWithTheIndependentTaskWhileAGitLockStopsAnother(t *testing.T) {
+	s, many := handedFixture(t, 2, 41, 42)
+	roles := &lockedRoles{fakeRoles: s.roles, locked: "issue-41"}
+	s.svc = s.serveWith(many, roles)
+
+	first := s.round()
+	task41, blocked := s.attemptOfIssue(t, 41)
+	task42, _ := s.attemptOfIssue(t, 42)
+	if len(first.Steps) != 2 {
+		t.Fatalf("шагов раунда %d; want по одному на задачу", len(first.Steps))
+	}
+	var stopped, issued TaskStep
+	for _, step := range first.Steps {
+		switch step.Task {
+		case task41.ID:
+			stopped = step
+		case task42.ID:
+			issued = step
+		}
+	}
+	if stopped.Stage != "" || !strings.Contains(stopped.Error, runner.ErrGitLocked.Error()) ||
+		!strings.Contains(stopped.Error, "File exists") || issued.Error != "" || issued.Stage != store.StageDeveloping {
+		t.Fatalf("шаг issue 41 = %+v, шаг issue 42 = %+v; want причина блокировки Git без стадии и выданная независимая задача",
+			stopped, issued)
+	}
+	if blocked.Stage != store.StageDeveloping || blocked.Reason != "" || len(s.workingFor(t, 41)) != 0 {
+		t.Errorf("попытка issue 41 = %+v, работающие вызовы %d; want в developing без вызова: попытка сохранена",
+			blocked, len(s.workingFor(t, 41)))
+	}
+	if issued := polled(t, first, 42); issued.State != queue.OutcomeReserved || len(s.workingFor(t, 42)) != 1 {
+		t.Errorf("issue 42 = %+v, вызовы %d; want выдана в том же раунде", issued, len(s.workingFor(t, 42)))
+	}
+	if len(s.roles.commands) != 1 {
+		t.Errorf("команды %d; want 1: только независимая задача", len(s.roles.commands))
+	}
+
+	// The lock of Git is gone: the next round issues the first task as well.
+	roles.locked = "issue-none"
+	second := s.round()
+	for _, step := range second.Steps {
+		if step.Task == task41.ID && (step.Error != "" || step.Stage != store.StageDeveloping) {
+			t.Errorf("шаг issue 41 после конца блокировки = %+v; want выдана", step)
+		}
+	}
+	if len(s.workingFor(t, 41)) != 1 || len(s.roles.commands) != 2 {
+		t.Errorf("вызовы issue 41 = %d, команды %d; want 1 и 2: issue 41 выдана в следующем раунде",
+			len(s.workingFor(t, 41)), len(s.roles.commands))
+	}
+}
+
+// endedBeforeTheRole brings a handed-over call to its end as the run of the runner does when
+// the executor failed the preparation before any process, as after the repeats on a lock of Git:
+// the report of the end goes into the record with the cause and without a session, the stop is
+// confirmed without a check, and the slot of the attempt goes free.
+func (f *fakeRoles) endedBeforeTheRole(call store.Call, cause string) error {
+	ctx := context.Background()
+	saved, err := f.st.Call(ctx, call.ID)
+	if err != nil {
+		return err
+	}
+	reported := saved
+	reported.Session, reported.Output, reported.Err = "", "", cause
+	if _, err := f.st.SaveCallReport(ctx, reported); err != nil {
+		return err
+	}
+	// The settlement writes the reason of the end, as settle of the runner does with the report.
+	saved.State, saved.Err = store.CallStopped, cause
+	if _, err := f.st.SettleCall(ctx, saved, false); err != nil {
+		return err
+	}
+	if err := f.st.ReleaseSlot(ctx, saved.AttemptID); err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	ended, err := f.st.Call(ctx, saved.ID)
+	if err != nil {
+		return err
+	}
+	f.calls = append(f.calls, ended)
+	return nil
+}
+
+// TestTheServiceGivesTheFreedSlotToTheIndependentTaskWhenAGitLockEndsTheFirstCall covers two
+// independent tasks with one slot in the container mode: the second task waits for the slot the
+// first one holds while its call is handed over, and the call of the first task ends before its
+// role started — the preparation spent its repeats on a lock of Git. The next round sends the
+// first attempt to the human with the cause, the label and the stage, frees its slot, and
+// reserves and issues the second task in that very slot.
+func TestTheServiceGivesTheFreedSlotToTheIndependentTaskWhenAGitLockEndsTheFirstCall(t *testing.T) {
+	s, _ := handedFixture(t, 1, 51, 52)
+
+	first := s.round()
+	if issued := polled(t, first, 51); issued.State != queue.OutcomeReserved || issued.Slot == nil || *issued.Slot != 1 {
+		t.Fatalf("issue 51 = %+v; want зарезервирована в слот 1", issued)
+	}
+	if wait := polled(t, first, 52); wait.State != queue.OutcomeBlocked || !strings.Contains(wait.Reason, "нет свободного слота") {
+		t.Errorf("issue 52 = %+v; want заблокирована занятым слотом", wait)
+	}
+	working := s.workingFor(t, 51)
+	if len(working) != 1 || working[0].State != store.CallActive {
+		t.Fatalf("работающие вызовы issue 51 = %+v; want один активный вызов", working)
+	}
+
+	// The executor fails the preparation of the worktree on a lock of Git as many times as the
+	// pace repeats: the call ends before the role and its stop frees the slot.
+	if err := s.roles.endedBeforeTheRole(working[0], runner.ErrGitLocked.Error()+": "+lockCause); err != nil {
+		t.Fatalf("конец вызова issue 51 error = %v", err)
+	}
+
+	second := s.round()
+	task51, waited := s.attemptOfIssue(t, 51)
+	if waited.Stage != store.StageNeedsHuman ||
+		!strings.Contains(waited.Reason, "вызов developer первой выдачи") ||
+		!strings.Contains(waited.Reason, runner.ErrGitLocked.Error()) || !strings.Contains(waited.Reason, "File exists") {
+		t.Errorf("попытка issue 51 = %+v; want %s с причиной блокировки Git: задача ждёт человека", waited,
+			store.StageNeedsHuman)
+	}
+	if slotHeld(t, s, task51.ID) {
+		t.Error("слот занят во время ожидания человека; want свободен")
+	}
+	if labeled := s.gh.labeled; len(labeled) != 1 || labeled[0] != 51 {
+		t.Errorf("метка needs-human поставлена issue %v; want issue 51", labeled)
+	}
+	if issued := polled(t, second, 52); issued.State != queue.OutcomeReserved || issued.Slot == nil || *issued.Slot != 1 {
+		t.Errorf("issue 52 = %+v; want зарезервирована в освободившийся слот 1", issued)
+	}
+	if calls := s.workingFor(t, 52); len(calls) != 1 || calls[0].State != store.CallActive || calls[0].Role != "developer" {
+		t.Errorf("работающие вызовы issue 52 = %+v; want один активный вызов developer", calls)
+	}
+	if len(s.roles.commands) != 2 || len(s.runningCalls(t)) != 1 {
+		t.Errorf("команды %d, работающие вызовы %d; want 2 и 1: по вызову на задачу, ждёт только B",
+			len(s.roles.commands), len(s.runningCalls(t)))
 	}
 }

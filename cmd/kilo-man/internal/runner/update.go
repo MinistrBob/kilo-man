@@ -108,7 +108,9 @@ const (
 func gitOfTheCoordinator(ctx context.Context, dir string, args ...string) (string, error) {
 	command := append([]string{"-C", dir, "-c", "user.name=" + coordinatorName, "-c", "user.email=" + coordinatorEmail},
 		args...)
-	out, err := exec.CommandContext(ctx, "git", command...).CombinedOutput()
+	run := exec.CommandContext(ctx, "git", command...)
+	run.Env = gitEnvironment()
+	out, err := run.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
