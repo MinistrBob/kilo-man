@@ -31,9 +31,12 @@ var bundleStyle []byte
 var indexHTML []byte
 
 // stages are the values of the filter by stage, the queue of the tasks without an attempt first.
+// The last two but one count the tasks cancelled and completed by the coordinator outside the
+// service apart from the stages the dispatcher stores for them (statusOf).
 var stages = []string{Queue, store.StageDeveloping, store.StageWaitingPR, store.StageWaitingPRCI,
 	store.StageWaitingReview, store.StageReviewing, store.StageRework, store.StageReviewed,
-	store.StageNeedsHuman, store.StageTargetCI, store.StageClosing, store.StageUnsuccessful, store.StageDone}
+	store.StageNeedsHuman, store.StageTargetCI, store.StageClosing, store.StageUnsuccessful, StatusCancelled,
+	store.StageDone, StatusDoneByCoordinator}
 
 // panel serves the pages and the JSON answers of the models from the reader.
 type panel struct {

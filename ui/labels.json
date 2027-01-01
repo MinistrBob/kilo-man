@@ -12,7 +12,9 @@
     "target-ci": "Ожидание CI в целевой ветке",
     "closing": "Ожидание закрытия issue",
     "unsuccessful": "Завершена без успеха",
-    "done": "Завершено"
+    "cancelled": "Отменена",
+    "done": "Завершено",
+    "done-by-coordinator": "Завершено координатором"
   },
   "Kind": {
     "interrupt": "прерывание",

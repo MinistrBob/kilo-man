@@ -38,7 +38,8 @@ func TestLabelsTableOfThePanelMatchesTheFunctionsOfGo(t *testing.T) {
 	}
 	for _, stage := range []string{store.StageDeveloping, store.StageWaitingPR, store.StageWaitingPRCI,
 		store.StageWaitingReview, store.StageReviewing, store.StageRework, store.StageReviewed,
-		store.StageNeedsHuman, store.StageTargetCI, store.StageClosing, store.StageUnsuccessful, store.StageDone} {
+		store.StageNeedsHuman, store.StageTargetCI, store.StageClosing, store.StageUnsuccessful, store.StageDone,
+		StatusCancelled, StatusDoneByCoordinator} {
 		known["Stage"] = append(known["Stage"], stage)
 	}
 
