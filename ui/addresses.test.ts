@@ -147,12 +147,12 @@ it('вкладки вехи: «Все вехи» и вехи набора, со�
 	])
 })
 
-it('вкладки стадии: «Все стадии» и тринадцать пунктов в порядке модели с подписями таблицы; сохраняют веху и порядок', () => {
+it('вкладки стадии: «Все стадии» и пятнадцать пунктов в порядке модели с подписями таблицы; сохраняют веху и порядок', () => {
 	const tabs = stageTabs(tpTasks, { Milestone: 'M1', Stage: 'target-ci', Sort: 'newest' }, models.overview.Nav.Stages)
 	expect(tabs.map((tab) => tab.label)).toEqual(['Все стадии', 'Очередь', 'Выполнение', 'Ожидание PR',
 		'Ожидание CI в PR', 'Ожидание ревью', 'На ревью', 'Доработка', 'Ревью пройдено, ожидание мержа',
 		'Ожидание решения владельца', 'Ожидание CI в целевой ветке', 'Ожидание закрытия issue',
-		'Завершена без успеха', 'Завершено'])
+		'Завершена без успеха', 'Отменена', 'Завершено', 'Завершено координатором'])
 	expect(tabs[1]).toEqual({ label: 'Очередь', href: tpTasks + '?milestone=M1&stage=queue', active: false })
 	expect(tabs[10]).toEqual({ label: 'Ожидание CI в целевой ветке', href: tpTasks + '?milestone=M1&stage=target-ci', active: true })
 	expect(tabs.filter((tab) => tab.active)).toHaveLength(1)

@@ -11,16 +11,21 @@ export type Tone = 'info' | 'success' | 'warning' | 'danger' | 'neutral'
 const work = new Set(['developing', 'waiting-pr', 'waiting-pr-ci', 'waiting-review', 'reviewing',
 	'rework', 'reviewed', 'target-ci', 'closing'])
 
-/** stageTone — тон по значению стадии: ждёт владельца, завершена, без успеха, работа и ожидания;
- * пустая стадия (очередь) и значение вне списка — neutral. */
+/** stageTone — тон по значению стадии или статуса попытки: ждёт владельца, завершена, завершена
+ * координатором, без успеха, отменена, работа и ожидания; пустая стадия (очередь) и значение вне
+ * списка — neutral. Статусы «отменена» и «завершено координатором» — (#251): отмена — не провал
+ * службы, а решение владельца, поэтому neutral. */
 export function stageTone(stage: string): Tone {
 	switch (stage) {
 		case 'needs-human':
 			return 'warning'
 		case 'done':
+		case 'done-by-coordinator':
 			return 'success'
 		case 'unsuccessful':
 			return 'danger'
+		case 'cancelled':
+			return 'neutral'
 		case '':
 			return 'neutral'
 	}

@@ -78,20 +78,20 @@ export const overview: Overview = {
 	Filter: { Milestone: '', Stage: '', Sort: 'number' },
 	Tasks: [
 		{ TaskID: 5, Number: 7, Title: 'Задача 7 ТП', URL: 'https://github.com/example/tp/issues/7',
-			Milestone: '', CreatedAt: '2026-12-26T10:06:00Z', Stage: '', Reason: '', SHA: '', ChangedAt: never,
+			Milestone: '', CreatedAt: '2026-12-26T10:06:00Z', Stage: '', Status: '', Reason: '', SHA: '', ChangedAt: never,
 			Pull: 0, PullURL: '' },
 		{ TaskID: 1, Number: 15, Title: title15, URL: 'https://github.com/example/tp/issues/15', Milestone: 'M1',
-			CreatedAt: '2026-12-26T10:00:00Z', Stage: 'waiting-pr-ci', Reason: wait15, SHA: head,
+			CreatedAt: '2026-12-26T10:00:00Z', Stage: 'waiting-pr-ci', Status: 'waiting-pr-ci', Reason: wait15, SHA: head,
 			ChangedAt: '2026-12-26T10:15:00Z', Pull: 35, PullURL: 'https://github.com/example/tp/pull/35' },
 		{ TaskID: 2, Number: 16, Title: 'Задача 16', URL: 'https://github.com/example/tp/issues/16', Milestone: 'M1',
-			CreatedAt: '2026-12-26T10:05:00Z', Stage: 'target-ci',
+			CreatedAt: '2026-12-26T10:05:00Z', Stage: 'target-ci', Status: 'target-ci',
 			Reason: 'Ожидание CI в develop на ' + mergeSHA + ': PR #36 слит с HEAD ' + head, SHA: head,
 			ChangedAt: '2026-12-26T10:16:00Z', Pull: 36, PullURL: 'https://github.com/example/tp/pull/36' },
 		{ TaskID: 3, Number: 17, Title: 'Задача 17', URL: 'https://github.com/example/tp/issues/17', Milestone: '',
-			CreatedAt: '2026-12-26T10:01:00Z', Stage: 'developing', Reason: '', SHA: '',
+			CreatedAt: '2026-12-26T10:01:00Z', Stage: 'developing', Status: 'developing', Reason: '', SHA: '',
 			ChangedAt: '2026-12-26T10:01:00Z', Pull: 0, PullURL: '' },
 		{ TaskID: 4, Number: 18, Title: 'Подключена, но не выдана', URL: 'https://github.com/example/tp/issues/18',
-			Milestone: '', CreatedAt: '2026-12-26T10:03:00Z', Stage: '', Reason: '', SHA: '', ChangedAt: never,
+			Milestone: '', CreatedAt: '2026-12-26T10:03:00Z', Stage: '', Status: '', Reason: '', SHA: '', ChangedAt: never,
 			Pull: 0, PullURL: '' },
 	],
 	Nav: { Tasks: 5, Stages: [
@@ -99,7 +99,7 @@ export const overview: Overview = {
 		{ Stage: 'waiting-pr-ci', Count: 1 }, { Stage: 'waiting-review', Count: 0 }, { Stage: 'reviewing', Count: 0 },
 		{ Stage: 'rework', Count: 0 }, { Stage: 'reviewed', Count: 0 }, { Stage: 'needs-human', Count: 0 },
 		{ Stage: 'target-ci', Count: 1 }, { Stage: 'closing', Count: 0 }, { Stage: 'unsuccessful', Count: 0 },
-		{ Stage: 'done', Count: 0 },
+		{ Stage: 'cancelled', Count: 0 }, { Stage: 'done', Count: 0 }, { Stage: 'done-by-coordinator', Count: 0 },
 	] },
 }
 
@@ -107,7 +107,7 @@ export const overview: Overview = {
 export const card: Card = {
 	Sync: sync,
 	TaskID: 1, Number: 15, Title: title15, URL: 'https://github.com/example/tp/issues/15', Milestone: 'M1',
-	Stage: 'waiting-pr-ci', Reason: wait15, SHA: head, MergeSHA: '', BaseBranch: 'develop',
+	Stage: 'waiting-pr-ci', Status: 'waiting-pr-ci', Reason: wait15, SHA: head, MergeSHA: '', BaseBranch: 'develop',
 	Pull: { Number: 35, URL: 'https://github.com/example/tp/pull/35', HeadBranch: 'feature/15-owner-web-panel',
 		BaseBranch: 'develop', HeadSHA: head, BaseSHA: 'cccc0000' },
 	Checks: [{ Event: 'pull_request', Branch: 'feature/15-owner-web-panel', SHA: head, State: 'pending',
@@ -141,7 +141,7 @@ export const looseOverview: Overview = {
 	Runs: [],
 	Filter: { Milestone: '', Stage: '', Sort: 'newest' },
 	Tasks: [{ TaskID: 6, Number: 7, Title: 'Задача 7 без проекта', URL: 'https://github.com/stranger/repo/issues/7',
-		Milestone: '', CreatedAt: '2026-12-26T10:00:00Z', Stage: 'developing', Reason: '', SHA: '',
+		Milestone: '', CreatedAt: '2026-12-26T10:00:00Z', Stage: 'developing', Status: 'developing', Reason: '', SHA: '',
 		ChangedAt: '2026-12-26T10:01:00Z', Pull: 0, PullURL: '' }],
 	Nav: { Tasks: 1, Stages: overview.Nav.Stages.map(({ Stage }) => ({ Stage, Count: Stage === 'developing' ? 1 : 0 })) },
 }
@@ -160,7 +160,7 @@ export const emptyOverview: Overview = {
 export const merged: Card = {
 	Sync: sync,
 	TaskID: 2, Number: 16, Title: 'Задача 16', URL: 'https://github.com/example/tp/issues/16', Milestone: 'M1',
-	Stage: 'target-ci', Reason: 'Ожидание CI в develop на ' + mergeSHA + ': PR #36 слит с HEAD ' + head, SHA: head,
+	Stage: 'target-ci', Status: 'target-ci', Reason: 'Ожидание CI в develop на ' + mergeSHA + ': PR #36 слит с HEAD ' + head, SHA: head,
 	MergeSHA: mergeSHA, BaseBranch: 'develop',
 	Pull: { Number: 36, URL: 'https://github.com/example/tp/pull/36', HeadBranch: 'feature/14-merge-and-target-ci',
 		BaseBranch: 'develop', HeadSHA: head, BaseSHA: 'cccc0000' },
@@ -176,7 +176,7 @@ export const merged: Card = {
 export const queued: Card = {
 	Sync: sync,
 	TaskID: 4, Number: 18, Title: 'Подключена, но не выдана', URL: 'https://github.com/example/tp/issues/18',
-	Milestone: '', Stage: '', Reason: '', SHA: '', MergeSHA: '', BaseBranch: '', Pull: null,
+	Milestone: '', Stage: '', Status: '', Reason: '', SHA: '', MergeSHA: '', BaseBranch: '', Pull: null,
 	Checks: [], Events: [], Calls: [], Question: null, Attempts: null, Resolution: null,
 }
 
@@ -189,7 +189,7 @@ const notice17: Question = { ID: 1, Kind: 'exception', Reason: wait17, Question:
 export const waiting: Card = {
 	Sync: sync,
 	TaskID: 3, Number: 17, Title: 'Задача 17', URL: issue17, Milestone: '',
-	Stage: 'needs-human', Reason: wait17, SHA: head, MergeSHA: '', BaseBranch: '', Pull: null,
+	Stage: 'needs-human', Status: 'needs-human', Reason: wait17, SHA: head, MergeSHA: '', BaseBranch: '', Pull: null,
 	Checks: [],
 	Events: [{ ID: 5, Stage: 'needs-human', Reason: wait17, SHA: head, Role: 'developer', Kind: '',
 		CreatedAt: '2026-12-26T10:18:00Z' }],
@@ -226,7 +226,7 @@ const cause17 = 'CI ' + head + ': GitHub недоступен: статус 502'
  * повторов остался у попытки; в истории есть запись решения владельца. */
 export const ended: Card = {
 	...waiting,
-	Stage: 'unsuccessful', Reason: stopped17, Question: null,
+	Stage: 'unsuccessful', Status: 'unsuccessful', Reason: stopped17, Question: null,
 	Resolution: { Source: 'решение КМ по правилу human.exception = false политики ТП', Link: issue17 },
 	Attempts: { Spent: 1, Repeats: 3, Left: 2, DueAt: '2026-12-17T09:30:00Z', Cause: cause17 },
 	Events: [

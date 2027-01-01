@@ -60,6 +60,25 @@ it('слоты со свободными — «пилюля» neutral', () => {
 	unmount()
 })
 
+it('статус попытки apart от стадии (#251): отменённая — «Отменена» neutral, завершённая координатором — «Завершено координатором» success', () => {
+	const base = models.overview.Tasks[1]
+	const overview: Overview = { ...models.overview, Tasks: [
+		{ ...base, TaskID: 7, Number: 19, Milestone: '', Stage: 'unsuccessful', Status: 'cancelled', Reason: 'задача отменена: issue #19 закрыта как отменённая (not planned) вне службы' },
+		{ ...base, TaskID: 8, Number: 20, Milestone: '', Stage: 'done', Status: 'done-by-coordinator', Reason: 'завершено координатором: PR #38 слит вне службы' },
+		{ ...base, TaskID: 9, Number: 21, Milestone: '', Stage: 'unsuccessful', Status: 'unsuccessful', Reason: 'прекращено по решению' },
+	] }
+	const { container, unmount } = renderTasks(overview, 'example/tp')
+	const pill = (element: Element | null | undefined) => ({ text: text(element), class: element ? classes(element) : '' })
+	// Ряды таблицы задач несут SHA; ряды текущих запусков — нет.
+	const rows = [...container.querySelectorAll('tr.line')].filter((row) => row.querySelector('code.sha'))
+	expect(rows.map((row) => pill(row.querySelector('.pill')))).toEqual([
+		{ text: 'Отменена', class: 'pill pill--outline pill--neutral' },
+		{ text: 'Завершено координатором', class: 'pill pill--filled pill--success' },
+		{ text: 'Завершена без успеха', class: 'pill pill--action pill--danger' },
+	])
+	unmount()
+})
+
 it('переключатель порядка — две вкладки: по умолчанию активна «Сначала новые», «По номеру» ведёт на sort=number', () => {
 	const newest = renderTasks({ ...models.overview, Filter: { Milestone: 'M1', Stage: '', Sort: 'newest' } }, 'example/tp')
 	expect(tabs(newest.container, 'Порядок')).toEqual([
@@ -85,14 +104,15 @@ it('вкладки вехи и стадии — ряды ссылок: акти�
 		['M1', null],
 	])
 	const stages = tabs(container, 'Стадия')
-	expect(stages).toHaveLength(14)
+	expect(stages).toHaveLength(16)
 	expect(stages.slice(0, 3)).toEqual([
 		['Все стадии', tpTasks + '?milestone=M1&sort=number'],
 		['Очередь', tpTasks + '?milestone=M1&stage=queue&sort=number'],
 		['Выполнение', tpTasks + '?milestone=M1&stage=developing&sort=number'],
 	])
 	expect(stages[10]).toEqual(['Ожидание CI в целевой ветке', null])
-	expect(stages.slice(11).map(([label]) => label)).toEqual(['Ожидание закрытия issue', 'Завершена без успеха', 'Завершено'])
+	expect(stages.slice(11).map(([label]) => label)).toEqual(['Ожидание закрытия issue', 'Завершена без успеха',
+		'Отменена', 'Завершено', 'Завершено координатором'])
 	// Видимые подписи рядов — прежние.
 	expect(text(container.querySelector('[aria-label="Веха"] .tabs-name'))).toBe('Веха:')
 	expect(text(container.querySelector('[aria-label="Стадия"] .tabs-name'))).toBe('Стадия:')

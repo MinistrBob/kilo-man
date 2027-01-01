@@ -6,6 +6,10 @@ const table: [string, Tone][] = [
 	['needs-human', 'warning'],
 	['done', 'success'],
 	['unsuccessful', 'danger'],
+	// Статусы попытки apart от стадии (#251): завершённая координатором — тоже закончено; отменённая —
+	// решение владельца, а не провал службы.
+	['done-by-coordinator', 'success'],
+	['cancelled', 'neutral'],
 	['developing', 'info'],
 	['waiting-pr', 'info'],
 	['waiting-pr-ci', 'info'],
@@ -21,15 +25,15 @@ const table: [string, Tone][] = [
 	['some-future-stage', 'neutral'],
 ]
 
-it('тон стадии по значению: тринадцать значений stages, пустая и неизвестная', () => {
+it('тон стадии по значению: тринадцать стадий и два статуса stages, пустая и неизвестная', () => {
 	for (const [stage, tone] of table) {
 		expect(stageTone(stage), stage).toBe(tone)
 	}
-	// Каждый из тринадцати пунктов фильтра получает тон (очередь — neutral, остальные — по таблице).
+	// Каждый из пятнадцати пунктов фильтра получает тон (очередь — neutral, остальные — по таблице).
 	const stages = ['', 'developing', 'waiting-pr', 'waiting-pr-ci', 'waiting-review', 'reviewing', 'rework',
-		'reviewed', 'needs-human', 'target-ci', 'closing', 'unsuccessful', 'done']
+		'reviewed', 'needs-human', 'target-ci', 'closing', 'unsuccessful', 'cancelled', 'done', 'done-by-coordinator']
 	expect(stages.map(stageTone)).toEqual(['neutral', 'info', 'info', 'info', 'info', 'info', 'info', 'info',
-		'warning', 'info', 'info', 'danger', 'success'])
+		'warning', 'info', 'info', 'danger', 'neutral', 'success', 'success'])
 })
 
 it('тон CI, запуска роли и сверки по значению', () => {
