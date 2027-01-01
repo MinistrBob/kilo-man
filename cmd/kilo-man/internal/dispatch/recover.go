@@ -344,6 +344,11 @@ func (d *Dispatcher) recoveredDeveloping(ctx context.Context, attempt store.Atte
 	if failedBeforeStart(r.call) {
 		return d.failedFirstCall(ctx, attempt, r)
 	}
+	if stop, ok := stopReportOf(r.call); ok {
+		// The developer stopped by the rules of its role: the human is asked at once, as on the
+		// step that saw the call end; no pull request is looked for.
+		return d.needsCommand(ctx, attempt, r.call, stop)
+	}
 	pull, err := d.github.PullRequestByHead(ctx, d.config.Repo, d.config.Branch, d.config.Base)
 	if err != nil && !errors.Is(err, github.ErrNotFound) {
 		return Result{}, err
@@ -385,6 +390,11 @@ func (d *Dispatcher) recoveredDeveloping(ctx context.Context, attempt store.Atte
 // and session. The entry about the interruption counts as the issue of the rework.
 func (d *Dispatcher) recoveredRework(ctx context.Context, attempt store.Attempt, r recovery) (Result, error) {
 	call := r.call
+	if stop, ok := stopReportOf(call); ok {
+		// The developer stopped by the rules of its role: the human is asked at once, and the
+		// call spends no rework, as on the step that saw the call end.
+		return d.needsCommand(ctx, attempt, call, stop)
+	}
 	pull, err := d.store.PullRequest(ctx, attempt.ID)
 	if err != nil {
 		return Result{}, err
@@ -450,6 +460,11 @@ func (d *Dispatcher) recoveredRework(ctx context.Context, attempt store.Attempt,
 // is called again in a fresh session as soon as a slot is free, and the attempt waits for it.
 func (d *Dispatcher) recoveredReviewing(ctx context.Context, attempt store.Attempt, r recovery) (Result, error) {
 	call := r.call
+	if stop, ok := stopReportOf(call); ok {
+		// The reviewer stopped by the rules of its role: the human is asked at once, as on the
+		// step that saw the call end; the verdict is not looked for.
+		return d.needsCommand(ctx, attempt, call, stop)
+	}
 	pull, err := d.store.PullRequest(ctx, attempt.ID)
 	if err != nil {
 		return Result{}, err

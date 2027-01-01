@@ -208,6 +208,14 @@ func (d *Dispatcher) failed(ctx context.Context, attempt store.Attempt, cause er
 // M1, without a notice. The notice comes before the stage: a process cut off between them finds
 // the same open notice on the next step, since the cause is the same.
 func (d *Dispatcher) needsHuman(ctx context.Context, attempt store.Attempt, call store.Call, cause string) (Result, error) {
+	return d.toDecision(ctx, attempt, call, cause, d.exceptionNotice)
+}
+
+// toDecision leads the attempt to the human with the cause of its exception as needsHuman says;
+// notice builds the notice of the cause — the one of every exception, or the one of a call that
+// stopped by the rules of its role, whose question names what the human is to do.
+func (d *Dispatcher) toDecision(ctx context.Context, attempt store.Attempt, call store.Call, cause string,
+	notice func(store.Task, store.Attempt, string) store.Notice) (Result, error) {
 	task, err := d.store.TaskByID(ctx, attempt.TaskID)
 	if err != nil {
 		return Result{}, err
@@ -219,7 +227,7 @@ func (d *Dispatcher) needsHuman(ctx context.Context, attempt store.Attempt, call
 		return Result{}, err
 	}
 	if d.config.Exception != nil {
-		if _, _, err := d.store.WaitForDecision(ctx, d.exceptionNotice(task, attempt, cause)); err != nil {
+		if _, _, err := d.store.WaitForDecision(ctx, notice(task, attempt, cause)); err != nil {
 			return Result{}, err
 		}
 	}
