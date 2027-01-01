@@ -33,8 +33,12 @@ func pullClosed(sha string) string {
 	return fmt.Sprintf("%s: PR #7 закрыт вне службы и не слит в develop (HEAD %s)", PullClosedOutside, sha)
 }
 
-func issueClosed(pull int) string {
-	reason := IssueClosedOutside + ": issue #11 закрыта как отменённая (not planned) без результата службы"
+// taskCancelled is the reason the attempt ends with when the owner cancels the task by closing
+// its issue as not planned by hand: the attempt ends without success, with the lead of the
+// cancellation the panel knows, and names the pull request of the task beside the issue when
+// the service saw one — it stays unmerged.
+func taskCancelled(pull int) string {
+	reason := TaskCancelled + ": issue #11 закрыта как отменённая (not planned) вне службы"
 	if pull > 0 {
 		reason += "; PR #7 не слит"
 	}
@@ -164,7 +168,7 @@ func TestEveryStepBeforeTheMergeEndsTheAttemptOfAPullRequestOrAnIssueClosedOutsi
 			closed: func(f *fixture) {
 				f.gh.closed("MinistrBob", github.IssueNotPlanned, time.Now())
 			},
-			want: func(_ string, pull int) string { return issueClosed(pull) },
+			want: func(_ string, pull int) string { return taskCancelled(pull) },
 		},
 	}
 	for _, stage := range stages {
@@ -237,7 +241,7 @@ func TestTheWaitForAnApprovalEndsByTheClosingBeforeAnyLookAtTheHead(t *testing.T
 			closed: func(f *fixture) {
 				f.gh.closed("MinistrBob", github.IssueNotPlanned, time.Now())
 			},
-			want: issueClosed(7),
+			want: taskCancelled(7),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -285,7 +289,7 @@ func TestAClosingOutsideTheServiceEndsTheAttemptWhileItsCallRuns(t *testing.T) {
 	}
 
 	f.gh.closed("MinistrBob", github.IssueNotPlanned, time.Now())
-	want := issueClosed(0)
+	want := taskCancelled(0)
 	if ended := f.step(); ended.Stage != store.StageUnsuccessful || ended.Reason != want {
 		t.Fatalf("Step() = %+v; want %s с причиной %q", ended, store.StageUnsuccessful, want)
 	}
@@ -330,7 +334,7 @@ func TestRecoverEndsTheAttemptOfAClosingBeforeItChecksTheCall(t *testing.T) {
 	}
 
 	f.gh.closed("MinistrBob", github.IssueNotPlanned, time.Now())
-	want := issueClosed(0)
+	want := taskCancelled(0)
 	ended, err := f.d.Recover(ctx, f.task.ID)
 	if err != nil || ended.Stage != store.StageUnsuccessful || ended.Reason != want {
 		t.Fatalf("Recover() = %+v, %v; want %s с причиной %q", ended, err, store.StageUnsuccessful, want)
@@ -425,7 +429,7 @@ func TestTheMergeStepEndsTheAttemptOfAPullRequestOrAnIssueClosedOutsideTheServic
 			closed: func(f *fixture) {
 				f.gh.closed("MinistrBob", github.IssueNotPlanned, time.Now())
 			},
-			want: issueClosed(7),
+			want: taskCancelled(7),
 		},
 		{
 			name: "issue closed as completed",
@@ -635,7 +639,7 @@ func TestTheServiceEndsTheAttemptOfAClosedPullRequestOrIssueInEveryStageBeforeTh
 			closed: func(f *fixture) {
 				f.gh.closed("MinistrBob", github.IssueNotPlanned, time.Now())
 			},
-			want: func(_ string, pull int) string { return issueClosed(pull) },
+			want: func(_ string, pull int) string { return taskCancelled(pull) },
 		},
 	}
 	for _, stage := range stages {
@@ -735,7 +739,7 @@ func TestTheServiceEndsTheAttemptOfAClosedIssueWhileItsHandedOverCallRuns(t *tes
 	closed := many.issues[11]
 	closed.State, closed.StateReason = "closed", github.IssueNotPlanned
 	many.issues[11] = closed
-	want := issueClosed(0)
+	want := taskCancelled(0)
 	ended := stepOfTask(t, s.round(), task.ID)
 	if ended.Error != "" || ended.Stage != store.StageUnsuccessful || ended.Reason != want {
 		t.Fatalf("шаг = %+v; want %s с причиной %q", ended, store.StageUnsuccessful, want)
@@ -795,7 +799,7 @@ func TestTheServiceEndsTheAttemptOfAClosedIssueWhenItTakesTheRightOverFromADeadP
 	clock = former.ExpiresAt
 
 	f.gh.closed("MinistrBob", github.IssueNotPlanned, time.Now())
-	want := issueClosed(0)
+	want := taskCancelled(0)
 	if got := stepOf(t, s.round()); got.Stage != store.StageUnsuccessful || got.Reason != want {
 		t.Fatalf("шаг = %+v; want %s с причиной %q", got, store.StageUnsuccessful, want)
 	}

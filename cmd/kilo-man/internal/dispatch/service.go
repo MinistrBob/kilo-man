@@ -233,10 +233,12 @@ func (s *Service) reload(ctx context.Context) error {
 // lead performs one step of the task under the right to it: the dispatcher's step while the
 // attempt develops, is reviewed or waits for the human, and the merge step — the admission, the
 // request and the checks of the push to the working branch — once the review passed. A task
-// without an active attempt, and an attempt that ended — done or without success —, gets no
-// step. A step that follows a step of a process that died with its right not freed begins with
-// the check of the dispatcher: what the former step left behind — a call, a pull request, a
-// merge request or an answer — is read from GitHub before anything is repeated.
+// without an active attempt, and an attempt that is done, gets no step; an attempt that ended
+// without success gets the step that reads whether its task was completed or cancelled outside
+// the service meanwhile (closedOutside), and nothing else moves it. A step that follows a step
+// of a process that died with its right not freed begins with the check of the dispatcher: what
+// the former step left behind — a call, a pull request, a merge request or an answer — is read
+// from GitHub before anything is repeated.
 func (s *Service) lead(ctx context.Context, task store.Task) (TaskStep, error) {
 	attempt, err := s.store.ActiveAttempt(ctx, task.ID)
 	switch {
@@ -244,7 +246,7 @@ func (s *Service) lead(ctx context.Context, task store.Task) (TaskStep, error) {
 		return TaskStep{Task: task.ID}, nil
 	case err != nil:
 		return TaskStep{Task: task.ID}, err
-	case attempt.Stage == store.StageDone || attempt.Stage == store.StageUnsuccessful:
+	case attempt.Stage == store.StageDone:
 		return s.stepOf(task.ID, attempt.Stage, attempt.Reason, attempt.SHA), nil
 	}
 	result, err := Hold(ctx, s.store, task.ID, s.config.Lease, s.underRight(task))

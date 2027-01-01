@@ -59,6 +59,12 @@ type fakeGitHub struct {
 	filesErr  error
 	issue     github.Issue
 	issueErr  error
+	// compared is what Compare answers of the working branch and the commit of the merge it is
+	// compared with — the branch is that commit when none is set —; compareErr refuses the
+	// comparison, and compares collects the ones asked for as "<repo> <base>...<head>".
+	compared  github.Comparison
+	compareErr error
+	compares  []string
 	// branch is the commit of the working branch as GitHub reports it now.
 	branch     string
 	branchErr  error
@@ -144,6 +150,20 @@ func (f *fakeGitHub) IssueState(_ context.Context, _ string, number int) (github
 		return github.Issue{}, fmt.Errorf("%w", github.ErrNotFound)
 	}
 	return f.issue, nil
+}
+
+// Compare answers how the working branch stands towards the commit it is compared with: the
+// comparison the test set, or the branch being that commit when none was set. compares collects
+// the comparisons asked for, and compareErr refuses them.
+func (f *fakeGitHub) Compare(_ context.Context, repo, base, head string) (github.Comparison, error) {
+	f.compares = append(f.compares, repo+" "+base+"..."+head)
+	if f.compareErr != nil {
+		return github.Comparison{}, f.compareErr
+	}
+	if f.compared.Status == "" {
+		return github.Comparison{Status: github.CompareIdentical, Commits: []github.Commit{}}, nil
+	}
+	return f.compared, nil
 }
 
 // PullRequestFiles answers the changed files: files by their paths, then the files the pull

@@ -41,6 +41,9 @@ type GitHub interface {
 	// request each, without the discussion and without the repository: what every step asks first.
 	PullRequestState(ctx context.Context, repo string, number int) (github.PullRequest, error)
 	IssueState(ctx context.Context, repo string, number int) (github.Issue, error)
+	// Compare reads how a branch stands towards a commit — whether the commit still is in the
+	// branch and nothing after it reverts it —, with a request.
+	Compare(ctx context.Context, repo, base, head string) (github.Comparison, error)
 	PullRequestFiles(ctx context.Context, repo string, number int) ([]github.File, error)
 	PullRequestCommits(ctx context.Context, repo string, number int) ([]string, error)
 	BranchHead(ctx context.Context, repo string, branch string) (string, error)
