@@ -36,8 +36,6 @@ RUN CGO_ENABLED=0 make build
 
 # Координатор: статический бинарник, git и сертификаты. База и журнал — в /data/km.
 FROM ${BASE_IMAGE} AS coordinator
-ARG REVISION
-LABEL org.opencontainers.image.revision="${REVISION}"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git \
     && rm -rf /var/lib/apt/lists/* \
@@ -49,15 +47,15 @@ COPY --from=build /src/bin/kilo-man /usr/local/bin/kilo-man
 USER km
 WORKDIR /home/km
 ENTRYPOINT ["kilo-man"]
+ARG REVISION
+LABEL org.opencontainers.image.revision="${REVISION}"
 
 # Исполнитель: Kilo CLI, Go, git, gh и make — стек тестового ТП. Пользователь с uid 1000
 # совпадает с владельцем постоянных каталогов стенда; сессии и конфигурация Kilo — в /home/kilo.
 FROM ${NODE_IMAGE} AS executor
-ARG REVISION
 ARG GO_VERSION
 ARG KILO_VERSION
 ARG GH_VERSION
-LABEL org.opencontainers.image.revision="${REVISION}"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl git make procps xz-utils \
     && curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.deb" -o /tmp/gh.deb \
@@ -78,3 +76,5 @@ USER node
 WORKDIR /work
 ENTRYPOINT ["kilo-man", "executor"]
 CMD ["--listen", ":8080", "--logs", "/var/log/kilo-man"]
+ARG REVISION
+LABEL org.opencontainers.image.revision="${REVISION}"

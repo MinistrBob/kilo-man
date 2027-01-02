@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+from contextlib import nullcontext
 import fcntl
 import ipaddress
 import json
@@ -233,19 +234,32 @@ def local_image(docker, image):
         run([*docker, "pull", image], f"Получение базового образа {image}", capture=False, timeout=900)
 
 
-def prepare_release(state, current, revision, old, socket):
-    git = ["git", "-c", "credential.helper=", "--git-dir", str(state / "git")]
-    release = state / "releases" / revision
-    missing = not release.is_dir()
-    if missing:
-        if not (state / "git" / "HEAD").is_file():
-            run(["git", "init", "--bare", str(state / "git")], "Создание отдельного кеша Git")
+def candidate_git(directory, current, revision):
+    git = ["git", "-c", "credential.helper=", "--git-dir", str(directory)]
+    if not (directory / "HEAD").is_file():
+        run(["git", "init", "--bare", str(directory)], "Создание отдельного кеша Git")
+    try:
+        run([*git, "cat-file", "-e", f"{revision}^{{commit}}"], "Проверка кеша Git")
+    except DeployError:
         run([*git, "fetch", "--no-tags", REMOTE, REF], "Получение исходников develop", timeout=300)
         if run([*git, "rev-parse", "FETCH_HEAD"], "Проверка полученного SHA").decode().strip() != revision:
             raise DeployError("develop изменился после проверки CI")
     run([*git, "merge-base", "--is-ancestor", current, revision],
         "Кандидат должен продолжать историю развёрнутого SHA")
-    if missing:
+    return git
+
+
+def documentation_only(git, current, revision):
+    # Treat a rename as removal plus addition so moving code into docs still deploys.
+    paths = run([*git, "diff", "--name-only", "--no-renames", "-z", current, revision, "--"],
+                "Сравнение кандидата с развёрнутым SHA").split(b"\0")[:-1]
+    return all(path == b"README.md" or path.startswith(b"docs/") and path.endswith(b".md")
+               for path in paths)
+
+
+def prepare_release(state, git, revision, old, socket):
+    release = state / "releases" / revision
+    if not release.is_dir():
         with tempfile.TemporaryDirectory(dir=state) as temporary, tempfile.TemporaryFile(dir=state) as archive:
             run([*git, "archive", revision], "Снимок исходников", stdout=archive)
             archive.seek(0)
@@ -394,12 +408,27 @@ def run_deploy(state, args):
     if current == revision:
         log(f"Стенд уже на {revision}")
         return
+    checked_docs = state / "checked-docs"
+    comparison = f"{current} {revision}\n"
+    if checked_docs.exists() and checked_docs.read_text() == comparison:
+        log(f"У {revision} только изменения документации, стенд остаётся на {current}")
+        return
     failed = state / "failed-sha"
     if failed.exists() and failed.read_text() == revision and not args.retry:
         log(f"Выкладка {revision} уже откатывалась, повтор только вручную с --retry")
         return
     if not green_ci(revision):
         log(f"Ожидаю успешный push-CI для {revision}")
+        return
+    # A dry run may read the active configuration, but must not update the deploy cache.
+    git_directory = tempfile.TemporaryDirectory() if args.check else nullcontext(state / "git")
+    with git_directory as directory:
+        git = candidate_git(Path(directory), current, revision)
+        docs_only = documentation_only(git, current, revision)
+    if docs_only:
+        if not args.check:
+            write_atomic(checked_docs, comparison.encode())
+        log(f"У {revision} только изменения документации, стенд остаётся на {current}")
         return
     log(f"Стенд: {current}. develop прошёл push-CI: {revision}")
     if args.check:
@@ -408,7 +437,7 @@ def run_deploy(state, args):
     ca = os.environ["KM_HTTPS_CA"]
     address = os.environ["KM_HTTPS_ADDRESS"]
     old.health(address, ca)
-    new = prepare_release(state, current, revision, old, socket)
+    new = prepare_release(state, git, revision, old, socket)
     helper = os.environ.get("KM_SQLITE_IMAGE", "python:3.13-slim")
     local_image(docker, helper)
     if develop_head() != revision:

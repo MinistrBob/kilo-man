@@ -1,3 +1,4 @@
+from contextlib import closing
 import importlib.util
 import io
 import json
@@ -6,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -38,6 +40,60 @@ class DeploymentTest(unittest.TestCase):
                     self.assertEqual(deploy.green_ci(CANDIDATE), expected)
                     self.assertIn(f"branch=develop&event=push&head_sha={CANDIDATE}",
                                   fetch.call_args.args[0].full_url)
+
+    def test_documentation_comparison_uses_the_deployed_tree_and_counts_both_rename_paths(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            git = ["git", "-C", folder, "-c", "user.name=Test", "-c",
+                   "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
+
+            def commit(message):
+                subprocess.run([*git, "add", "-A"], check=True, capture_output=True)
+                subprocess.run([*git, "commit", "-m", message], check=True, capture_output=True)
+                return subprocess.check_output([*git, "rev-parse", "HEAD"]).decode().strip()
+
+            subprocess.run([*git, "init"], check=True, capture_output=True)
+            (root / "ui").mkdir()
+            (root / "ui" / "Panel.svelte").write_text("old")
+            deployed = commit("deployed")
+            (root / "docs").mkdir()
+            (root / "docs" / "guide\nwith-space .md").write_text("docs")
+            (root / "README.md").write_text("root docs")
+            docs = commit("documentation")
+            self.assertTrue(deploy.documentation_only(git, deployed, docs))
+            (root / "ui" / "Panel.svelte").write_text("new")
+            code = commit("code")
+            (root / "README.md").write_text("more docs")
+            head = commit("more documentation")
+            self.assertTrue(deploy.documentation_only(git, code, head))
+            self.assertFalse(deploy.documentation_only(git, deployed, head))
+            (root / "ui" / "Panel.svelte").rename(root / "docs" / "Panel.md")
+            renamed = commit("move component into documentation")
+            self.assertFalse(deploy.documentation_only(git, head, renamed))
+
+    def test_docs_skip_records_comparison_without_preparing_or_switching_release(self):
+        with TemporaryDirectory() as folder, \
+                patch.dict(deploy.os.environ, {"KM_STAND_DIR": "/stand", "XDG_RUNTIME_DIR": "/run/user/7012"}), \
+                patch.object(deploy.os, "getuid", return_value=7012), \
+                patch.object(deploy, "run", side_effect=[b"unix:///run/user/7012/docker.sock",
+                                                        b'["name=rootless"]'] * 2), \
+                patch.object(deploy, "Stand"), patch.object(deploy, "current_revision", return_value=PREVIOUS), \
+                patch.object(deploy, "develop_head", return_value=CANDIDATE), \
+                patch.object(deploy, "green_ci", return_value=True) as ci, \
+                patch.object(deploy, "candidate_git"), \
+                patch.object(deploy, "documentation_only", return_value=True) as compare, \
+                patch.object(deploy, "prepare_release") as prepare, patch.object(deploy, "deploy") as switch:
+            state = Path(folder)
+            args = SimpleNamespace(check=False, retry=False)
+            deploy.run_deploy(state, args)
+            deploy.run_deploy(state, args)
+            ci.assert_called_once_with(CANDIDATE)
+            self.assertEqual(compare.call_args.args[1:], (PREVIOUS, CANDIDATE))
+            compare.assert_called_once()
+            prepare.assert_not_called()
+            switch.assert_not_called()
+            self.assertEqual((state / "checked-docs").read_text(), f"{PREVIOUS} {CANDIDATE}\n")
+            self.assertFalse((state / "active").exists())
 
     def test_updates_both_image_lines_without_modifying_other_values(self):
         env = ("KILO_MAN_WEB_PORT=8443\n"
@@ -121,7 +177,7 @@ class DeploymentTest(unittest.TestCase):
                 return subprocess.run([sys.executable, "-c", helper, mode], input=data,
                                       check=True, capture_output=True).stdout
 
-            with sqlite3.connect(db) as conn:
+            with closing(sqlite3.connect(db)) as conn:
                 conn.executescript("""
                     PRAGMA journal_mode=WAL;
                     CREATE TABLE calls (finished_at TEXT);
