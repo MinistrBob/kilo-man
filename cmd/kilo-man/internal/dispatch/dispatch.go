@@ -294,6 +294,11 @@ func (d *Dispatcher) develop(ctx context.Context, attempt store.Attempt, handed 
 	if failedBeforeStart(call) {
 		return d.failedFirstCall(ctx, attempt, recovery{call: call})
 	}
+	if stop, ok := stopReportOf(call); ok {
+		// The developer stopped by the rules of its role: the human is asked at once, and the
+		// attempt does not wait for a pull request that will not appear.
+		return d.needsCommand(ctx, attempt, call, stop)
+	}
 	return d.findPull(ctx, attempt, call)
 }
 
@@ -772,6 +777,15 @@ func (d *Dispatcher) reviewAnew(ctx context.Context, attempt store.Attempt) (str
 // stands, without a new review of the same HEAD.
 func (d *Dispatcher) verdictOf(ctx context.Context, attempt store.Attempt, pull store.PullRequest,
 	call store.Call, spent int, entered bool) (Result, error) {
+	if !entered {
+		// A call the step takes up as ended, and that stopped by the rules of the reviewer, goes
+		// to the human at once and spends no repeat of the review. A call the attempt comes back
+		// to from the human is checked as it stands: its stop was the cause of the wait, and the
+		// decision of the owner is what the next review needs.
+		if stop, ok := stopReportOf(call); ok {
+			return d.needsCommand(ctx, attempt, call, stop)
+		}
+	}
 	check, err := d.confirm(ctx, pull, call, attempt.SHA)
 	if err != nil {
 		return Result{}, err
@@ -978,6 +992,11 @@ func (d *Dispatcher) rework(ctx context.Context, attempt store.Attempt, handed s
 		d.command(runner.RoleDeveloper, reworkMessage(pull, attempt.SHA, verdict, remarks, failed, d.config), workspace))
 	if err != nil || call.ID == 0 {
 		return done, err
+	}
+	if stop, ok := stopReportOf(call); ok {
+		// The developer stopped by the rules of its role: the human is asked at once. The call
+		// gets no entry of the rework, so it spends none of them.
+		return d.needsCommand(ctx, attempt, call, stop)
 	}
 	if resuming {
 		return d.continued(ctx, attempt, pull, call, reworks)

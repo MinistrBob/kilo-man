@@ -39,7 +39,8 @@ func firstMessage(task store.Task, c Config) string {
 		"Открой PR в " + c.Base + " и укажи в теле нейтральную ссылку на задачу строкой «Задача: #" + number +
 		"». Ссылки закрытия в заголовке, описании и сообщениях коммитов PR запрещены: GitHub закрывает " +
 		"issue по ключевому слову (close, fix, resolve и их формы) рядом со ссылкой на issue, как только PR " +
-		"слит, а задача завершается только после подтверждения результата и закрытия issue КМ."
+		"слит, а задача завершается только после подтверждения результата и закрытия issue КМ.\n\n" +
+		stopDemand
 }
 
 // reviewMessage is what the reviewer gets for one commit of the pull request.
@@ -54,7 +55,8 @@ func reviewMessage(task store.Task, pull store.PullRequest, sha string, c Config
 		" и выведи его в конце вызова вместе со ссылкой на комментарий в формате:\n" + VerdictFormat +
 		"\n\nВ свидетельстве FIXED указывай полный SHA головного коммита PR — тот же, что в HEAD, — " +
 		"плюс имя теста или команду воспроизведения. Исходный пункт записывай в виде " +
-		"`<ссылка на комментарий>, пункт N` — ссылка на комментарий прежнего вердикта и номер пункта после неё."
+		"`<ссылка на комментарий>, пункт N` — ссылка на комментарий прежнего вердикта и номер пункта после неё.\n\n" +
+		stopDemand
 }
 
 // reworkMessage is what the developer gets after a failed check or a FAIL verdict: the pull
@@ -88,6 +90,7 @@ func reworkMessage(pull store.PullRequest, sha, verdict string, remarks []store.
 		" (базовая ветка " + c.Base + "). До правки сверь каталог и ветку командами git rev-parse --show-toplevel и " +
 		"git branch --show-current.\n")
 	b.WriteString("На каждое замечание ответь комментарием в PR по тому же пункту: ссылка на исходный пункт, " +
-		"SHA исправления и проверка сценария.")
+		"SHA исправления и проверка сценария.\n\n")
+	b.WriteString(stopDemand)
 	return b.String()
 }
