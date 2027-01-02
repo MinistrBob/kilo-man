@@ -91,6 +91,7 @@ type Executor struct {
 	now          func() time.Time       // the time of the export of a session
 	idle         time.Duration          // how long no request ends before the executor ends itself
 	done         chan struct{}          // closes once idle passed; nil while the executor never ends
+	lock         lockPace               // bounds of the waits of a preparation for the clone and the locks of Git
 
 	mu     sync.Mutex
 	calls  map[int64]*execCall
@@ -414,7 +415,8 @@ func (e *Executor) run(call *execCall, ctx context.Context) {
 	defer cancel()
 
 	var outcome Outcome
-	prepare := Workspace{Repo: request.Repo, Base: request.Base}.Prepare(ctx, request.Command.Worktree, request.Command.Branch)
+	prepare := Workspace{Repo: request.Repo, Base: request.Base, Lock: e.lock}.Prepare(ctx,
+		request.Command.Worktree, request.Command.Branch)
 	if prepare == nil {
 		prepare = e.kilo.Check(ctx, request.Command.Worktree, request.Command.Role)
 	}

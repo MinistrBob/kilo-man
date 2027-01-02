@@ -32,6 +32,7 @@ Developer указывает новую заметку в описании св�
 - [completed-outside-the-service.md](completed-outside-the-service.md) — задача завершена или отменена вне службы: попытка в `needs-human` и `unsuccessful` читает GitHub снова, слитый вручную PR завершает её по трём свидетельствам (Compare, CI push на коммите мержа, событие закрытия), `not planned` — отмена; панель различает стадию и статус.
 - [exception-and-limited-retry.md](exception-and-limited-retry.md) — флаг `human.exception`, ограниченный повтор, смысл `approve` и `reject`, комментарии вызовов ролей.
 - [exec-shared-writer.md](exec-shared-writer.md) — один буфер на Stdout и Stderr теряет вывод.
+- [git-lock-of-the-shared-clone.md](git-lock-of-the-shared-clone.md) — параллельный старт задач в общем клоне: одна блокировка клона (`flock` `.git/kilo-man.lock`) для процессов и контейнеров ТП, блокировка Git — ограниченным повтором с чтением результата сбоя (ветка уже создана → worktree на неё), чужие `.lock` не удаляются.
 - [human-decision-answer-format.md](human-decision-answer-format.md) — строка решения и её разбор.
 - [issue-closing-after-merge.md](issue-closing-after-merge.md) — закрытие issue после мержа: стадия `closing`, событие закрытия после результата, флаг `human.close_issue`, ссылки закрытия в PR.
 - [kilosqlite-readonly-sample.md](kilosqlite-readonly-sample.md) — база Kilo в WAL не блокирует читателя `mode=ro`; ошибка занятости приходит из сверки формата.
