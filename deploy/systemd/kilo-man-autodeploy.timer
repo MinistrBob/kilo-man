@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the kilo-man develop branch every two minutes
+
+[Timer]
+OnBootSec=2min
+OnCalendar=*-*-* *:00/2:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

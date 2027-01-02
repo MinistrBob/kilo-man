@@ -1,0 +1,12 @@
+[Unit]
+Description=Deploy the green kilo-man develop head to the local stand
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/kilo-man/autodeploy.env
+ExecStart=/usr/bin/python3 %h/.local/lib/kilo-man/stand-autodeploy.py
+TimeoutStartSec=3h
+UMask=0077
+NoNewPrivileges=yes
