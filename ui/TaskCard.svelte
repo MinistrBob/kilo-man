@@ -107,7 +107,7 @@
 		{#if closing}
 			<p>Ответ — само закрытие issue как выполненной от учётной записи владельца проекта или его администратора; строка решения не нужна.</p>
 		{:else}
-			<p>Ответ — комментарий в обсуждении строкой вида <code class="sample">kilo-man decision: {card.Question.ID} approve &lt;версия объекта&gt;</code>.</p>
+			<p>Ответ — комментарий в обсуждении строкой <code class="sample">kilo-man decision: {card.Question.ID} approve {card.Question.Version}</code>.</p>
 		{/if}
 	</Notice>
 {/if}

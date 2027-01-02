@@ -147,8 +147,8 @@ it('«Вопрос владельцу» — заметная панель warnin
 	expect(discussion.getAttribute('href')).toBe('https://github.com/example/tp/issues/17')
 	expect(discussion.getAttribute('rel')).toBe('noopener noreferrer')
 	const sample = section.querySelector('code.sample') as HTMLElement
-	expect(sample.textContent).toBe('kilo-man decision: 1 approve <версия объекта>')
-	expect(text(section.querySelector('p'))).toBe('Ответ — комментарий в обсуждении строкой вида kilo-man decision: 1 approve <версия объекта>.')
+	expect(sample.textContent).toBe(`kilo-man decision: 1 approve ${head}`)
+	expect(text(section.querySelector('p'))).toBe(`Ответ — комментарий в обсуждении строкой kilo-man decision: 1 approve ${head}.`)
 	// Вопрос — до решения, решение — до CI.
 	const ids = [...container.querySelectorAll('section[id]')].map((element) => element.id)
 	expect(ids).toEqual(['question', 'resolution', 'ci', 'calls', 'history'])
@@ -163,7 +163,7 @@ it('вид close_issue: ссылка «открыть issue в GitHub», отв�
 	expect(within(section).getByRole('link', { name: 'открыть issue в GitHub' }).getAttribute('href')).toBe('https://github.com/example/tp/issues/17')
 	expect(text(section)).toContain('Ответ — само закрытие issue как выполненной от учётной записи владельца проекта или его администратора; строка решения не нужна.')
 	expect(section.querySelector('code.sample')).toBeNull()
-	expect(text(section)).not.toContain('Ответ — комментарий в обсуждении строкой вида')
+	expect(text(section)).not.toContain('Ответ — комментарий в обсуждении строкой')
 	unmount()
 })
 
